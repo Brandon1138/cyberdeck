@@ -9,7 +9,7 @@ import type { LaunchReservation, SessionLookupPort, SessionStartPort, SessionLau
 import type { StrigoiAdmissionPort, StrigoiInspection, StrigoiRepository } from "./strigoi-ports.js";
 import { loadStrigoiPrompt, type StrigoiPromptOptions } from "./strigoi-prompt.js";
 import { legacyRetirementMatches } from "../domain/strigoi-legacy-retirement.js";
-import { StrigoiSuccessionRetry, storageFailure } from "./strigoi-succession-retry.js";
+import { StrigoiSuccessionRetry, storageFailure, type SuccessionWait } from "./strigoi-succession-retry.js";
 
 const RETRY_DELAYS = [1000, 5000, 30000] as const;
 const errorCode = (error: unknown): string => typeof error === "object" && error !== null && "code" in error ? String(error.code) : "LAUNCH_FAILED";
@@ -48,6 +48,7 @@ export interface StrigoiLifecycleOptions extends StrigoiPromptOptions {
 export class StrigoiLifecycle {
   private disposed = false;
   private epoch = 0;
+  private wakeVersion = 0;
   private pending: Promise<void> | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private succession?: { recover(state: StrigoiState): Promise<void> };
@@ -71,19 +72,22 @@ export class StrigoiLifecycle {
   }
   wakeSuccession(due: number): void {
     if (this.disposed) return;
-    if (due <= this.now() && !this.retry.signal()) return;
+    if (due <= this.now()) {
+      if (!this.retry.signal()) return;
+      this.wakeVersion++;
+    }
     this.schedule(due);
   }
 
   /** Schedule against the latest phase, including mutations published by a yielding step. */
-  async driveSuccession(drive: (epoch: number) => Promise<"waiting" | "idle">): Promise<StrigoiInspection> {
-    const epoch = this.epoch;
+  async driveSuccession(drive: (epoch: number) => Promise<SuccessionWait | "idle">): Promise<StrigoiInspection> {
+    const epoch = this.epoch, wakeVersion = this.wakeVersion;
     try {
       const result = await drive(epoch);
       const state = await this.options.repository.read();
       if (this.permitsSuccession(epoch)) {
-        if (result === "waiting") this.retry.wait(state, epoch);
-        else this.retry.reset();
+        if (result === "idle") this.retry.reset();
+        else this.retry.wait(state, epoch, result, wakeVersion !== this.wakeVersion);
       }
       return this.inspection(state);
     } catch (error) {
@@ -93,7 +97,7 @@ export class StrigoiLifecycle {
       const state = await this.options.repository.read().catch(() => undefined);
       if (this.permitsSuccession(epoch)) {
         if (state) this.retry.observe(state, epoch);
-        this.retry.failed(error, state);
+        if (wakeVersion === this.wakeVersion || storageFailure(error)) this.retry.failed(error, state);
       }
       throw error;
     }

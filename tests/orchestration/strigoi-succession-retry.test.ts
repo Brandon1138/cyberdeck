@@ -97,7 +97,8 @@ it.each(["cancelled", "exited"] as const)("parks an exhausted %s successor acros
   expect(writes).not.toHaveBeenCalled();
   expect((await f.bindings.strigoi.read()).revision).toBe(held.revision);
   expect(await f.registry.residentRetirement(id, 1)).toBe("confirmed");
-  expect(writes).not.toHaveBeenCalled();
+  expect(await f.registry.residentRetirement(id, 1)).toBe("confirmed");
+  expect(writes).toHaveBeenCalledOnce();
   await f.runtime.lifecycle.setDesired("enabled", "explicit-resume");
   await f.runtime.lifecycle.reconcile();
   f.tick(1001);

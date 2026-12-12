@@ -34,7 +34,7 @@ export async function composeStrigoiRuntime(options: StrigoiLifecycleOptions & {
         dirty = false;
         try {
           await lifecycle.reconcile();
-          if (!disposed) await options.succession?.delivery?.flush?.();
+          if (!disposed && !lifecycle.retry.storageBlocked()) await options.succession?.delivery?.flush?.();
         } catch (error) { report(error); }
       }
     }).finally(() => {

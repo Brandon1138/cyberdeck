@@ -9,7 +9,7 @@ import { bindingProjector, type BindingProjection, withBindingAuthority } from "
 import { JournalChangedError, ValidatedJournal, type JournalFold } from "./validated-journal.js";
 
 export class StrigoiStoreError extends Error {
-  constructor(readonly code: "STRIGOI_CORRUPT_STATE" | "STRIGOI_REVISION_CONFLICT" | "STRIGOI_MUTATION_CONFLICT" | "STRIGOI_SESSION_CONFLICT" | "STRIGOI_IO_ERROR", message: string, readonly sessionId?: string) { super(message); this.name = "StrigoiStoreError"; }
+  constructor(readonly code: "STRIGOI_CORRUPT_STATE" | "STRIGOI_REVISION_CONFLICT" | "STRIGOI_MUTATION_CONFLICT" | "STRIGOI_SESSION_CONFLICT" | "STRIGOI_IO_ERROR", message: string, readonly sessionId?: string, options?: ErrorOptions) { super(message, options); this.name = "StrigoiStoreError"; }
 }
 const RecordSchema = z.object({ revision: z.number().int().positive(), mutationId: z.string().min(1), requestHash: z.string().regex(/^[a-f0-9]{64}$/), state: StrigoiStateSchema }).strict();
 const initial = (): StrigoiState => ({ schemaVersion: 1, revision: 0, desired: "disabled", incarnation: 0, retainedSessionIds: [], updatedAt: "1970-01-01T00:00:00.000Z" });
@@ -111,7 +111,7 @@ export class StrigoiStore implements StrigoiRepository {
       sessionId: journal.state.activeBinding?.sessionId, value: select(journal),
     })).catch((error) => {
       if (error instanceof StrigoiStoreError) throw error;
-      throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident journal unavailable or invalid");
+      throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident journal unavailable or invalid", undefined, { cause: error });
     });
     // Ordinary changes can collide with an unchanged resident projection.
     await this.checkCollision(sessionId);

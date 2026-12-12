@@ -1,6 +1,9 @@
 import type { StrigoiHold, StrigoiState } from "../domain/strigoi.js";
 import type { StrigoiLifecycleOptions } from "./strigoi-lifecycle.js";
 
+export interface PollDeadline { pollBy: number }
+export type SuccessionWait = "waiting" | PollDeadline;
+
 /** These episodes require explicit resume. Other holds can clear without operator action. */
 export function resumeRequired(state: StrigoiState): boolean {
   return state.hold?.code === "recovery-retries-exhausted"
@@ -76,13 +79,16 @@ export class StrigoiSuccessionRetry {
     return !!this.storageHold || this.boundary === this.runtime(state);
   }
 
-  wait(state: StrigoiState, epoch: number): void {
+  wait(state: StrigoiState, epoch: number, wait: SuccessionWait = "waiting", newerWake = false): void {
     this.observe(state, epoch);
     this.storageHold = undefined;
     if (state.desired !== "enabled" || resumeRequired(state)) { this.reset(); return; }
+    const launchAt = state.transition?.nextAttemptAt ? Date.parse(state.transition.nextAttemptAt) : 0;
+    // The control timer may already have joined this reconcile. Leave its gate open
+    // for the coalesced pass unless a durable launch deadline still applies.
+    if (newerWake && launchAt <= this.now()) return;
     this.boundary = this.runtime(state);
-    const deadline = state.transition?.nextAttemptAt;
-    this.arm(deadline ? Date.parse(deadline) : 0);
+    this.arm(launchAt, wait === "waiting" ? undefined : wait.pollBy);
   }
 
   failed(error: unknown, state?: StrigoiState): void {
@@ -101,10 +107,10 @@ export class StrigoiSuccessionRetry {
     return this.storageHold && state.desired === "enabled" ? { ...state, hold: { ...this.storageHold, sourceIds: [] } } : state;
   }
 
-  private arm(deadline: number): void {
+  private arm(launchAt: number, pollBy = Infinity): void {
     const now = this.now();
-    // Keep durable launch/replacement deadlines exact. Jitter remains effective at the cap.
-    this.due = deadline > now ? deadline : now + Math.round(this.delay * (0.8 + Math.random() * 0.2));
+    // A launch may not run early. An unresolved turn must be inspected by its hold deadline.
+    this.due = launchAt > now ? launchAt : Math.min(pollBy, now + Math.round(this.delay * (0.8 + Math.random() * 0.2)));
     this.delay = Math.min(300_000, this.delay * 2);
     this.wake(this.due);
   }
