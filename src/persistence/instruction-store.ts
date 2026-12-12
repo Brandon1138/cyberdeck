@@ -2,13 +2,14 @@ import type { EvidenceReferenceGuard } from "./strigoi-evidence-deletion.js";
 import { join } from "node:path";
 import { InstructionRecordSchema, effectiveInstruction, instructionSessionIds, type InstructionRecord } from "../domain/instruction.js";
 import { NativeInstructionIndex, type InstructionQuery } from "./native-instruction-index.js";
-import { ValidatedJournal } from "./validated-journal.js";
+import { ValidatedJournal, type JournalFold } from "./validated-journal.js";
 import { withBindingAuthority } from "./binding-authority.js";
 
 interface Projection {
-  unsettled: InstructionRecord[];
+  unsettled: Set<string>;
   latest: Map<string, InstructionRecord>;
-  targets: Map<string, InstructionRecord[]>;
+  targets: Map<string, Set<string>>;
+  order: Map<string, number>;
 }
 
 /** Append-only instruction snapshots. Latest record per id is the current mailbox state. */
@@ -25,7 +26,7 @@ export class InstructionStore {
     // Notification recovery reads this mailbox once per controller. Replaying the entire journal
     // for every read made broker startup exceed its readiness deadline on ordinary history.
     // The shared cache checks file identity on every read, including other writers and replacement.
-    this.journal = new ValidatedJournal(this.path, instructionProjector());
+    this.journal = new ValidatedJournal(this.path, instructionProjector);
   }
 
   put(record: InstructionRecord): Promise<void> {
@@ -57,10 +58,14 @@ export class InstructionStore {
   close(): void { this.native?.close(); }
 
   private async query(query: InstructionQuery): Promise<InstructionRecord[]> {
-    const select = ({ latest, targets, unsettled }: Projection) => {
-      if (query === "unsettled") return unsettled;
+    const select = ({ latest, targets, unsettled, order }: Projection) => {
+      // A continuation can join an existing target after newer instructions.
+      // Keep original mailbox order even across removal and reinsertion.
       if (query === "all") return [...latest.values()];
-      if ("target" in query) return targets.get(query.target) ?? [];
+      if (query === "unsettled" || "target" in query) {
+        const ids = query === "unsettled" ? unsettled : targets.get(query.target) ?? [];
+        return [...ids].sort((a, b) => order.get(a)! - order.get(b)!).map(id => latest.get(id)!);
+      }
       const row = latest.get(query.id);
       return row ? [row] : [];
     };
@@ -72,44 +77,39 @@ export class InstructionStore {
         this.fallback = undefined;
         return rows;
       }
-      this.fallback ??= new ValidatedJournal(this.path, instructionProjector());
+      this.fallback ??= new ValidatedJournal(this.path, instructionProjector);
       return this.fallback.readSelected(select);
     });
   }
 }
 
-function instructionProjector(): (content: string) => Projection {
-  let committed = "", validated = new Map<string, InstructionRecord>();
-  return (content) => {
-    // ValidatedJournal still reads the entire changed file and checks descriptor/path identity.
-    // Reuse requires comparing EVERY committed character, not assuming an append preserved the
-    // prefix. A rewrite/truncation restarts validation; a torn tail is never part of the cache.
-    const unchangedPrefix = content.startsWith(committed);
-    const latest = unchangedPrefix ? new Map(validated) : new Map<string, InstructionRecord>();
-    const boundary = content.lastIndexOf("\n") + 1;
-    for (const line of content.slice(unchangedPrefix ? committed.length : 0, boundary).split("\n")) {
-      if (line.trim() === "") continue;
-      const record = InstructionRecordSchema.parse(JSON.parse(line));
-      validateContinuation(latest.get(record.id), record);
-      latest.set(record.id, record);
+const instructionProjector: JournalFold<Projection> = {
+  initial: () => ({ latest: new Map(), targets: new Map(), unsettled: new Set(), order: new Map() }),
+  fold({ latest, targets, unsettled, order }, line) {
+    if (!line.trim()) return;
+    const record = InstructionRecordSchema.parse(JSON.parse(line));
+    const { id, targetSessionId } = record;
+    const prior = latest.get(id);
+    validateContinuation(prior, record);
+    if (!prior) order.set(id, latest.size);
+    latest.set(id, record);
+    if (["completed", "cancelled", "undelivered"].includes(record.status)) unsettled.delete(id);
+    else unsettled.add(id);
+
+    const effective = effectiveInstruction(record).targetSessionId;
+    const previous = prior && effectiveInstruction(prior).targetSessionId;
+    if (previous && previous !== targetSessionId && previous !== effective) {
+      const bucket = targets.get(previous)!;
+      bucket.delete(id);
+      if (!bucket.size) targets.delete(previous);
     }
-    // A rejected suffix must not publish partial records or poison the next validation.
-    committed = content.slice(0, boundary);
-    validated = latest;
-    const unsettled: InstructionRecord[] = [];
-    const targets = new Map<string, InstructionRecord[]>();
-    for (const row of latest.values()) {
-      if (!["completed", "cancelled", "undelivered"].includes(row.status)) unsettled.push(row);
-      const effective = effectiveInstruction(row).targetSessionId;
-      for (const target of effective === row.targetSessionId ? [effective] : [row.targetSessionId, effective]) {
-        const records = targets.get(target);
-        if (records) records.push(row);
-        else targets.set(target, [row]);
-      }
+    for (const target of effective === targetSessionId ? [effective] : [targetSessionId, effective]) {
+      const bucket = targets.get(target);
+      if (bucket) bucket.add(id);
+      else targets.set(target, new Set([id]));
     }
-    return { latest, targets, unsettled };
-  };
-}
+  },
+};
 
 function validateContinuation(prior: InstructionRecord | undefined, record: InstructionRecord): void {
   for (const receipt of record.continuations ?? []) {

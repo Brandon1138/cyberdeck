@@ -117,6 +117,25 @@ export class WorkerCoordinationStore {
     return withJournalExclusivity(this.path, () => this.evidence.read());
   }
 
+  /** Startup and deletion checks must still consult durable evidence. */
+  hasEvidenceOwnership(sessionIds: readonly string[], controller: string): Promise<boolean> {
+    return withJournalExclusivity(this.path, () => this.evidence.readSelected(({ subjects }) =>
+      subjects.some(s => sessionIds.includes(s.resources.sessionId ?? "")
+        && (s.lease.controller?.controllerId === controller || s.origin.creatorControllerId === controller))));
+  }
+
+  /** Select inside the validated projection. Preserve event order without cloning unrelated history. */
+  readEvidenceFor(ids: ReadonlySet<string>, residentIds: ReadonlySet<string>, controller: string | undefined) {
+    return withJournalExclusivity(this.path, () => this.evidence.readSelected(evidence => {
+      const audited = controller === undefined ? undefined : evidence.auditedSubjects.get(controller);
+      const subjects = evidence.subjects.filter(s => ids.has(s.resources.sessionId ?? "")
+        || residentIds.has(s.origin.creatorSessionId ?? "") || audited?.has(s.subjectId)
+        || (controller !== undefined && (s.origin.creatorControllerId === controller || s.lease.controller?.controllerId === controller)));
+      const selected = new Set(subjects.map(s => s.subjectId));
+      return { subjects, events: evidence.events.filter(event => selected.has(event.workerId)) };
+    }));
+  }
+
   async append(transaction: CoordinationTransaction): Promise<void> {
     const envelope = CoordinationTransactionSchema.parse({
       schemaVersion: WORKER_COORDINATION_SCHEMA_VERSION,

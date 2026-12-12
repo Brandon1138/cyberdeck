@@ -1,3 +1,4 @@
+import type { JournalFold } from "./validated-journal.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { realpathSync } from "node:fs";
@@ -46,17 +47,39 @@ export async function withBindingAuthority<T>(stateDirectory: string, work: () =
   void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
   return operation;
 }
-export function projectBindings(content: string): Map<string, OrchestratorBinding> {
-  const latest = new Map<string, OrchestratorBinding>(), lines = content.split("\n");
-  if (!content.endsWith("\n")) lines.pop();
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    const value: unknown = JSON.parse(line);
-    if (typeof value === "object" && value !== null && ("key" in value && value.key === STRIGOI_KEY || "kind" in value && value.kind === "resident")) continue;
-    const reset = OrchestratorBindingResetSchema.safeParse(value);
-    if (reset.success) { latest.delete(reset.data.key); continue; }
-    const binding = OrchestratorBindingSchema.parse(value);
-    latest.set(binding.key, binding);
-  }
-  return latest;
+
+export interface BindingProjection {
+  latest: Map<string, OrchestratorBinding>;
+  keysBySession: Map<string, Set<string>>;
+  legacyResident: boolean;
 }
+
+/** One replay for ordinary lookups and resident collision checks. Only the latter
+ * reject resident rows in the legacy log. They never become ordinary bindings. */
+export const bindingProjector: JournalFold<BindingProjection> = {
+  initial: () => ({ latest: new Map(), keysBySession: new Map(), legacyResident: false }),
+  fold(state, line) {
+    if (!line.trim()) return;
+    const value: unknown = JSON.parse(line);
+    if (typeof value === "object" && value !== null && ("key" in value && value.key === STRIGOI_KEY || "kind" in value && value.kind === "resident")) {
+      state.legacyResident = true;
+      return;
+    }
+    const { latest, keysBySession } = state;
+    const reset = OrchestratorBindingResetSchema.safeParse(value);
+    const change = reset.success ? reset.data : OrchestratorBindingSchema.parse(value);
+    const { key } = change;
+    const binding = "recordType" in change ? undefined : change;
+    const previous = latest.get(key);
+    if (previous && previous.sessionId !== binding?.sessionId) {
+      const keys = keysBySession.get(previous.sessionId)!;
+      keys.delete(key);
+      if (!keys.size) keysBySession.delete(previous.sessionId);
+    }
+    if (!binding) { latest.delete(key); return; }
+    latest.set(key, binding);
+    const keys = keysBySession.get(binding.sessionId) ?? new Set<string>();
+    keys.add(key);
+    keysBySession.set(binding.sessionId, keys);
+  },
+};

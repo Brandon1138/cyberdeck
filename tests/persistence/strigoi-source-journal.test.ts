@@ -20,29 +20,39 @@ async function fixture() {
   return { root, packets, archive, capture, journal: `${archive.path}l` };
 }
 
-it("persists 64/256/1024 captures with incremental writes and full post-append validation", async () => {
+it("verifies all journal bytes but parses only new links across 64/256/1024 captures", async () => {
   const f = await fixture(); const write = atomic.writeAtomicPrivateFile, open = fs.open;
-  let journalReplays = 0;
+  const parse = vi.spyOn(JSON, "parse");
+  let bytesRead = 0, linksParsed = 0;
   const writes: Array<{ path: string; bytes: number }> = [];
   vi.spyOn(atomic, "writeAtomicPrivateFile").mockImplementation(async (path, body) => { writes.push({ path, bytes: Buffer.byteLength(body) }); await write(path, body); });
   vi.spyOn(fs, "open").mockImplementation(async (path, flags, mode) => {
     const handle = await open(path, flags, mode);
     if (path === f.journal && flags === "r") {
-      const read = handle.readFile.bind(handle);
-      vi.spyOn(handle, "readFile").mockImplementation((...args: unknown[]) => { journalReplays++; return (read as (...args: unknown[]) => ReturnType<typeof read>)(...args); });
+      handle.readFile = async () => { throw new Error("Unbounded source journal read"); };
+      const read = handle.read.bind(handle);
+      handle.read = (async (...args: Parameters<typeof read>) => {
+        const block = await read(...args);
+        bytesRead += block.bytesRead;
+        return block;
+      }) as typeof read;
     }
     return handle;
   });
   for (let n = 0; n < 1024; n++) {
+    bytesRead = 0;
+    parse.mockClear();
     await f.capture(`original-${n}`);
+    expect(bytesRead).toBeGreaterThanOrEqual((await fs.stat(f.journal)).size);
+    linksParsed += parse.mock.calls.filter(([body]) => typeof body === "string" && body.startsWith('{"previous":')).length;
     if ([64, 256, 1024].includes(n + 1)) {
+      expect(linksParsed).toBe(n + 1);
+      bytesRead = 0;
       expect(await f.archive.list()).toHaveLength(n + 1);
+      expect(bytesRead).toBe(0);
       expect(writes.filter(w => w.path === f.archive.path)).toHaveLength(1);
       expect(writes.filter(w => w.path === f.journal)).toHaveLength(1); // initial empty journal only
       expect(writes.filter(w => w.path.endsWith(".head")).every(w => w.bytes < 128)).toBe(true);
-      // Each append is validated from disk; initialization creates no projection.
-      // Intervening unchanged loads reuse validation, never inferred append history.
-      expect(journalReplays).toBe(n + 1);
     }
   }
   const reopened = new StrigoiSourceArchive(f.root, f.packets);
@@ -144,4 +154,37 @@ it("does not let a returned source list mutate retained archive projections", as
   const sources = await f.archive.list(); sources[0]!.id = "forged"; sources[0]!.sessionIds!.length = 0;
   expect(await f.archive.list()).toEqual(await new StrigoiSourceArchive(f.root, f.packets).list());
   expect((await f.archive.pins()).has(identity.sessionId)).toBe(true);
+});
+
+it("selects isolated pins and duplicate keys without cloning the source list", async () => {
+  const f = await fixture(); await f.capture("first");
+  const clone = vi.spyOn(globalThis, "structuredClone");
+  expect(await f.archive.pins(["unrelated"])).toEqual(new Set());
+  expect(await f.archive.pins(["unrelated", identity.sessionId])).toEqual(new Set([identity.sessionId]));
+  const pins = await f.archive.pins();
+  (pins as Set<string>).clear();
+  expect(await f.archive.pins()).toEqual(new Set([identity.sessionId]));
+  await f.capture("first");
+  expect(JSON.stringify(clone.mock.calls)).not.toContain("coverageSourceId");
+  expect(await f.archive.list()).toHaveLength(1);
+});
+
+it("refuses to acknowledge a lost append even if the previous chain is still valid", async () => {
+  const f = await fixture(); await f.capture("first");
+  const original = await readFile(f.journal), head = await readFile(`${f.journal}.head`);
+  const open = privateFiles.openPrivateAppendFile;
+  vi.spyOn(privateFiles, "openPrivateAppendFile").mockImplementation(async path => {
+    const file = await open(path);
+    if (path === f.journal) {
+      const write = file.writeFile.bind(file);
+      vi.spyOn(file, "writeFile").mockImplementation(async (...args) => {
+        await write(...args);
+        await writeFile(path, original);
+      });
+    }
+    return file;
+  });
+  await expect(f.capture("second")).rejects.toThrow("STRIGOI_CORRUPT_PINS");
+  expect(await readFile(`${f.journal}.head`)).toEqual(head);
+  expect(await f.archive.list()).toHaveLength(1);
 });

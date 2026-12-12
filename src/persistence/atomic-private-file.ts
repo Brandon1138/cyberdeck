@@ -12,7 +12,11 @@ export async function syncPrivateFile(path: string): Promise<void> {
 }
 
 /** Host-owned state only. Readers see the previous or the fsynced replacement, never a prefix. */
-export async function writeAtomicPrivateFile(path: string, body: string): Promise<void> {
+export function writeAtomicPrivateFile(path: string, body: string): Promise<void> {
+  return writeAtomicPrivateBody(path, body);
+}
+
+export async function writeAtomicPrivateBody(path: string, body: string | AsyncIterable<Uint8Array>): Promise<void> {
   const directory = dirname(path);
   await ensurePrivateDirectory(directory);
   const temporary = `${path}.${randomUUID()}.pending`;

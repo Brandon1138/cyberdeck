@@ -49,9 +49,7 @@ import { BrokerServer } from "./server.js";
 import { FleetProjectService } from "./fleet-project-service.js";
 import { SessionRegistry } from "./session-registry.js";
 import { initialInstructionReceipt } from "../orchestration/session/recover-initial-instruction.js";
-import {
-  pruneLegacyTranscript,
-} from "../persistence/thread-transcript-store.js";
+import { pruneLegacyTranscript } from "../persistence/thread-transcript-store.js";
 import { ClaudeConversationBindingStore } from "../persistence/claude-conversation-bindings.js";
 import { CodexConversationBindingStore } from "../persistence/codex-conversation-bindings.js";
 import { CodexNativeAgentSources } from "../persistence/codex-native-agent-sources.js";
@@ -90,21 +88,9 @@ import { observeInstructionRepository } from "../orchestration/observed-instruct
 import { OrchestratorNotificationStore } from "../persistence/orchestrator-notification-store.js";
 import { createOrchestratorAttention } from "../persistence/orchestrator-attention-runtime.js";
 import { OrchestratorNoticeFiles } from "../persistence/orchestrator-notice-files.js";
-import {
-  detachCockpit,
-  launchCockpit,
-  preflightCockpit,
-} from "../tmux/cockpit.js";
-import {
-  openCheckoutInNvim,
-  openWorktreeInNvim,
-  selectSession,
-  worktreeSubject,
-} from "../nvim/open-worktree.js";
-import {
-  createFleetNvimLayoutHooks,
-  rebalanceNvimLayoutFromHook,
-} from "../nvim/layout-hook.js";
+import { detachCockpit, launchCockpit, preflightCockpit } from "../tmux/cockpit.js";
+import { openCheckoutInNvim, openWorktreeInNvim, selectSession, worktreeSubject } from "../nvim/open-worktree.js";
+import { createFleetNvimLayoutHooks, rebalanceNvimLayoutFromHook } from "../nvim/layout-hook.js";
 import { openInteractiveShell } from "../tmux/interactive-shell.js";
 import { runShellCommand } from "../runtime/shell-command.js";
 import { runClaudeTranscriptRebind } from "../providers/claude/transcript-hook.js";
@@ -303,6 +289,7 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
     createService: (store) => (observedCoordination = new ObservedWorkerCoordinationService({ store: activityCoordinationStore(store, activity) })),
   });
   await workerCoordination.start();
+  evidence.sources.attachRelevance(workerCoordination.service);
   const workerLeaseCredentials = new BrokerWorkerLeaseCredentialCustodian();
   const orchestratorLiveness = new OrchestratorSessionLiveness({
     directory: new OrchestratorControllerDirectory(orchestratorStore), withAuthority: (work) => orchestratorStore.withAuthority(work),
@@ -396,12 +383,8 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
     instructions,
   });
   workerEvents = new WorkerEventChannel(
-    workerCoordination.service,
-    registry,
-    orchestratorStore,
-    instructions,
-    undefined,
-    workerLeaseCredentials,
+    workerCoordination.service, registry, orchestratorStore, instructions,
+    undefined, workerLeaseCredentials,
   );
   // Nothing durable is composed here on purpose: an nvim address only means anything while the
   // nvim that owns the pane it was derived from is still running, which a restarted broker cannot
