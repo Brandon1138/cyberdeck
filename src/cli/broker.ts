@@ -7,7 +7,12 @@ export function registerBrokerCommands(program: Command, context: CliProgramCont
   const broker = program.command("broker").description("manage the durable broker process");
   broker.command("run").action(async () => {
     process.title = "cyberdeck-broker";
-    await toolkit.runBroker();
+    try {
+      await toolkit.runBroker();
+    } catch (error) {
+      // Startup may already have opened long-lived handles before a fatal recovery error.
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`, () => process.exit(1));
+    }
   });
   broker.command("start").action(startDetachedBroker);
   broker.command("status").action(async () => {

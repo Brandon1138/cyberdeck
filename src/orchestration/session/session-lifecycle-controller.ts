@@ -1,4 +1,4 @@
-import type { SessionRecord } from "../../domain/session.js";
+import { ProjectRootSchema, type SessionRecord } from "../../domain/session.js";
 import { selectExpiredThreads } from "../../domain/thread-retention.js";
 import { resolvedLaunchRecord } from "./launch-record.js";
 import { SessionCatalog } from "./session-catalog.js";
@@ -314,6 +314,15 @@ export class SessionLifecycleController {
     await this.assembly.cleanupLaunchArtifacts(runtime.record, "session-deleted");
     await this.catalog.options.store?.delete(sessionId);
     this.catalog.sessions.delete(sessionId);
+  }
+
+  async assignProject(sessionId: string, projectRoot: string | null): Promise<SessionRecord> {
+    const runtime = this.catalog.requireRuntime(sessionId);
+    const previous = runtime.record;
+    runtime.record = { ...previous, projectRoot: ProjectRootSchema.parse(projectRoot), updatedAt: new Date().toISOString() };
+    try { await this.catalog.persist(runtime); }
+    catch (error) { runtime.record = previous; throw error; }
+    return cloneRecord(runtime.record);
   }
 
   async rename(sessionId: string, name: string): Promise<SessionRecord> {

@@ -22,6 +22,17 @@ async function fixture() {
 }
 
 describe("Codex orchestrator RC ownership", () => {
+  it("keeps hook review out of the daemon across inherited settings changes", async () => {
+    const { source, home } = await fixture();
+    await home.prepare();
+    const config = "[features]\nhooks = true\nmemories = true\n";
+    await writeFile(join(source, "config.toml"), config);
+    await home.prepare();
+    expect(parse(await readFile(join(home.directory, "config.toml"), "utf8")).features)
+      .toEqual({ hooks: false, memories: true });
+    expect(await readFile(join(source, "config.toml"), "utf8")).toBe(config);
+  });
+
   it("shares login and conversations while separating configuration, installation, and daemon state", async () => {
     const { source, home } = await fixture();
     await writeFile(join(source, "installation_id"), "desktop-installation");

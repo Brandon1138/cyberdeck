@@ -176,85 +176,76 @@ The footer uses one dim horizontal separator above the composer and a second sep
 
 ### Fleet Header
 
-The header occupies the upper-left of Fleet and establishes identity, current orchestration context, and attention counts.
+The header names Cyberdeck and shows working, needs-you, and unread-reply totals. Model and effort
+belong to the selected session and new-session composer, never to an arbitrarily chosen Orc.
+Unknown runtime presence is not an intervention. Cached snapshots explicitly label counts as last
+confirmed. Preserve the existing mascot and palette; a narrow pane yields its pixels to text.
+
+### Projects, Orcs, and Workers
+
+The current Fleet surface is one ownership tree:
 
 ```text
- ▄████▄   Cyberdeck
-▟█▄██▄█▙  Codex Sol · high · ~/code/personal/mikoshi
-▌▌▌▌▐▐▐▐  4 live · 2 working · 1 needs input · 2 unread
+▾ Fleet Orcs
+    ▸ General coordinator                  Idle
+▾ Start Parking
+    ▾ Release Orc · 2 workers              Working
+        Payment fixes                      Working
+        Browser acceptance                 Needs you
+    ▸ Workers · 2 workers
+▸ Cyberdeck · 1 Orc · 4 workers
+▸ Workers · 3 workers
 ```
 
-- Reserve an `8ch` by `3-row` logo bay with a `2ch` gap before text. The final 8-bit Cyberdeck logo must fit this box without moving the metadata column.
-- The mark is the 8-bit Cyberdeck octopus above, rendered in Octo Violet from half-block and quadrant glyphs: a domed mantle, two notch eyes, and eight one-pixel tentacles. It is the only 8-bit artwork in the interface.
-- Render `Cyberdeck` in strong bold text.
-- The second line shows the bound orchestrator's friendly model, effort, and scope. The normal global binding is labeled `fleet`; an explicitly isolated workspace binding shows its shortened path. If none exists, show `No orchestrator · ctrl+o to choose` without implying a model default.
-- The summary prioritizes accurate `live`, `working`, `needs input`, and `unread` counts and wraps those entries intact. Activity counts describe live runtimes; unread spans live and historical conversations. Wider panes add history, unconfirmed ownership and nonzero live status counts when they fit. Runtime presence is separate from activity and verified outcome; inactive states are never folded into `done`. Cached displays explicitly label these counts as last confirmed.
-- Keep the full logo bay in regular and half-width cockpit panes. Below `64` columns, omit the logo pixels but retain the same header text order.
+An Orc's explicit `projectRoot` is display membership, independent of its authority scope, grant,
+process cwd, and worker leases. Null means Fleet; legacy records use their existing scope/cwd
+association. A peer is a sibling Orc, never a child of its creator. New Orc creation asks for a
+home after model and effort, defaulting to Fleet. `/project` assigns an existing managed session
+through the same project choices. Peer creation accepts `projectRoot` separately from `scope`.
 
-### Project Groups and Thread Rows
+Workers appear once beneath their current lease holder or recorded native parent. Unowned roots
+appear in the project's collapsible Workers group, or top-level Workers without a project. A
+handoff changes the owning branch. Project placement alone never implies ownership or permissions.
+Registered repository roots group worktrees; names are compact, with full paths in project selection
+and session detail. Empty projects do not occupy Live; `/view projects` lists registered projects, including empty ones, with add/remove controls.
 
-Project headings are shortened canonical working-directory paths rendered plainly — a path is structure, not state, so it takes no accent. Groups are separated by one blank row, not rules or boxes. Pinned groups and rows come first; manual ordering is stable and persisted. Unpinned peers use most-recent meaningful activity as the tiebreaker.
+Projects, Orcs with children, and Workers groups share Left/Right folding. Enter toggles group
+headings and opens/inspects sessions. Folds persist, and new activity never unfolds them. Counts and
+attention summaries stay on the heading, including collapsed Orc rows. Titles and literal status
+have priority at narrow widths. Model, effort, paths, provenance, and previews live in selected detail.
+Native workers retain their observed-only label and read-only controls. The legacy flat renderer
+retains its owner sigils; the current tree expresses ownership through nesting.
 
-A project heading is a navigable row of its own. `Up`/`Down` step onto it, empty `Enter` toggles collapse, and `Left`/`Right` collapse and expand explicitly. A collapsed heading reports how many threads it is hiding and removes them from navigation as well as paint. Project and History folds persist in the existing Fleet preferences.
+### Live, Attention, and History
 
-Live is the default view and means a current broker-owned runtime is present. Idle, blocked, stalled, limited, failed and stopping sessions remain visible until exit is confirmed. Runtime membership never derives from activity, task outcome, a pending instruction, a pin or age. Absent runtimes belong to History with their actual status and resumability intact. Unconfirmed runtime ownership has a separate counted disclosure; it is never counted as live or silently filed as history. Explicit project folds remain the operator's choice. Projects containing only history default to one compact heading; cursor traversal never expands one.
+These are the three primary tabs. Attention carries a deduplicated count so pending events remain discoverable from Live. Home reaches their navigable row; Left/Right focuses and Enter
+applies a tab. `/view` supplies the same choices plus optional flat Workers and Runtime unknown
+views. Live contains confirmed runtimes and observed current activity, with structural ancestors
+retained when needed. An inactive Orc with a current worker says Inactive. Historical siblings and
+unknown idle inventories stay out of Live. Explicit inspection and the stop/delete ladder retain
+only their same-ID target, never silently retargeting a neighbour.
 
-History discloses absent runtimes without discarding their conversations or claiming task success. Its first five rows use the existing show-more control; live rows have no cap. Live's explicit History folds are independent of the History tab. Legacy folds establish no automatic expansion in Live. Pins, ordering, ownership lenses, PR attribution and custody detail remain intact within these partitions. Focus follows durable IDs. Runtime loss moves thread focus onto its notice or History disclosure, making thread actions inert. An explicit inspection or stop/delete sequence reveals only its same-ID historical target without expanding the cohort. Deleting or filtering a row never silently arms its neighbour.
+History contains known absent sessions with their structural ancestors, without importing unrelated
+live siblings or asserting successful completion. Counts describe that view's retained tree.
+Attention contains interventions, unread assistant replies, and pending lifecycle events. A session
+appears only once even when it has several reasons for attention. A failure is red; runtime
+uncertainty and historical interruptions do not become generic red alerts.
 
-New interruptions and failed/limited exits produce one counted notice disclosure per project or the Orcs roster. The disclosure expands to inspectable entries; Enter on an entry reveals its conversation without attachment, resume or implicit acknowledgement. `/ack` explicitly acknowledges the focused entry or captured group of occurrences. The contextual footer states its scope. Reading a reply, cursor traversal and selection never acknowledge lifecycle attention. Acknowledgement changes no runtime status, task outcome or assistant unread state. Group acknowledgement cannot consume members or newer generations that arrived after focus was acquired.
+Lifecycle events retain their kind and timestamp. Enter opens the session; `/read` inspects and marks
+the reply read; `/ack` acknowledges the selected occurrence. `/ack all` acknowledges pending events
+within the current project filter. Acknowledgement does not change outcome or unread state. The
+existing generation watermarks prevent repeat alerts across refresh and restart and prevent an
+acknowledgement from consuming a newer generation. First use baselines historical exits.
 
-Lifecycle notices use durable runtime generations and the existing Fleet preference journal. First use baselines existing inactive history without announcing an interruption backlog; subsequent observations and broker-recovery losses create notices. Repeated snapshots and restarts cannot recreate acknowledged occurrences. Missing threads and a failed Fleet connection never manufacture exits. A disconnected display retains its last confirmed membership with an explicit cached-view label.
+Diagnostics exposes `r` to inspect Runtime unknown as a navigable list. Unknown process presence
+is never called live or silently treated as historical. It does not clutter the primary header.
 
-The functional Live / Unread / History controls form one navigable row. Home reaches it; Left/Right move its focus and Enter applies it. `/view live|unread|history` supplies the same path through the slash palette. Unread filters by genuine new assistant content; History filters to inactive rows and opens their disclosures. Folder, History, update-list and view-control focus display no unrelated selected-thread footer. Ctrl+W retains Fleet/Diagnostics switching.
+### Footer and Detail
 
-```text
-  ▾ ~/code/personal/cyberdeck
-▌ • Task title                 Codex Sol · high  Working      Beginning of latest reply…         2m
-  ▸ ~/code/other · 3 threads
-```
-
-The row order is fixed at both full and multiplexed widths:
-
-- Every navigable row opens with a two-cell gutter: `▌ ` when focused, two spaces otherwise. Thread titles therefore sit two cells inside their project heading.
-- The left rule is the only selection signal that depends on rendering rather than content, and it is a plain glyph, so focus survives `--no-color`. The focused title also goes bold and brighter; unselected titles are Cool Ash.
-- `·` marks every thread except a live one, which takes the filled `•`. The marker takes Completion Green for `Done`, Attention Amber for `Needs input`, Failure Red for `Failed`, Live Ice for `Working`, and Cool Ash otherwise. Both glyphs are one cell wide, so the shape change never shifts a column. The status label follows the same color rule, without the glyph.
-- Wide rows allocate roughly 36 percent to the task name, up to `20ch` to model/effort, `14ch` to literal status and `5ch` to age. Preview uses remaining space. Literal state and owner sigils retain priority; custody conflicts are budgeted ahead of supplementary PR/worktree columns.
-- Provider, worker role, sandbox, and raw session ID are not permanent columns. Show provider only as part of an unambiguous friendly model label. Put deeper metadata in thread detail or diagnostics.
-- Age is right-aligned and based on the latest meaningful prompt, assistant completion, or lifecycle transition. Selection, attachment, and Fleet refresh do not reset it.
-- A renamed title overrides the normalized initial task title and persists across restarts.
-
-At `80` to `99` columns, the same single-line structure is retained with narrower title, identity, and preview columns.
-
-```text
-▌ · Create iPhoneDoctor…  Opus · high  Idle       Shader background is ready…  2m
-```
-
-Below `80` columns, preview, PR and worktree columns yield to the task name. Model becomes a readable model name without effort and retains the `~` uncertainty marker. In `50`–`79` column panes, a concrete custody conflict takes that row's model slot, preserving model names on its healthy siblings; age yields below `60` if needed. Model can disappear in still narrower panes; below `45`, age also yields. Literal status and ownership remain legible. Full canonical model/effort and available metadata appear in selected detail; no new provider abbreviations are introduced. Every row stays single-line and is measured in terminal display cells, including non-ASCII paths and graphemes.
-
-Lease custody is not a permanent column either. `legacy`, `unowned`, and `adoptable` describe a lease an operator has no move to make about, and nearly every worker carries one, so no unowned state prints on a row; a group that shares one still states it once on its section heading, and the full five-field breakdown stays behind `ctrl+l`. The only tag left on a row is `conflict` or `anomaly`, which says the broker is contradicting itself.
-
-### Owner Sigils
-
-Provenance is a shape, not a hue. Every orchestrator wears a deterministic one-cell sigil drawn from `◆ ◇ ▲ △ ■ □ ● ○`, and the same sigil closes every worker row that orchestrator's lease currently holds. The glyph is a pure function of the durable controller identity, so it is the same across redraws, across `--no-color`, and across broker restarts, with no ledger to allocate or reconcile. A ninth concurrent orchestrator falls back to letters rather than to a shape nobody can tell apart at a glance; a collision moves the junior party, never the orchestrator the operator has been reading all session.
-
-```text
-  ▾ ~/code/personal/cyberdeck
-▌ • Orc alpha                  Opus · high    Working      Dispatching wave two…              2m  ◆
-  · Worker one                 Sol · high     Working      Rewriting the projection…          1m  ◆
-  · Worker two                 Sol · high     Idle          Tests pass…                       4m  ▲
-  · Worker three               Sol · high     Idle          Branch pushed…                    9m  ⊘
-  · Worker four                Opus · high    Idle          Scratch run…                     22m
-```
-
-Three states, not two:
-
-- A sigil means the lease substrate says that orchestrator holds this worker right now. Ownership is read from the current lease controller, never from the creator recorded at dispatch and never from the folder a row is grouped under — grouping is navigation, not authority. An adopted worker wears its new owner's sigil the moment the lease moves.
-- `⊘` means the worker was dispatched by an orchestrator and no controller holds it now. It is not the dead orchestrator's sigil, because nothing owns it, and it is not blank, because blank means something else.
-- No sigil at all means no controller ever held it: the operator started this one themselves. Absence is the mark, and there is no sigil for "you".
-
-Selection is also the ownership lens. While the selected row is an orchestrator, every worker row that orchestrator does not own drops to low intensity, and moving the selection off the row restores them. There is no mode, no keybinding, and no filtering of the navigation model — only intensity changes, so nothing the operator can act on is ever hidden. Roster rows never dim: the roster is what the sigil is being compared against. Under `--no-color` the lens is a deliberate no-op, since the sigils themselves are legible without it.
-
-Six broker-side custody hues shipped here first and were retired by this design. A hue can say "these rows go together" but never *which* orchestrator, because the only thing it could be matched against was the same hue again; and spending six palette slots on provenance broke the rule that color in this list carries state alone.
+The footer keeps navigation, fold, open/start, new Orc, and help controls short. It adds event actions
+in Attention and the delete action during the explicit stop/delete ladder. `?` exposes the full
+keyboard help; `/project` and `/ack` are also discoverable in the slash palette. Metadata and event
+explanations appear in selected detail, not duplicate rows beneath every branch.
 
 ### Attention States
 

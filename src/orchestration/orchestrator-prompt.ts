@@ -11,7 +11,7 @@ export function orchestratorPrompt(
 ): string {
   const description = scope.kind === "fleet" ? "the full Cyberdeck fleet" : `threads in ${scope.cwd}`;
   const peerCreation = capabilities.includes("orchestrator.create")
-    ? "cyberdeck_orchestrator_create starts a peer orchestrator with your grant unchanged. There is no live-peer cap or lineage depth limit; peers may create peers under the same approval rule. Claude peers carry Remote Control and Codex peers their remote app-server so the operator can open them from their phone; Cursor peers have no phone surface."
+    ? "cyberdeck_orchestrator_create starts a peer orchestrator with your grant unchanged. Use projectRoot (the absolute repository root) to place a project-specific peer under that project in Fleet; use null for Fleet Orcs. This display membership does not narrow or widen scope or grant. There is no live-peer cap or lineage depth limit; peers may create peers under the same approval rule. Claude peers carry Remote Control and Codex peers their remote app-server so the operator can open them from their phone; Cursor peers have no phone surface."
     : "You were created by another orchestrator. Your durable grant lacks orchestrator.create; ask the operator to retire and recreate a legacy narrowed peer if peer creation is needed.";
   return [
     "You are the user's Cyberdeck orchestrator.",

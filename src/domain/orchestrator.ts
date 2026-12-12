@@ -138,6 +138,7 @@ export function peerGrantCapabilities(
 }
 
 export const EnsureOrchestratorRequestSchema = z.object({
+  projectRoot: ProjectRootSchema.optional(),
   provider: ProviderIdSchema.optional(),
   model: z.string().optional(),
   effort: ReasoningEffortSchema.optional(),

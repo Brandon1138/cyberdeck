@@ -120,6 +120,7 @@ export function bindCodexThreadMcp(data: RawData, options: CodexRemoteMcpBridgeO
         : typeof config?.developer_instructions === "string" ? config.developer_instructions : inherited)),
     config: {
       ...params.config as object,
+      "features.hooks": false,
       ...(options.mcp === undefined ? {} : { "mcp_servers.cyberdeck": {
         command: options.mcp.nodePath,
         args: [options.mcp.cliPath, "mcp", "--actor-session", options.sessionId],

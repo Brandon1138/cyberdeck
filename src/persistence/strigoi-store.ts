@@ -44,16 +44,14 @@ export class StrigoiStore implements StrigoiRepository {
   }
   private enqueue<T>(work: () => Promise<T>): Promise<T> { return withBindingAuthority(this.stateDirectory, work); }
   /** Caller must hold withBindingAuthority for this state directory. */
-  async readWithinAuthority(): Promise<StrigoiState> { return structuredClone((await this.load()).state); }
-  read(): Promise<StrigoiState> { return this.enqueue(async () => structuredClone((await this.load()).state)); }
+  async readWithinAuthority(): Promise<StrigoiState> { return this.select((journal) => journal.state); }
+  read(): Promise<StrigoiState> { return this.enqueue(() => this.readWithinAuthority()); }
   retentionPins(): Promise<ReadonlySet<string>> {
-    return this.enqueue(async () => {
-      return (await this.load()).pins;
-    });
+    return this.enqueue(() => this.select((journal) => journal.pins));
   }
   confirmMutation(mutationId: string): Promise<void> {
     return this.enqueue(async () => {
-      if (!(await this.load()).mutations.has(mutationId)) throw new StrigoiStoreError("STRIGOI_MUTATION_CONFLICT", "Unknown resident mutation");
+      if (!await this.select((journal) => journal.mutations.has(mutationId))) throw new StrigoiStoreError("STRIGOI_MUTATION_CONFLICT", "Unknown resident mutation");
       try { await syncPrivateFile(this.path); } catch { throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal sync failed"); }
     });
   }
@@ -62,8 +60,11 @@ export class StrigoiStore implements StrigoiRepository {
       const parsed = StrigoiStateSchema.parse(next);
       if (!mutationId || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || parsed.revision !== expectedRevision + 1) throw new Error("Invalid Strigoi mutation");
       const requestHash = hash(expectedRevision, parsed);
-      const loaded = await this.load();
-      const previous = loaded.mutations.get(mutationId);
+      const loaded = await this.select((journal, ordinary) => ({
+        state: journal.state, previous: journal.mutations.get(mutationId), pins: journal.pins,
+        tail: journal.tail, committed: journal.tail.length ? journal.committed : "", ordinary,
+      }));
+      const previous = loaded.previous;
       if (previous) {
         if (previous.requestHash !== requestHash) throw new StrigoiStoreError("STRIGOI_MUTATION_CONFLICT", "Resident mutation ID reused");
         try { await syncPrivateFile(this.path); } catch { throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal sync failed"); }
@@ -77,7 +78,7 @@ export class StrigoiStore implements StrigoiRepository {
       this.checkCollision(parsed, loaded.ordinary);
       try {
         if (loaded.tail.length > 0) {
-          await writeAtomicPrivateFile(`${this.path}.tail-${randomUUID()}`, JSON.stringify({ encoding: "base64", bytes: loaded.tail.toString("base64") }) + "\n");
+          await writeAtomicPrivateFile(`${this.path}.tail-${randomUUID()}`, JSON.stringify({ encoding: "base64", bytes: Buffer.from(loaded.tail).toString("base64") }) + "\n");
           await writeAtomicPrivateFile(this.path, loaded.committed);
         }
         await this.journal.append({ revision: parsed.revision, mutationId, requestHash, state: parsed });
@@ -89,13 +90,16 @@ export class StrigoiStore implements StrigoiRepository {
   private checkCollision(state: StrigoiState, ordinary: Map<string, { sessionId: string }>): void {
     if (state.activeBinding && [...ordinary.values()].some((binding) => binding.sessionId === state.activeBinding?.sessionId)) throw new StrigoiStoreError("STRIGOI_SESSION_CONFLICT", "Resident session conflicts with ordinary binding", state.activeBinding.sessionId);
   }
-  private async load() {
+  private async select<T>(select: (journal: ReturnType<typeof projectResident>, ordinary: ReturnType<typeof projectLegacy>) => T): Promise<T> {
     const ordinary = await this.legacy.read();
-    const loaded = await this.journal.read().catch(() => { throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident journal unavailable or invalid"); });
-    // Both files are identity-checked on every read. A changed ordinary binding must still
-    // collide with an unchanged resident projection; neither cache grants independent authority.
-    this.checkCollision(loaded.state, ordinary);
-    return { ...loaded, tail: Buffer.from(loaded.tail), ordinary };
+    // A changed ordinary binding must still collide with an unchanged resident projection.
+    return this.journal.readSelected((journal) => {
+      this.checkCollision(journal.state, ordinary);
+      return select(journal, ordinary);
+    }).catch((error) => {
+      if (error instanceof StrigoiStoreError) throw error;
+      throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident journal unavailable or invalid");
+    });
   }
 }
 

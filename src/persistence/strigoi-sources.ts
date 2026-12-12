@@ -30,7 +30,7 @@ export class StrigoiSources implements StrigoiSourcePort {
     const state = await this.options.repository.read();
     if (!state.activeBinding) return false;
     const controller = orchestratorController(state.activeBinding).controllerId;
-    return (await this.options.coordination.load()).subjects.some((s) => ids.includes(s.resources.sessionId ?? "")
+    return (await this.options.coordination.readEvidence()).subjects.some((s) => ids.includes(s.resources.sessionId ?? "")
       && (s.lease.controller?.controllerId === controller || s.origin.creatorControllerId === controller));
   }
   async event(event: ThreadEvent): Promise<void> {
@@ -45,10 +45,10 @@ export class StrigoiSources implements StrigoiSourcePort {
     if (residentIds.size === 0) return [];
     const ids = new Set([...residentIds, ...await archive.pins()]);
     const controller = state.activeBinding ? orchestratorController(state.activeBinding).controllerId : undefined;
-    const coordinated = await coordination.load();
+    const coordinated = await coordination.readEvidence();
     const subjects = coordinated.subjects.filter((s) => ids.has(s.resources.sessionId ?? "")
       || residentIds.has(s.origin.creatorSessionId ?? "") || (controller !== undefined && (s.origin.creatorControllerId === controller || s.lease.controller?.controllerId === controller))
-      || coordinated.audits.some((a) => a.subjectId === s.subjectId && controller !== undefined && [a.actor.controllerId, a.priorController?.controllerId, a.newController?.controllerId].includes(controller)));
+      || (controller !== undefined && coordinated.auditedSubjects.get(controller)?.has(s.subjectId)));
     for (const subject of subjects) {
       if (subject.resources.sessionId) ids.add(subject.resources.sessionId);
       await archive.capture("worker-event", `ownership:${subject.subjectId}`, subject, subject.resources.sessionId ? [subject.resources.sessionId] : []);

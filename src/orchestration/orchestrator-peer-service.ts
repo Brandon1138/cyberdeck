@@ -1,3 +1,4 @@
+import { ProjectRootSchema } from "../domain/session.js";
 import { admitted, type StrigoiAdmission } from "./strigoi-admission.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -32,6 +33,7 @@ export const AgentCreateOrchestratorParamsSchema = z.object({
   effort: ReasoningEffortSchema.optional(),
   cwd: z.string().min(1),
   scope: z.enum(["workspace", "fleet"]).default("fleet"),
+  projectRoot: ProjectRootSchema.optional(),
   name: z.string().trim().min(1).max(120).optional(),
   brief: z.string().trim().min(1).max(PEER_BRIEF_MAX_CHARS).optional(),
   reason: z.string().trim().min(1).max(500),
@@ -181,6 +183,7 @@ export class OrchestratorPeerService {
       model: existing.model ?? request.model,
       ...(existing.effort === undefined ? {} : { effort: existing.effort }),
       scope: existing.scope,
+      ...(session?.projectRoot === undefined ? {} : { projectRoot: session.projectRoot }),
       createdBy: {
         sessionId: existing.createdBy!.sessionId,
         ...(existing.createdBy!.depth === undefined ? {} : { depth: existing.createdBy!.depth }),
@@ -230,6 +233,7 @@ export class OrchestratorPeerService {
       ...(request.effort === undefined ? {} : { effort: request.effort }),
       cwd: request.cwd,
       scope: request.scope,
+      ...(request.projectRoot === undefined ? {} : { projectRoot: request.projectRoot }),
     };
     await this.appendAudit("orchestrator.create.requested", actor, {
       actorSessionId: actor,
@@ -313,6 +317,7 @@ export class OrchestratorPeerService {
       model: request.model,
       ...(created.binding.effort === undefined ? {} : { effort: created.binding.effort }),
       scope: created.binding.scope,
+      ...(request.projectRoot === undefined ? {} : { projectRoot: request.projectRoot }),
       createdBy: { sessionId: actor, depth, approval },
       grant: [...created.binding.grant.capabilities],
       brief: { delivery: "not-requested" },

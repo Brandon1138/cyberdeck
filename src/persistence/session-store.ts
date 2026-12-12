@@ -1,5 +1,6 @@
+import { ValidatedJournal } from "./validated-journal.js";
 import { randomUUID } from "node:crypto";
-import { open, readFile, rename, rm } from "node:fs/promises";
+import { open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { SessionRecordSchema, type SessionRecord } from "../domain/session.js";
@@ -29,6 +30,7 @@ export interface SessionStoreOptions {
 /** Append-only, fsynced latest-state catalog for durable interactive conversations. */
 export class SessionStore {
   readonly path: string;
+  private readonly catalog: ValidatedJournal<SessionRecord[]>;
   private writeTail = Promise.resolve();
 
   constructor(
@@ -36,6 +38,7 @@ export class SessionStore {
     private readonly options: SessionStoreOptions = {},
   ) {
     this.path = join(stateDirectory, "sessions", "catalog.jsonl");
+    this.catalog = new ValidatedJournal(this.path, { lines: projectCatalog });
   }
 
   async put(record: SessionRecord): Promise<void> {
@@ -59,25 +62,7 @@ export class SessionStore {
   }
 
   async load(): Promise<SessionRecord[]> {
-    const content = await readFile(this.path, "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return "";
-      throw error;
-    });
-    const lines = content.split("\n");
-    if (!content.endsWith("\n")) lines.pop();
-    const latest = new Map<string, SessionRecord>();
-    for (const [index, line] of lines.entries()) {
-      if (line.trim() === "") continue;
-      let parsed: z.infer<typeof SessionStoreEnvelopeSchema>;
-      try {
-        parsed = SessionStoreEnvelopeSchema.parse(JSON.parse(line));
-      } catch (error) {
-        throw new Error(`Invalid session catalog record at line ${index + 1}`, { cause: error });
-      }
-      if (parsed.recordType === "session.deleted") latest.delete(parsed.sessionId);
-      else latest.set(parsed.record.id, parsed.record);
-    }
-    return [...latest.values()];
+    return this.catalog.read();
   }
 
   /**
@@ -130,4 +115,22 @@ export class SessionStore {
     });
     await this.writeTail;
   }
+}
+
+async function projectCatalog(lines: AsyncIterable<string>): Promise<SessionRecord[]> {
+  const latest = new Map<string, SessionRecord>();
+  let lineNumber = 0;
+  for await (const line of lines) {
+    lineNumber++;
+    if (line.trim() === "") continue;
+    let parsed: z.infer<typeof SessionStoreEnvelopeSchema>;
+    try {
+      parsed = SessionStoreEnvelopeSchema.parse(JSON.parse(line));
+    } catch (error) {
+      throw new Error(`Invalid session catalog record at line ${lineNumber}`, { cause: error });
+    }
+    if (parsed.recordType === "session.deleted") latest.delete(parsed.sessionId);
+    else latest.set(parsed.record.id, parsed.record);
+  }
+  return [...latest.values()];
 }

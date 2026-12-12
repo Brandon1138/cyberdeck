@@ -221,7 +221,11 @@ describe("broker durable startup", () => {
     await new SessionStore(directory).put(finished);
 
     const first = await runBroker(socketPath, directory);
-    await first.close();
+    try {
+      await expect(runBroker(join(directory, "second.sock"), directory)).rejects.toMatchObject({
+        code: "BROKER_ALREADY_RUNNING",
+      });
+    } finally { await first.close(); }
 
     const second = await runBroker(socketPath, directory);
     const client = await RpcClient.connect(socketPath);

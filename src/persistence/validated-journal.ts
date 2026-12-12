@@ -1,4 +1,5 @@
-import { open, stat } from "node:fs/promises";
+import { committedFileLines } from "./complete-jsonl-lines.js";
+import { open, stat, type FileHandle } from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { openPrivateAppendFile } from "./private-files.js";
 
@@ -19,9 +20,12 @@ export class ValidatedJournal<T> {
   private tail = Promise.resolve();
   private cached: { version: string; projection: T } | undefined;
   constructor(private readonly path: string,
-    private readonly projector: ((content: string) => T) | { bytes: (content: Buffer) => T }) {}
+    private readonly projector: ((content: string) => T) | { bytes: (content: Buffer) => T }
+      | { lines: (lines: AsyncIterable<string>) => Promise<T> }) {}
 
-  private project(content: Buffer): T {
+  private async project(file?: FileHandle): Promise<T> {
+    if (typeof this.projector === "object" && "lines" in this.projector) return this.projector.lines(committedFileLines(file));
+    const content = file ? await file.readFile() : Buffer.alloc(0);
     return typeof this.projector === "function"
       ? this.projector(content.toString("utf8")) : this.projector.bytes(content);
   }
@@ -40,13 +44,13 @@ export class ValidatedJournal<T> {
         });
         if (file === undefined) {
           this.cached = undefined;
-          return structuredClone(select(this.project(Buffer.alloc(0))));
+          return structuredClone(select(await this.project()));
         }
         try {
           const before = version(await file.stat({ bigint: true }));
           const projection = this.cached?.version === before
             ? this.cached.projection
-            : this.project(await file.readFile());
+            : await this.project(file);
           const after = version(await file.stat({ bigint: true }));
           const current = await stat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
             if (error.code === "ENOENT") return undefined;

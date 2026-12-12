@@ -50,11 +50,11 @@ export const ThreadAttentionStateSchema = z.enum([
  */
 export const MAX_IMAGE_ATTACHMENTS = 8;
 
-/** Optional placement in the Fleet tree, independent of control scope. */
-export const ProjectRootSchema = z.string().refine(isAbsolute, "projectRoot must be an absolute path");
+/** Display membership only; null explicitly places an Orc in Fleet. Never grants authority. */
+export const ProjectRootSchema = z.string().refine(isAbsolute, "projectRoot must be an absolute path").nullable();
 
 export const StartSessionRequestSchema = z.object({
-  projectRoot: ProjectRootSchema.nullish(),
+  projectRoot: ProjectRootSchema.optional(),
   provider: ProviderIdSchema,
   cwd: z.string().refine(isAbsolute, "cwd must be an absolute path"),
   detached: z.boolean(),

@@ -89,7 +89,7 @@ export class BrokerServer {
       await unlink(this.options.socketPath).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
       });
-    })();
+    })().finally(() => this.options.onClosed?.());
     return this.closePromise;
   }
 

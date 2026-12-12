@@ -48,6 +48,7 @@ export interface ConnectionContext {
   fleetSubscription?: { unsubscribe: () => void; timer?: ReturnType<typeof setTimeout> };
 }
 export interface BrokerServerOptions {
+  onClosed?: () => void;
   nativeAgents?: {
     readonly notice?: string | undefined;
     list(sessions: readonly import("../../domain/session.js").SessionRecord[]): Promise<import("../../domain/fleet-projection.js").FleetProjectionSnapshot["threads"]>;

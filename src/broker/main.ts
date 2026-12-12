@@ -60,7 +60,7 @@ import { FleetPreferenceStore } from "../persistence/fleet-preference-store.js";
 import { FleetDetachStore } from "../persistence/fleet-detach-store.js";
 import { WorkerPreferenceStore } from "../persistence/worker-preference-store.js";
 import { ProviderPermissionPreferenceStore } from "../persistence/provider-permission-preference-store.js";
-import { ensurePrivateDirectory } from "../persistence/private-files.js";
+import { tryAcquireFileLock } from "../persistence/journal-exclusivity.js";
 import { OrchestratorManager } from "../orchestration/orchestrator-manager.js";
 import { OrchestratorControllerDirectory } from "../orchestration/orchestrator-controller-directory.js";
 import { OrchestratorSessionLiveness } from "../orchestration/orchestrator-session-liveness.js";
@@ -178,7 +178,25 @@ export async function runBroker(
   socketPath = brokerSocketPath,
   stateDirectory = appStateDirectory,
 ): Promise<BrokerServer> {
-  await ensurePrivateDirectory(stateDirectory);
+  // Recovery writes to single-writer stores before the RPC socket begins listening.
+  const unlock = await tryAcquireFileLock(resolve(stateDirectory, "broker.lock.sqlite"));
+  if (!unlock) throw Object.assign(new Error("A Cyberdeck broker is already starting or running"), { code: "BROKER_ALREADY_RUNNING" });
+  let held = true;
+  const release = () => {
+    if (held) unlock();
+    held = false;
+  };
+  try {
+    return await startBroker(socketPath, stateDirectory, release);
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function startBroker(socketPath: string, stateDirectory: string, release: () => void): Promise<BrokerServer> {
+  const notificationInbox = new OrchestratorNotificationStore(stateDirectory);
+  await notificationInbox.load();
   const evidence = composeStrigoiEvidence(stateDirectory);
   const { orchestratorStore, artifactStore, instructionStore, workflowStore } = evidence;
   const journal = new Journal(stateDirectory);
@@ -294,10 +312,6 @@ export async function runBroker(
     custody: { credentials: workerLeaseCredentials, subjects: workerCoordination.service },
   });
   await orchestratorLiveness.start();
-  // The notification feed replays its inbox before anything can write to it, and observes the
-  // coordination substrate and the instruction repository through the two seams composed above.
-  const notificationInbox = new OrchestratorNotificationStore(stateDirectory);
-  await notificationInbox.load();
   // Each launch context has its own cached catalog. Codex stays on the first-party probe;
   // Cursor asks `agent models` through the same parser, and the two listings do not share a cache.
   const workerCapabilities = new WorkerCapabilityCatalog();
@@ -443,6 +457,7 @@ export async function runBroker(
   };
 
   server = new BrokerServer({
+    onClosed: release,
     activity, strigoi: strigoi.control, executionHealth: executionRuntime.health,
     renewExecutionAttempt: async (input) => {
       if (!workerCoordination.service.hasCurrentLease(input)) return "not-running";
@@ -480,8 +495,13 @@ export async function runBroker(
     onShutdown: () => { void shutdown("request"); },
   });
   await server.listen();
-  strigoi.start();
-  await journal.append(brokerEvent("broker.started", { socketPath, pid: process.pid }));
+  try {
+    await journal.append(brokerEvent("broker.started", { socketPath, pid: process.pid }));
+    strigoi.start();
+  } catch (error) {
+    await server.close();
+    throw error;
+  }
 
   process.once("SIGINT", () => { void shutdown("SIGINT"); });
   process.once("SIGTERM", () => { void shutdown("SIGTERM"); });
@@ -492,7 +512,6 @@ const invokedPath = process.argv[1] === undefined ? undefined : resolve(process.
 if (invokedPath === fileURLToPath(import.meta.url)) {
   process.title = "cyberdeck-broker";
   await runBroker().catch((error) => {
-    process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
-    process.exitCode = 1;
+    process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`, () => process.exit(1));
   });
 }

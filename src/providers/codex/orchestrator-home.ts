@@ -97,6 +97,8 @@ export class CodexOrchestratorHome implements CodexOrchestratorHomePort {
     // Keep preferences and MCP configuration, while the daemon itself defaults to OpenAI.
     // CLI -c overrides alone do not change the daemon's default thread-list provider.
     config.model_provider = "openai";
+    // Startup hook discovery runs in the dedicated daemon before a thread exists.
+    config.features = { ...config.features as object, hooks: false };
     delete config.openai_base_url;
     const providers = config.model_providers as Record<string, unknown> | undefined;
     if (providers) delete providers.openai;
