@@ -6,6 +6,7 @@ import {
 
 export interface StartupSessionCatalog {
   load(): Promise<SessionRecord[]>;
+  compactIfNeeded?(): Promise<void>;
   compact(records: readonly SessionRecord[]): Promise<void>;
 }
 
@@ -35,7 +36,10 @@ export async function retainStartupThreads(
   const loaded = await ports.catalog.load();
   if (ports.skipDestructiveRetention) return loaded;
   const expired = new Set(selectExpiredThreads(loaded, policy, now).filter((id) => !ports.protectedSessionIds?.has(id)));
-  if (expired.size === 0) return loaded;
+  if (expired.size === 0) {
+    await ports.catalog.compactIfNeeded?.();
+    return loaded;
+  }
 
   await Promise.allSettled(
     loaded
