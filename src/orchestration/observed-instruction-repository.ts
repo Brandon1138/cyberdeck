@@ -7,7 +7,8 @@ export function observeInstructionRepository(
   onPut: (record: InstructionRecord) => void,
 ): InstructionRepository {
   return {
-    ...(store.listUnsettled && { listUnsettled: store.listUnsettled.bind(store) }),
+    ...(store.get && { get: (id: string) => store.get!(id) }),
+    ...(store.listUnsettled && { listUnsettled: () => store.listUnsettled!() }),
     list: (targetSessionId) => store.list(targetSessionId),
     async put(record) {
       await store.put(record);

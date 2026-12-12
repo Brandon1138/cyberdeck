@@ -201,6 +201,7 @@ export interface SessionInstructionPort extends SessionLookupPort {
 }
 
 export interface InstructionRepository {
+  get?(id: string): Promise<InstructionRecord | undefined>;
   listUnsettled?(): Promise<InstructionRecord[]>;
   list(targetSessionId?: string): Promise<InstructionRecord[]>;
   put(record: InstructionRecord): Promise<void>;

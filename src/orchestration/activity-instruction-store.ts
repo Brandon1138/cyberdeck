@@ -10,6 +10,7 @@ export function activityInstructionStore(store: InstructionRepository, recorder:
   capture?: (record: InstructionRecord, session: SessionRecord | undefined) => Promise<void>,
 ): InstructionRepository {
   return {
+    ...(store.get && { get: store.get.bind(store) }),
     ...(store.listUnsettled && { listUnsettled: store.listUnsettled.bind(store) }),
     list: (id) => store.list(id),
     put: async (record) => {
