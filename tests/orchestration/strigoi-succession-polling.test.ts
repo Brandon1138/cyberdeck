@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { InstructionQueue } from "../../src/orchestration/instruction-queue.js";
 import { StrigoiControl } from "../../src/orchestration/strigoi-control.js";
 import { StrigoiDelivery } from "../../src/orchestration/strigoi-delivery.js";
+import { StrigoiTurns } from "../../src/orchestration/strigoi-turns.js";
 import { successionFixture } from "./strigoi-succession-fixture.js";
 
 type Fixture = Awaited<ReturnType<typeof successionFixture>>;
@@ -38,7 +39,7 @@ it("retries the first journal read EIO after renewal from the timer alone", asyn
   const f = await fixture(), { lifecycle, succession } = f.runtime;
   await succession!.renew(1, "read outage", "renew");
   const { poll } = timers(f);
-  const read = vi.spyOn(f.bindings.strigoi["journal"], "readSelected")
+  const read = vi.spyOn(f.bindings.strigoi["journal"], "readSnapshot")
     .mockRejectedValueOnce(Object.assign(new Error("journal read"), { code: "EIO" }));
   lifecycle.wakeSuccession(f.now());
   await poll(0);
@@ -58,10 +59,40 @@ it("retries the first journal read EIO after renewal from the timer alone", asyn
 
 it("does not turn a journal validation failure into a transient storage retry", async () => {
   const f = await fixture(), { lifecycle } = f.runtime;
-  vi.spyOn(f.bindings.strigoi["journal"], "readSelected").mockRejectedValueOnce(new SyntaxError("invalid record"));
-  await expect(lifecycle.reconcile()).rejects.toMatchObject({ code: "STRIGOI_CORRUPT_STATE" });
+  const cause = new SyntaxError("invalid record");
+  vi.spyOn(f.bindings.strigoi["journal"], "readSnapshot").mockRejectedValueOnce(cause);
+  await expect(lifecycle.reconcile()).rejects.toMatchObject({ code: "STRIGOI_CORRUPT_STATE", cause });
   expect(lifecycle.wakeSuccession).not.toHaveBeenCalled();
   expect(f.submitted).toHaveLength(0);
+});
+
+it.each([101_600, 120_000])("keeps the first checkpoint deadline when readiness changes at %i ms", async changeAt => {
+  const f = await fixture(), { lifecycle, succession } = f.runtime;
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const t = await succession!.renew(1, "changing readiness", "renew");
+  const truth = f.registry.workerTruth(t.predecessor!.sessionId);
+  vi.spyOn(f.registry, "workerTruth").mockReturnValue({ ...truth, state: "idle", modalOpen: false });
+  const ready = vi.spyOn(f.registry, "readyForInstruction").mockResolvedValue(false);
+  const turns = new StrigoiTurns(f.registry, f.transcripts, async () => "checkpoint");
+  vi.spyOn(f.turns, "boundary").mockImplementation(turns.boundary.bind(turns));
+  const { tick, poll, wake } = timers(f);
+  const start = Date.parse(t.requestedAt!);
+  const checkAt = async (elapsed: number) => {
+    ready.mockClear();
+    if (elapsed === changeAt) ready.mockResolvedValueOnce(true);
+    await poll(start + elapsed - f.now());
+    expect(ready).toHaveBeenCalledTimes(elapsed === changeAt ? 2 : 1);
+  };
+  await lifecycle.reconcile();
+  for (let delay = 800; delay < 51_200; delay *= 2) await poll(delay);
+  await checkAt(101_600);
+  expect(wake.mock.calls.at(-1)![0]).toBe(start + 120_000);
+  await tick(start + 119_999 - f.now());
+  expect((await lifecycle.inspect()).state.hold).toBeUndefined();
+  await checkAt(120_000);
+  expect(f.submitted).toHaveLength(0);
+  expect((await lifecycle.inspect()).state.hold?.code).toBe("awaiting-safe-boundary");
+  expect(wake.mock.calls.at(-1)![0]).toBeGreaterThan(f.now());
 });
 
 it.each([
@@ -112,7 +143,7 @@ function wireDelivery(f: Fixture, demand = async () => false) {
   Object.assign(f.delivery, { flush: () => delivery.flush(), needsAdoption: delivery.needsAdoption.bind(delivery) });
   const control = new StrigoiControl({ repository: f.bindings.strigoi, registry: f.registry, admission,
     lifecycle, continuity: continuity!, succession: succession!, delivery, validateSelection: async () => {} });
-  return { control, flush };
+  return { control, flush, delivery, instructions };
 }
 
 it.each(["before", "after"])("keeps an explicit submit wake fired %s a capped deferred-adoption poll returns", async timing => {
@@ -194,14 +225,93 @@ it("preserves a durable launch deadline across an in-flight wake", async () => {
   expect(f.spawn).toHaveBeenCalledTimes(2);
 });
 
+async function passiveFixture() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const f = await fixture();
+  // Remove the unrelated native poll before enabling lifecycle timers and registry delivery.
+  vi.clearAllTimers();
+  return f;
+}
+
+it("replays one suppressed flush on the first resident after timer recovery without another update", async () => {
+  const f = await passiveFixture(), { lifecycle } = f.runtime;
+  expect(f.original.transition?.predecessor).toBeUndefined();
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  vi.spyOn(Date, "now").mockImplementation(f.now);
+  const { control, delivery, instructions, flush } = wireDelivery(f);
+  const submit = vi.spyOn(f.registry, "submitInstruction").mockImplementation(async (...args) =>
+    args[5]!(async () => ({ state: "rendered" as const, at: new Date().toISOString() })));
+  const subscribe = vi.spyOn(f.registry, "onSessionUpdate");
+  const { reconcile, tick, poll } = timers(f);
+  instructions.start();
+  try {
+    f.runtime.start();
+    await setImmediate();
+    await reconcile.mock.results[0]!.value;
+    await setImmediate();
+    await flush.mock.results[0]!.value;
+    const prepare = delivery.prepare.bind(delivery);
+    vi.spyOn(delivery, "prepare").mockImplementationOnce((...args) => {
+      vi.spyOn(f.bindings.strigoi["journal"], "readSnapshot")
+        .mockRejectedValueOnce(Object.assign(new Error("delivery read"), { code: "EIO" }));
+      return prepare(...args);
+    });
+    const queued = await control.submit("passive resident input", randomUUID());
+    expect(queued.status).toBe("queued");
+    expect(submit).not.toHaveBeenCalled();
+    flush.mockClear();
+    vi.spyOn(f.bindings["journal"], "readSelected")
+      .mockRejectedValueOnce(Object.assign(new Error("binding read"), { code: "EIO" }));
+    subscribe.mock.calls[0]![0]("unrelated");
+    await setImmediate();
+    await reconcile.mock.results.at(-1)!.value;
+    expect((await lifecycle.inspect()).state.hold?.code).toBe("succession-io-error");
+    await tick(799);
+    expect(flush).not.toHaveBeenCalled();
+    await poll(1);
+    await setImmediate();
+    expect(flush).toHaveBeenCalledOnce();
+    await flush.mock.results[0]!.value;
+    expect((await lifecycle.inspect()).state.hold).toBeUndefined();
+    await tick(600_000);
+    expect(reconcile).toHaveBeenCalledTimes(3); // startup, update, retry
+    const record = (await instructions.list()).find(r => r.id === queued.id);
+    expect({ flushes: flush.mock.calls.length, attempts: submit.mock.calls.length, status: record?.status })
+      .toEqual({ flushes: 1, attempts: 1, status: "rendered" });
+    expect(f.onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("EIO"));
+  } finally { instructions.stop(); await instructions.drain(); }
+});
+
+it("discards the suppressed passive flush when disposed during storage recovery", async () => {
+  const f = await passiveFixture(), { lifecycle } = f.runtime;
+  const { flush } = wireDelivery(f);
+  const { reconcile, poll } = timers(f);
+  vi.spyOn(f.bindings["journal"], "readSelected")
+    .mockRejectedValueOnce(Object.assign(new Error("binding read"), { code: "EIO" }));
+  f.runtime.start();
+  await setImmediate();
+  await reconcile.mock.results[0]!.value;
+  expect((await lifecycle.inspect()).state.hold?.code).toBe("succession-io-error");
+  const active = lifecycle.reconcileActive.bind(lifecycle);
+  vi.spyOn(lifecycle, "reconcileActive").mockImplementationOnce(async epoch => {
+    await active(epoch);
+    f.runtime.dispose();
+  });
+  await poll(1000);
+  await setImmediate();
+  expect(lifecycle.reconcileActive).toHaveBeenCalledOnce();
+  expect(flush).not.toHaveBeenCalled();
+});
+
 it("blocks subscription flushes during a storage hold and recovers on the timer", async () => {
   const f = await fixture(), { lifecycle, succession } = f.runtime;
+  // Launch the successor under fake time so its 1.5 s native poll cannot add a sixth update.
+  const { reconcile, poll } = timers(f);
   const t = await succession!.renew(1, "delivery", "renew");
   expect((await f.drive(t.id)).transition?.phase).toBe("complete");
   const { flush } = wireDelivery(f);
   const list = vi.spyOn(f.evidence.instructionStore, "list").mockRejectedValue(Object.assign(new Error("instructions"), { code: "EIO" }));
   const subscribe = vi.spyOn(f.registry, "onSessionUpdate");
-  const { reconcile, poll } = timers(f);
   f.runtime.start();
   const update = subscribe.mock.calls[0]![0];
   for (let i = 0; i <= 5; i++) {
