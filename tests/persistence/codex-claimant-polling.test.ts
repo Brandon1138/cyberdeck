@@ -50,6 +50,116 @@ async function actor(marked = true) {
 }
 
 describe("host Codex claimant polling", () => {
+  it.each(["stat", "projection open"])("rejects foreign frames appended after warm rollout %s", async phase => {
+    const { input, transcriptPath } = await actor();
+    const seen: string[] = [];
+    const reader = new ThreadTranscriptStore(root, { codexConversations: bindings, codexSessionsDirectory: sessions,
+      continuity: { event: async () => {}, beforeDelete: async () => {},
+        native: async (_id, _offset, message) => { seen.push(message.text); } } });
+    const poll = () => reader.observeProviderTurns(input);
+    expect(await poll()).toMatchObject({ turns: [{ text: "answer" }] });
+    expect(seen).toContain("answer");
+    seen.length = 0;
+    let injected = false;
+    const inject = async (path: unknown) => {
+      if (injected || path !== transcriptPath) return;
+      injected = true;
+      await fs.appendFile(transcriptPath, marker(randomUUID())
+        + frame("event_msg", { type: "task_complete", turn_id: "two", last_agent_message: "foreign" }));
+    };
+    const { stat, open } = fs;
+    if (phase === "stat") {
+      vi.spyOn(fs, "stat").mockImplementation(async (...args) => {
+        const info = await stat(...args);
+        await inject(args[0]);
+        return info;
+      });
+    } else {
+      vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+        const file = await open(...args);
+        await inject(args[0]);
+        return file;
+      });
+    }
+    const result = await poll();
+    expect(injected).toBe(true);
+    expect.soft(seen).toEqual([]);
+    expect(result).toMatchObject({ nativeSourceStatus: "conflict", turns: [], nativeFallbackAllowed: false });
+    expect(await poll()).toMatchObject({ nativeSourceStatus: "conflict", turns: [] });
+  });
+
+  it.each(["metadata", "warm metadata", "projection"])("rejects an in-place sibling claim during %s", async phase => {
+    const { input, binding, transcriptPath } = await actor();
+    const sibling = (await actor()).binding;
+    const siblingPath = join(bindings.directory, sibling.sessionId + ".json");
+    if (phase !== "metadata") await bindings.claimants(binding.nativeSessionId);
+    let injected = false;
+    const inject = () => {
+      if (injected) return;
+      injected = true;
+      syncFs.writeFileSync(siblingPath, JSON.stringify({ ...sibling, nativeSessionId: binding.nativeSessionId }) + "\n");
+    };
+    const { createReadStream } = syncFs;
+    vi.spyOn(syncFs, "createReadStream").mockImplementation((...args) => {
+      if (phase !== "projection" && args[0] === transcriptPath) inject();
+      return createReadStream(...args);
+    });
+    const reader = new ThreadTranscriptStore(root, { codexConversations: bindings, codexSessionsDirectory: sessions,
+      continuity: { event: async () => {}, beforeDelete: async () => {},
+        native: async () => { if (phase === "projection") inject(); } } });
+    const result = await reader.observeProviderTurns(input);
+    expect(injected).toBe(true);
+    expect(result).toMatchObject({ nativeSourceStatus: "conflict", turns: [], nativeFallbackAllowed: false });
+    expect(await bindings.claimants(binding.nativeSessionId)).toHaveLength(2);
+  });
+
+  it("does not let a concurrent observation skip a failed continuity write", async () => {
+    const { input } = await actor();
+    let writing!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { writing = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let fail = true;
+    const reader = new ThreadTranscriptStore(root, { codexConversations: bindings, codexSessionsDirectory: sessions,
+      continuity: { event: async () => {}, beforeDelete: async () => {}, native: async () => {
+        if (!fail) return;
+        writing();
+        await gate;
+        throw new Error("CONTINUITY_SYNC_FAILED");
+      } } });
+    const poll = () => reader.observeProviderTurns(input);
+    const first = poll();
+    await started;
+    const project = CodexConversationDiscovery.prototype.project;
+    vi.spyOn(CodexConversationDiscovery.prototype, "project").mockImplementationOnce(function(
+      this: CodexConversationDiscovery, ...args) {
+      const second = project.call(this, ...args);
+      release();
+      return second;
+    });
+    const results = await Promise.all([first, poll()]);
+    for (const result of results) expect(result).toMatchObject({ nativeSourceReason: "CONTINUITY_SYNC_FAILED", turns: [] });
+    fail = false;
+    expect(await poll()).toMatchObject({ turns: [{ text: "answer" }] });
+  });
+
+  it("publishes validated continuity batches in order and resumes at the next complete frame", async () => {
+    const { input, transcriptPath } = await actor();
+    const seen: string[] = [];
+    const reader = new ThreadTranscriptStore(root, { codexConversations: bindings, codexSessionsDirectory: sessions,
+      continuity: { event: async () => {}, beforeDelete: async () => {},
+        native: async (_id, _offset, message) => { seen.push(message.text.slice(0, 8)); } } });
+    const poll = () => reader.observeProviderTurns(input);
+    const large = frame("event_msg", { type: "user_message", message: "x".repeat(1024 * 1024) });
+    const final = frame("event_msg", { type: "task_complete", turn_id: "two", last_agent_message: "second" });
+    await fs.appendFile(transcriptPath, large + final.slice(0, -1));
+    expect(await poll()).toMatchObject({ turns: [{ text: "answer" }] });
+    expect(seen).toEqual(["brief", "answer", "xxxxxxxx"]);
+    await fs.appendFile(transcriptPath, "\n");
+    expect(await poll()).toMatchObject({ turns: [{ text: "answer" }, { text: "second" }] });
+    await poll();
+    expect(seen).toEqual(["brief", "answer", "xxxxxxxx", "second"]);
+  });
+
   it("shares the cold scan and skips unchanged launch headers, first briefs and binding reads", async () => {
     const actors = await Promise.all(Array.from({ length: 6 }, () => actor()));
     const reads = vi.spyOn(fs, "readFile"), listings = vi.spyOn(fs, "readdir");

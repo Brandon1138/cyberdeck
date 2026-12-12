@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,6 +64,20 @@ async function rollout(record: CodexConversationBinding, marker?: string) {
     + line({ type: "event_msg", timestamp: createdAt, payload: { type: "task_complete", turn_id: "one", last_agent_message: "done" } }));
 }
 
+// Hold both discoveries after selection, before either can publish its claim.
+function pairDiscoveries(identity?: { id: string; text: string }) {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const claim = bindings.claim.bind(bindings);
+  let arrived = 0;
+  vi.spyOn(bindings, "claim").mockImplementation(async (...args) => {
+    if (++arrived === 2) release();
+    await gate;
+    return claim(...args);
+  });
+  return [1, 2].map(() => new CodexConversationDiscovery(bindings).resolve(input(), identity, sessions));
+}
+
 beforeEach(async () => {
   root = await fs.mkdtemp(join(tmpdir(), "codex-claimants-"));
   sessions = join(root, "sessions");
@@ -80,6 +95,151 @@ afterEach(async () => {
 });
 
 describe("host Codex ownership index", () => {
+  it("shares failed parent sync across identical discoveries and requires durable recovery", async () => {
+    await rollout(binding(), A);
+    const renames = vi.spyOn(fs, "rename");
+    const { open } = fs;
+    let failing = true, synced = 0;
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (args[0] === bindings.directory) {
+        const sync = handle.sync.bind(handle);
+        vi.spyOn(handle, "sync").mockImplementation(async () => {
+          if (failing) throw new Error("failed parent sync");
+          await sync();
+          synced++;
+        });
+      }
+      return handle;
+    });
+    const results = await Promise.allSettled(pairDiscoveries());
+    expect(results).toMatchObject(Array(2).fill({ status: "rejected", reason: { message: "failed parent sync" } }));
+    expect(renames).toHaveBeenCalledTimes(1);
+    expect(synced).toBe(0);
+    expect(JSON.parse(await fs.readFile(pathFor(A), "utf8"))).toEqual(binding());
+    expect(() => resume()).toThrow(CodexResumeError);
+    expect(() => bindings.readSync(A)).toThrow("NATIVE_BINDING_BUSY");
+    await expect(bindings.read(A)).rejects.toThrow("failed parent sync");
+    const retry = () => new CodexConversationDiscovery(new CodexConversationBindingStore(root))
+      .resolve(input(), undefined, sessions);
+    await expect(retry()).rejects.toThrow("failed parent sync");
+    failing = false;
+    expect(await retry()).toMatchObject({ status: "available" });
+    expect(synced).toBe(1);
+    expect(resume()).toBe("native-a");
+  });
+
+  it("allows a durable replacement to supersede an uncertain rename", async () => {
+    const { open } = fs;
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (args[0] === bindings.directory) vi.spyOn(handle, "sync").mockRejectedValue(new Error("no sync"));
+      return handle;
+    });
+    await expect(bindings.record(binding())).rejects.toThrow("no sync");
+    expect(() => bindings.lookupSync(A)).toThrow("NATIVE_BINDING_BUSY");
+    vi.restoreAllMocks();
+    const replacement = binding(A, "native-b");
+    await bindings.record(replacement);
+    expect(bindings.lookupSync(A).binding).toEqual(replacement);
+  });
+
+  it.each(["sibling", "replacement"])("checks all owners after reading the bound resume header (%s)", async kind => {
+    await external(binding());
+    await external(binding(B, "native-b"));
+    await rollout(binding(), A);
+    expect(resume()).toBe("native-a");
+    const { openSync } = syncFs;
+    vi.spyOn(syncFs, "openSync").mockImplementation((...args) => {
+      if (args[0] === binding().transcriptPath) {
+        if (kind === "sibling") syncFs.writeFileSync(pathFor(B), line(binding(B)));
+        else {
+          syncFs.copyFileSync(pathFor(A), pathFor(A) + ".new");
+          syncFs.renameSync(pathFor(A) + ".new", pathFor(A));
+        }
+      }
+      return openSync(...args);
+    });
+    expect(() => resume()).toThrow(CodexResumeError);
+    expect(bindings.claimantsSync("native-a")).toEqual(kind === "sibling" ? [A, B] : [A]);
+  });
+
+  it.each(["stem", "suffix"])("keeps malformed bytes under an alternate case %s", async kind => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const alias = kind === "stem" ? pathFor(id.toUpperCase()) : join(bindings.directory, id + ".JSON");
+    await rollout(binding(id), id);
+    await fs.writeFile(alias, "{broken");
+    if (!syncFs.existsSync(pathFor(id))) {
+      // On a case-sensitive filesystem these are independent paths.
+      expect((await bindings.lookup(id)).invalid).toBe(false);
+      expect((await bindings.claim(binding(id), undefined)).binding).toEqual(binding(id));
+    } else {
+      expect.soft(() => resume(id)).toThrow(CodexResumeError);
+      expect.soft(bindings.canClaimSync(id, "native-a")).toBe(false);
+      expect.soft(await transcripts.observeProviderTurns(input(id))).toMatchObject({
+        nativeSourceReason: "NATIVE_BINDING_INVALID", turns: [],
+      });
+      expect.soft((await bindings.claim(binding(id), undefined)).invalid).toBe(true);
+    }
+    expect(await fs.readFile(alias, "utf8")).toBe("{broken");
+  });
+
+  it("allows resume during unrelated removal but fences removal of the bound actor", async () => {
+    await external(binding());
+    await rollout(binding(), A);
+    expect(resume()).toBe("native-a");
+    const unrelated = bindings.remove(B);
+    try { expect(resume()).toBe("native-a"); } finally { await unrelated; }
+    expect(resume()).toBe("native-a");
+    const own = bindings.remove(A);
+    try { expect(() => resume()).toThrow(CodexResumeError); } finally { await own; }
+  });
+
+  it("shares one durable upgrade across identical legacy discoveries", async () => {
+    await external(binding());
+    await rollout(binding());
+    const rename = vi.spyOn(fs, "rename");
+    const results = await Promise.all(pairDiscoveries({ id: "launch", text: "first brief" }));
+    expect(results.map(result => result.status)).toEqual(["available", "available"]);
+    expect(results[0]!.binding).toBe(results[1]!.binding);
+    expect(rename).toHaveBeenCalledTimes(1);
+    expect(await bindings.claimants("native-a")).toEqual([A]);
+    expect(bindings.readSync(A)?.launchIdentity?.id).toBe("launch");
+  });
+
+  it("only accepts a late upgrade against its own unchanged result", async () => {
+    await external(binding());
+    const previous = (await bindings.lookup(A)).binding!;
+    const match = { ...binding(), launchIdentity: { id: "launch" } };
+    const first = await bindings.claim(match, previous);
+    expect(first.conflict).toBe(false);
+    const other = new CodexConversationBindingStore(root);
+    expect(await other.claim(match, previous)).toEqual(first);
+    await fs.copyFile(pathFor(A), pathFor(A) + ".new");
+    await fs.rename(pathFor(A) + ".new", pathFor(A));
+    expect((await other.claim(match, previous)).conflict).toBe(true);
+  });
+
+  it("refuses a rollout changed between selection and conditional persistence", async () => {
+    await rollout(binding(), A);
+    const claim = bindings.claim.bind(bindings);
+    vi.spyOn(bindings, "claim").mockImplementation(async (...args) => {
+      await fs.appendFile(binding().transcriptPath, line({ type: "turn_context",
+        payload: { developer_instructions: codexSessionMarker(B) } }));
+      return claim(...args);
+    });
+    expect(await transcripts.observeProviderTurns(input())).toMatchObject({ nativeSourceStatus: "conflict", turns: [] });
+    expect(await bindings.exists(A)).toBe(false);
+  });
+
+  it("does not retain absent retirement IDs without an intervening scan", async () => {
+    await external(binding());
+    expect(await bindings.claimants("native-a")).toEqual([A]);
+    for (let i = 0; i < 1000; i++) await bindings.remove(randomUUID());
+    const { index } = bindings as unknown as { index: { dirty: Set<string> } };
+    expect(index.dirty.size).toBe(0);
+  });
+
   it("shares one bounded cold scan and one metadata pass per six simultaneous requests", async () => {
     const records = Array.from({ length: 327 }, () => binding(randomUUID(), randomUUID()));
     for (const record of records) await external(record);

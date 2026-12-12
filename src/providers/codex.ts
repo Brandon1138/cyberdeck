@@ -319,7 +319,8 @@ export class CodexProviderAdapter implements ProviderAdapter {
       if (binding && binding.cwd === session.cwd && header?.metadata.id === binding.nativeSessionId
         && header.metadata.cwd === session.cwd
         && (header.claims.size === 0 || header.claims.size === 1 && header.claims.has(session.id))) {
-        return binding.nativeSessionId;
+        const afterHeader = readBindings(store => store.lookupSync(session.id));
+        if (afterHeader?.binding === binding && !afterHeader.conflict) return binding.nativeSessionId;
       }
       throw unavailable();
     }

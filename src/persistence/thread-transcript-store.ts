@@ -32,8 +32,8 @@ import type {
   NativeSourceStatus,
 } from "../orchestration/session/worker-turn-ports.js";
 import { ClaudeConversationBindingStore } from "./claude-conversation-bindings.js";
-import { CodexConversationBindingStore, type CodexConversationBinding } from "./codex-conversation-bindings.js";
-import { CodexConversationDiscovery } from "./codex-conversation-discovery.js";
+import { CodexConversationBindingStore } from "./codex-conversation-bindings.js";
+import { CodexConversationDiscovery, type CodexRollout } from "./codex-conversation-discovery.js";
 import { NativeSourceError, nativeSourceFailure, validateNativeFrame } from "./native-source-observation.js";
 import { observedModelParser, type ObservedModel } from "../runtime/observed-model.js";
 import { isClaudeClearFrame } from "../runtime/claude-clear-frame.js";
@@ -365,7 +365,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     const codex = input.provider === "codex" ? await this.findCodexTranscript(input) : undefined;
     const path = input.provider === "claude" ? await this.resolveClaudeTranscript(input) : codex?.path;
     if (path !== undefined && await stat(path).catch(ignoreMissing)) {
-      await this.nativeProjection(input, path, "continuity", codex?.binding);
+      await this.nativeProjection(input, path, "continuity", codex?.status === "available" ? codex : undefined);
     } else if (input.provider === "claude" && await this.claudeConversations.revision(input.sessionId) !== undefined) {
       throw new NativeSourceError(path === undefined ? "source-error" : "missing", "STRIGOI_NATIVE_SOURCE_UNAVAILABLE");
     } else if (input.provider === "codex" && await this.codexConversations.exists(input.sessionId)) {
@@ -393,7 +393,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     const codex = input.provider === "codex" ? await this.findCodexTranscript(input) : undefined;
     const path = input.provider === "claude" ? await this.resolveClaudeTranscript(input) : codex?.path;
     if (path === undefined) return [];
-    const projection = await this.nativeProjection(input, path, "preview", codex?.binding);
+    const projection = await this.nativeProjection(input, path, "preview", codex?.status === "available" ? codex : undefined);
     return projection.cleared ? [] : [...projection.messages];
   }
 
@@ -818,7 +818,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   }
 
   private async nativeProjection(input: CaptureProviderTurns, path: string, purpose: "turns" | "preview" | "continuity",
-    binding?: CodexConversationBinding): Promise<NativeProjection> {
+    codex?: CodexRollout): Promise<NativeProjection> {
     const key = `${purpose}:${input.sessionId}`;
     let projection = this.nativeProjections.get(key);
     if (projection === undefined) {
@@ -844,10 +844,10 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     for (const id of value.turns.keys()) {
       if (this.semanticTurnIds.has(this.semanticKey(input.sessionId, `${input.provider}:${id}`))) value.turns.delete(id);
     }
-    await value.reader.scan(path, async (line, offset, bytes) => {
+    const visit = async (line: string, offset: number, bytes: number) => {
       if (line.trim() === "") return;
-      validateNativeFrame(input.provider, line, binding?.nativeSessionId, input.cwd);
-      if (this.options.continuity) {
+      validateNativeFrame(input.provider, line, codex?.binding.nativeSessionId, input.cwd);
+      if (!codex && this.options.continuity) {
         const message = parseNativeContinuityMessage(input.provider, line);
         if (message) await this.options.continuity.native(input.sessionId, `${path}:${offset}`, message);
       }
@@ -883,10 +883,14 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
           value.activity = activity.state; value.activityEvidence = activity.evidence;
         }
       }
-    });
-    if (binding && !await this.codexConversations.current(binding)) {
-      throw new NativeSourceError("conflict", "NATIVE_BINDING_CONFLICT");
-    }
+    };
+    if (codex) {
+      try { await this.codexDiscovery.project(codex, value.reader, visit, this.options.continuity); }
+      catch (error) {
+        if (this.nativeProjections.get(key) === value) this.nativeProjections.delete(key);
+        throw error;
+      }
+    } else await value.reader.scan(path, visit);
     if (input.provider === "claude") {
       if (value.cleared) this.refuseClaudeTranscript(input.sessionId, "cleared-unbound");
       else { this.claimedClaudePaths.set(path, input.sessionId); this.claudeStatuses.set(input.sessionId, "bound"); }
@@ -920,7 +924,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   private async readCodexTurns(input: CaptureProviderTurns): Promise<NativeTurnRead> {
     const resolved = await this.findCodexTranscript(input);
     if (resolved.path === undefined) return { turns: [], available: false, status: resolved.status, reason: resolved.reason };
-    const projection = await this.nativeProjection(input, resolved.path, "turns", resolved.binding);
+    const projection = await this.nativeProjection(input, resolved.path, "turns", resolved);
     const { nativeSessionId } = resolved.binding;
     // Recover by the last durable native receipt's exact frame boundary. Timestamp ties and clock
     // skew cannot make an old receipt new, or discard a later receipt with the same timestamp.

@@ -1,4 +1,4 @@
-import { lstat, readFile, readdir, rm, stat } from "node:fs/promises";
+import { lstat, open, readFile, readdir, rm, stat } from "node:fs/promises";
 import { lstatSync, readFileSync, readdirSync, statSync, type BigIntStats } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -63,6 +63,8 @@ function sessionIds(names: string[]): string[] {
 
 const MAX_ATTEMPTS = 3;
 const CONCURRENCY = 8;
+// Keep a failed directory fence even if all stores release their weakly cached index.
+const unsynced = new Set<string>();
 
 async function forEachFile(ids: string[], visit: (id: string) => Promise<void>): Promise<void> {
   const remaining = ids.values();
@@ -77,23 +79,34 @@ async function forEachFile(ids: string[], visit: (id: string) => Promise<void>):
 class BindingDirectory {
   view: View = { directory: undefined, files: new Map(), owners: new Map() };
   private readonly dirty = new Set<string>();
+  private membershipDirty = false;
   private reading: Promise<View> | undefined;
   private requested = 0;
   private validated = 0;
   private writes = Promise.resolve();
-  private writers = 0;
+  private readonly writers = new Set<{ removal?: string }>();
+  private readonly claims = new Map<CodexConversationBinding | undefined, Map<string, Promise<Lookup>>>();
+  readonly upgrades = new WeakMap<CodexConversationBinding, CodexConversationBinding>();
 
   constructor(readonly path: string) {}
 
   mayBeAbsent(id: string): boolean {
-    return !this.writers && !this.dirty.has(id) && !this.view.files.has(id);
+    return !this.writers.size && !this.view.files.has(id);
   }
 
-  async snapshot(): Promise<View> {
+  async snapshot(mode: "authorize" | "list" = "authorize"): Promise<View> {
     const request = ++this.requested;
     for (;;) {
-      while (this.writers) await this.writes;
+      while (this.writers.size) await this.writes;
       const barrier = this.writes;
+      if (mode === "authorize" && unsynced.has(this.path)) {
+        // A failed atomic write can have reached rename. Only a successful
+        // parent sync (or a new durable write) can make those bytes authoritative.
+        const directory = await open(this.path, "r");
+        try { await directory.sync(); } finally { await directory.close(); }
+        if (barrier !== this.writes) continue;
+        unsynced.delete(this.path);
+      }
       this.reading ??= this.refresh().finally(() => { this.reading = undefined; });
       const view = await this.reading;
       // Late joiners cannot trust a sibling stat taken before they arrived. They
@@ -102,35 +115,46 @@ class BindingDirectory {
     }
   }
 
-  write(sessionId: string, operation: () => Promise<void>, allow?: (view: View) => boolean): Promise<boolean> {
-    this.writers++;
+  shareClaim(body: string, previous: CodexConversationBinding | undefined, persist: () => Promise<Lookup>): Promise<Lookup> {
+    const group = this.claims.get(previous) ?? new Map<string, Promise<Lookup>>();
+    const pending = group.get(body);
+    if (pending) return pending;
+    const result = persist().finally(() => {
+      group.delete(body);
+      if (!group.size) this.claims.delete(previous);
+    });
+    group.set(body, result);
+    this.claims.set(previous, group);
+    return result;
+  }
+
+  write(sessionId: string, kind: "replace" | "remove", operation: () => Promise<void>,
+    allow?: (view: View) => Promise<boolean>): Promise<boolean> {
+    const writer = kind === "remove" ? { removal: sessionId.toLowerCase() } : {};
+    this.writers.add(writer);
     const run = this.writes.then(async () => {
       await this.reading?.catch(() => undefined);
       try {
-        if (allow && !allow(await this.refresh())) return false;
-        // Even a failed parent fsync can have replaced the destination.
-        this.dirty.add(sessionId);
+        if (allow && !await allow(await this.refresh())) return false;
+        this.membershipDirty = true;
+        if (this.view.files.has(sessionId)) this.dirty.add(sessionId);
+        if (kind === "replace") unsynced.add(this.path);
         await operation();
+        if (kind === "replace") unsynced.delete(this.path);
         return true;
-      } finally { this.writers--; }
+      } finally { this.writers.delete(writer); }
     });
     this.writes = run.then(() => {}, () => {});
     return run;
   }
 
-  async current(binding: CodexConversationBinding): Promise<boolean> {
-    const view = this.view;
-    const entry = view.files.get(binding.sessionId);
-    if (entry?.binding !== binding || view.owners.get(binding.nativeSessionId)?.length !== 1) return false;
-    const [directory, identity] = await Promise.all([
-      stat(this.path, { bigint: true }).then(stamp, missing),
-      lstat(join(this.path, binding.sessionId + ".json"), { bigint: true }).then(fileStamp, missing),
-    ]);
-    if (this.writers || this.dirty.size || directory !== view.directory || view !== this.view) {
-      const current = lookup(await this.snapshot(), binding.sessionId);
-      return current.binding === binding && !current.conflict;
+  assertReadable(sessionId?: string): void {
+    // Removing a different actor cannot introduce a claimant. A queued
+    // replacement, even of another actor, can claim this native ID.
+    if (unsynced.has(this.path) || [...this.writers].some(writer =>
+      !writer.removal || !sessionId || writer.removal === sessionId.toLowerCase())) {
+      throw new Error("NATIVE_BINDING_BUSY");
     }
-    return identity === entry.stamp;
   }
 
   private reuse(id: string, identity: string): Entry | undefined {
@@ -141,6 +165,7 @@ class BindingDirectory {
   private publish(directory: string | undefined, ids: string[], entries: Map<string, Entry>): View {
     // Removing an already-absent session can leave the validated view unchanged.
     this.dirty.clear();
+    this.membershipDirty = false;
     if (directory === this.view.directory && entries.size === this.view.files.size
       && ids.every(id => entries.get(id) === this.view.files.get(id))) return this.view;
     const files = new Map<string, Entry>(), owners = new Map<string, string[]>();
@@ -159,7 +184,7 @@ class BindingDirectory {
 
   private knownIds(directory: string | undefined): string[] | undefined {
     if (directory === undefined) return [];
-    if (directory === this.view.directory && !this.dirty.size) return [...this.view.files.keys()];
+    if (directory === this.view.directory && !this.membershipDirty) return [...this.view.files.keys()];
   }
 
   private async refresh(): Promise<View> {
@@ -199,8 +224,8 @@ class BindingDirectory {
   }
 
   /** Resume cannot await an atomic rewrite. Never authorize from its previous generation. */
-  snapshotSync(): View {
-    if (this.writers) throw new Error("NATIVE_BINDING_BUSY");
+  snapshotSync(sessionId?: string): View {
+    this.assertReadable(sessionId);
     const directoryStamp = () => {
       const info = statSync(this.path, { bigint: true, throwIfNoEntry: false });
       return info && stamp(info);
@@ -249,12 +274,12 @@ export class CodexConversationBindingStore {
 
   async record(binding: CodexConversationBinding): Promise<void> {
     const path = this.path(binding.sessionId), body = JSON.stringify(BindingSchema.parse(binding)) + "\n";
-    await this.index.write(binding.sessionId, () => writeAtomicPrivateFile(path, body));
+    await this.index.write(binding.sessionId, "replace", () => writeAtomicPrivateFile(path, body));
   }
 
   async remove(sessionId: string): Promise<void> {
     const path = this.path(sessionId);
-    await this.index.write(sessionId, () => rm(path, { force: true }));
+    await this.index.write(sessionId, "remove", () => rm(path, { force: true }));
   }
 
   /** Inventory and readiness ask for one file at a time. Never scan all owners per row. */
@@ -263,12 +288,15 @@ export class CodexConversationBindingStore {
     try {
       const identity = fileStamp(await lstat(path, { bigint: true }));
       const entry = this.index.view.files.get(sessionId);
-      return structuredClone(entry?.stamp === identity ? entry.binding : parse(await readFile(path, "utf8"), sessionId));
+      const binding = entry?.stamp === identity ? entry.binding : parse(await readFile(path, "utf8"), sessionId);
+      if (unsynced.has(this.directory)) return structuredClone((await this.lookup(sessionId)).binding);
+      return structuredClone(binding);
     } catch (error) { return missing(error as NodeJS.ErrnoException); }
   }
 
   readSync(sessionId: string): CodexConversationBinding | undefined {
     const path = this.path(sessionId);
+    this.index.assertReadable(sessionId);
     try {
       const identity = fileStamp(lstatSync(path, { bigint: true }));
       const entry = this.index.view.files.get(sessionId);
@@ -281,7 +309,8 @@ export class CodexConversationBindingStore {
   }
 
   async claimants(nativeSessionId: string): Promise<string[]> {
-    return [...(await this.index.snapshot()).owners.get(nativeSessionId) ?? []];
+    // Include visible but not yet durable owners when listing potential conflicts.
+    return [...(await this.index.snapshot("list")).owners.get(nativeSessionId) ?? []];
   }
 
   claimantsSync(nativeSessionId: string): string[] {
@@ -294,7 +323,10 @@ export class CodexConversationBindingStore {
     if (this.index.mayBeAbsent(id) && !await this.exists(id) && this.index.mayBeAbsent(id)) {
       return { binding: undefined, invalid: false, conflict: false };
     }
-    return lookup(await this.index.snapshot(), id);
+    const result = lookup(await this.index.snapshot(), id);
+    // A case-insensitive path can resolve without an exactly spelled index key.
+    if (!result.binding && !result.invalid && await this.exists(id)) result.invalid = true;
+    return result;
   }
 
   lookupSync(sessionId: string): Lookup {
@@ -302,30 +334,45 @@ export class CodexConversationBindingStore {
     if (this.index.mayBeAbsent(sessionId) && !lstatSync(path, { throwIfNoEntry: false })) {
       return { binding: undefined, invalid: false, conflict: false };
     }
-    return lookup(this.index.snapshotSync(), sessionId);
+    const result = lookup(this.index.snapshotSync(sessionId), sessionId);
+    if (!result.binding && !result.invalid && lstatSync(path, { throwIfNoEntry: false })) result.invalid = true;
+    return result;
   }
 
   canClaimSync(sessionId: string, nativeSessionId: string): boolean {
     const view = this.index.snapshotSync();
-    return !view.files.has(SessionId.parse(sessionId)) && !view.owners.has(nativeSessionId);
+    return !view.files.has(sessionId) && !view.owners.has(nativeSessionId)
+      && !lstatSync(this.path(sessionId), { throwIfNoEntry: false });
   }
 
-  current(binding: CodexConversationBinding): Promise<boolean> { return this.index.current(binding); }
+  async current(binding: CodexConversationBinding): Promise<boolean> {
+    // An in-place sibling edit changes neither the directory nor this actor's stamp.
+    const current = lookup(await this.index.snapshot(), binding.sessionId);
+    return current.binding === binding && !current.conflict;
+  }
 
   /** Serialize check + persistence across competing discoveries of the same markerless rollout. */
-  async claim(match: CodexConversationBinding, previous: CodexConversationBinding | undefined): Promise<Lookup> {
+  async claim(match: CodexConversationBinding, previous: CodexConversationBinding | undefined,
+    validateRollout?: () => Promise<boolean>): Promise<Lookup> {
     const candidate = BindingSchema.parse(match);
     const { sessionId, nativeSessionId } = candidate;
     const path = this.path(sessionId), body = JSON.stringify(candidate);
-    const written = await this.index.write(sessionId, () => writeAtomicPrivateFile(path, body + "\n"), view => {
-      const entry = view.files.get(sessionId);
-      return (previous ? entry?.binding === previous : !entry)
-        && !view.owners.get(nativeSessionId)?.some(id => id !== sessionId);
+    return this.index.shareClaim(body, previous, async () => {
+      const written = await this.index.write(sessionId, "replace", () => writeAtomicPrivateFile(path, body + "\n"), async view => {
+        const entry = view.files.get(sessionId);
+        return (previous ? entry?.binding === previous : !entry && !await this.exists(sessionId))
+          && !view.owners.get(nativeSessionId)?.some(id => id !== sessionId)
+          && (!validateRollout || await validateRollout());
+      });
+      const result = await this.lookup(sessionId);
+      if (result.invalid || result.conflict) return result;
+      // A late legacy reader must see our exact upgraded generation, never
+      // a byte-identical external replacement of it.
+      if (result.binding && JSON.stringify(result.binding) === body) {
+        if (written && previous) this.index.upgrades.set(previous, result.binding);
+        if (written || !previous || this.index.upgrades.get(previous) === result.binding) return result;
+      }
+      return { ...result, conflict: true };
     });
-    const result = lookup(await this.index.snapshot(), sessionId);
-    if (result.invalid || result.conflict) return result;
-    // Two simultaneous first reads of the same actor may converge on one identical record.
-    if ((written || !previous) && JSON.stringify(result.binding) === body) return result;
-    return { ...result, conflict: true };
   }
 }
