@@ -14,6 +14,9 @@ import { isHandoffMarked } from "./picker-handoff.js";
 import { pullRequestLabel, pullRequestTone } from "../pr-status.js";
 
 const indentation = (tree: FleetTreeRow) => "  ".repeat(Math.min(tree.depth, 3));
+// One visible variant per thread. Keep selection, disclosure, marks and PR changes
+// independent of snapshot identity, including in-place changes on legacy transports.
+const lines = new WeakMap<FleetThread, { inputs: unknown[]; line: string }>();
 
 export function renderTreeFolder(cwd: string, heading: string | undefined, collapsed: boolean,
   tree: FleetTreeRow, state: FleetState, options: ResolvedFleetRenderOptions, scrollbar?: "track" | "thumb"): string {
@@ -40,6 +43,12 @@ export function renderTreeThread(thread: FleetThread, tree: FleetTreeRow, state:
   const title = `${marker}${name}`;
   const status = threadStatus(thread);
   const pr = options.pullRequests.get(thread.record.id);
+  const marked = isHandoffMarked(state, thread.record.id);
+  const { provider, model, observedModel } = thread.record;
+  const inputs = [prefix, title, status, selected, marked, scrollbar, custody?.label, options.width,
+    options.color, pr?.number, pr?.state, provider, model, observedModel?.model, observedModel?.effort];
+  const cached = lines.get(thread);
+  if (cached && inputs.every((value, i) => value === cached.inputs[i])) return cached.line;
   const right = [status, custody?.label, options.width >= 100 ? compactThreadIdentity(thread.record) : undefined].filter(Boolean).join(" · ");
   const available = Math.max(1, options.width - 2);
   const prLabel = pr && options.width >= 80 ? pullRequestLabel(pr) : "";
@@ -47,5 +56,7 @@ export function renderTreeThread(thread: FleetThread, tree: FleetTreeRow, state:
   const rightWidth = Math.min(displayWidth(right), Math.max(0, available - displayWidth(prefix) - 8 - prWidth));
   const leftWidth = Math.max(1, available - rightWidth - 1 - prWidth);
   const left = pad(fit(`${prefix}${title}`, leftWidth), leftWidth);
-  return `${rowGutter(selected, options.color, scrollbar, isHandoffMarked(state, thread.record.id))}${paint(left, selected ? "bold" : "muted", options.color)} ${statusText(fit(right, rightWidth), false, options.color)}${prLabel ? ` ${paint(prLabel, pullRequestTone(pr!.state), options.color)}` : ""}`;
+  const line = `${rowGutter(selected, options.color, scrollbar, marked)}${paint(left, selected ? "bold" : "muted", options.color)} ${statusText(fit(right, rightWidth), false, options.color)}${prLabel ? ` ${paint(prLabel, pullRequestTone(pr!.state), options.color)}` : ""}`;
+  lines.set(thread, { inputs, line });
+  return line;
 }

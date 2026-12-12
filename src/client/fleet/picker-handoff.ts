@@ -5,7 +5,7 @@ import type { WorkerHandoffResult } from "../../orchestration/worker-handoff-ser
 import { displayWidth } from "../display-width.js";
 import { SELECTION_RULE } from "./constants.js";
 import { isTerminalSession, orderedThreads } from "./list-rows.js";
-import { existingOrchestratorLabel, existingOrchestrators, pickerRow, renderCursorlessPickerFrame } from "./picker-orchestrator.js";
+import { orchestratorPickerLine, existingOrchestrators, renderCursorlessPickerFrame, type PickerLine } from "./picker-orchestrator.js";
 import { cutToWidthFromEnd, displayThreadName, fit } from "./render-composer.js";
 import { renderHeader } from "./render-list.js";
 import { boundedIndex } from "./render-rows.js";
@@ -308,7 +308,7 @@ export function renderHandoffPicker(
 ): string {
   const picker = state.handoffPicker!;
   const threads = orderedThreads(snapshot);
-  const lines = [
+  const lines: PickerLine[] = [
     ...renderHeader(threads, state, options),
     "",
     paint(`Handoff  ${picker.step === "recipient" ? 1 : 2} of 2`, "dim", options.color),
@@ -317,7 +317,7 @@ export function renderHandoffPicker(
     "",
     // A worker that disappeared between marking and sending is named as gone rather than dropped:
     // the batch is all-or-nothing, so the operator should see the member that will refuse it.
-    ...picker.workerIds.map((workerId) => {
+    ...picker.workerIds.map((workerId) => () => {
       const record = threads.find(({ record: candidate }) => candidate.id === workerId)?.record;
       const short = paint(workerId.slice(0, 8), "dim", options.color);
       return record === undefined
@@ -334,7 +334,7 @@ export function renderHandoffPicker(
     );
     lines.push("Recipient", "");
     lines.push(...recipients.map((record, index) =>
-      pickerRow(existingOrchestratorLabel(record, options.color), index === focusIndex, options.color)));
+      orchestratorPickerLine(record, index === focusIndex, options.color)));
   } else {
     const recipient = threads.find(({ record }) => record.id === picker.recipientSessionId)?.record;
     lines.push(
