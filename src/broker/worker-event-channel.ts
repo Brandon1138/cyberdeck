@@ -99,7 +99,7 @@ export class WorkerEventChannel {
         });
       }
 
-      const previous = this.findEvent(eventId);
+      const previous = this.coordination.findEvent(eventId);
       if (previous !== undefined) {
         if (!sameWorkerInput(previous, request)) {
           return EventAckSchema.parse({
@@ -125,7 +125,7 @@ export class WorkerEventChannel {
       const event: WorkerEvent = {
         schemaVersion: WORKER_COORDINATION_SCHEMA_VERSION,
         eventId,
-        sequence: this.nextSequence(request.workerId),
+        sequence: this.coordination.nextSequence(request.workerId),
         workerId: request.workerId,
         taskId: subject.origin.taskId,
         ...(subject.origin.waveId === undefined ? {} : { waveId: subject.origin.waveId }),
@@ -280,32 +280,6 @@ export class WorkerEventChannel {
     return session;
   }
 
-  private allEvents(): StoredWorkerEvent[] {
-    const events: StoredWorkerEvent[] = [];
-    let cursor = 0;
-    do {
-      const page = this.coordination.projectEvents({
-        cursor,
-        limit: 100,
-        filter: { intervention: "any" },
-      });
-      events.push(...page.events);
-      cursor = page.nextCursor;
-      if (!page.hasMore) break;
-    } while (true);
-    return events;
-  }
-
-  private findEvent(eventId: string): StoredWorkerEvent | undefined {
-    return this.allEvents().find((event) => event.eventId === eventId);
-  }
-
-  private nextSequence(workerId: string): number {
-    return this.allEvents()
-      .filter((event) => event.workerId === workerId)
-      .reduce((highest, event) => Math.max(highest, event.sequence), 0) + 1;
-  }
-
   private async exclusive<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.tail.then(operation, operation);
     this.tail = run.then(() => undefined, () => undefined);
@@ -332,7 +306,7 @@ function validateSemantics(
 }
 
 function sameWorkerInput(
-  event: StoredWorkerEvent,
+  event: Readonly<StoredWorkerEvent>,
   request: z.output<typeof WorkerEventSubmitParamsSchema>,
 ): boolean {
   return JSON.stringify({
