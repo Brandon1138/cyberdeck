@@ -2,59 +2,23 @@ import { adoptionReceipt, type AdoptBatchInput, type AdoptBatchResult } from "./
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
-  CheckpointRequestSchema,
-  ControllerIdentitySchema,
-  ControllerLivenessSchema,
-  EventAckSchema,
-  OwnershipMutationResultSchema,
-  OwnershipSelectorSchema,
-  OwnershipSubjectSchema,
-  TERMINAL_WORKER_LIFECYCLES,
-  WORKER_COORDINATION_SCHEMA_VERSION,
-  WORKER_EVENT_LIMITS,
-  WorkerEventSchema,
-  type CheckpointRequest,
-  type ControllerIdentity,
-  type ControllerLiveness,
-  type EventAck,
-  type MutationReceipt,
-  type OwnershipAuditRecord,
-  type OwnershipMutationResult,
-  type OwnershipOperationSchema,
-  type OwnershipOutcome,
-  type OwnershipSelector,
-  type OwnershipSubject,
-  type StoredWorkerEvent,
-  type WorkerEvent,
-  type WorkerLifecycle,
+  CheckpointRequestSchema, ControllerIdentitySchema, ControllerLivenessSchema, EventAckSchema,
+  OwnershipMutationResultSchema, OwnershipSelectorSchema, OwnershipSubjectSchema,
+  TERMINAL_WORKER_LIFECYCLES, WORKER_COORDINATION_SCHEMA_VERSION, WORKER_EVENT_LIMITS, WorkerEventSchema,
+  type CheckpointRequest, type ControllerIdentity, type ControllerLiveness, type EventAck,
+  type MutationReceipt, type OwnershipAuditRecord, type OwnershipMutationResult,
+  type OwnershipOperationSchema, type OwnershipOutcome, type OwnershipSelector,
+  type OwnershipSubject, type StoredWorkerEvent, type WorkerEvent, type WorkerLifecycle,
 } from "../domain/worker-coordination.js";
 import {
-  WorkerBudgetAllocationSchema,
-  WorkerBudgetAdjustmentDirectionSchema,
-  WorkerBudgetDeclarationSchema,
-  WorkerBudgetMeasurementSchema,
-  WorkerBudgetMutationResultSchema,
-  WorkerBudgetRecordSchema,
-  WorkerProviderRemainingSchema,
-  createWorkerBudgetRecord,
-  monotonicBudgetMeasurement,
-  monotonicProviderRemaining,
-  wallClockBudgetAt,
-  workerBudgetEnforcementTransitionAllowed,
-  workerBudgetThresholdEnforcement,
-  type WorkerBudgetAdjustmentDirection,
-  type WorkerBudgetDeclaration,
-  type WorkerBudgetEnforcement,
-  type WorkerBudgetMeasurement,
-  type WorkerBudgetMutationResult,
-  type WorkerBudgetRecord,
-  type WorkerProviderRemaining,
+  WorkerBudgetAllocationSchema, WorkerBudgetAdjustmentDirectionSchema, WorkerBudgetDeclarationSchema,
+  WorkerBudgetMeasurementSchema, WorkerBudgetMutationResultSchema, WorkerBudgetRecordSchema,
+  WorkerProviderRemainingSchema, createWorkerBudgetRecord, monotonicBudgetMeasurement,
+  monotonicProviderRemaining, wallClockBudgetAt, workerBudgetEnforcementTransitionAllowed, workerBudgetThresholdEnforcement,
+  type WorkerBudgetAdjustmentDirection, type WorkerBudgetDeclaration, type WorkerBudgetEnforcement,
+  type WorkerBudgetMeasurement, type WorkerBudgetMutationResult, type WorkerBudgetRecord, type WorkerProviderRemaining,
 } from "../domain/worker-budget.js";
-import {
-  WorkerHandoffSchema,
-  type HandoffManifestEntry,
-  type WorkerHandoff,
-} from "../domain/worker-handoff.js";
+import { WorkerHandoffSchema, type HandoffManifestEntry, type WorkerHandoff } from "../domain/worker-handoff.js";
 import type { CoordinationTransaction } from "../domain/worker-coordination-state.js";
 import type { WorkerCoordinationRepository } from "./worker-coordination-ports.js";
 import { controllerLiveness, heartbeatObservation, isControlled, leaseHasExpired, observedLeaseCopy,
@@ -284,6 +248,8 @@ const BROKER_ACTOR: ControllerIdentity = {
  */
 export class WorkerCoordinationService {
   private readonly subjects = new Map<string, OwnershipSubject>();
+  private readonly subjectsBySession = new Map<string, Set<string>>();
+  private publishing: { subjects: readonly OwnershipSubject[]; settled: Promise<void> } | undefined;
   private readonly events = new Map<string, StoredWorkerEvent>();
   private readonly checkpoints = new Map<string, CheckpointRequest>();
   private readonly eventSummaries = new Map<string, WorkerEventSummary>();
@@ -314,7 +280,7 @@ export class WorkerCoordinationService {
   async initialize(): Promise<void> {
     if (this.initialized) return;
     const state = await this.options.store.load();
-    for (const subject of state.subjects) this.subjects.set(subject.subjectId, subject);
+    for (const subject of state.subjects) this.recordSubject(subject);
     for (const event of state.events) {
       this.recordEvent(event);
       this.nextOrdinal = Math.max(this.nextOrdinal, event.ordinal + 1);
@@ -332,6 +298,24 @@ export class WorkerCoordinationService {
   getSubject(subjectId: string): OwnershipSubject | undefined {
     const subject = this.subjects.get(subjectId);
     return subject === undefined ? undefined : this.expiredCopy(subject, this.now());
+  }
+
+  /** Evidence includes the creator and stored controller regardless of lease expiry. */
+  async hasEvidenceOwnership(sessionIds: readonly string[], controllerId: string): Promise<boolean> {
+    this.assertReady();
+    // Activity projection can still be running after the journal lock has been released.
+    // Wait only on the affected write. Waiting on the service queue would deadlock
+    // callers already inside withInstructionAuthority.
+    const pending = this.publishing;
+    if (pending?.subjects.some(s => sessionIds.includes(s.resources.sessionId ?? "")
+      || sessionIds.includes(this.subjects.get(s.subjectId)?.resources.sessionId ?? ""))) await pending.settled;
+    for (const id of sessionIds) {
+      for (const subjectId of this.subjectsBySession.get(id) ?? []) {
+        const subject = this.requireSubject(subjectId);
+        if (subject.origin.creatorControllerId === controllerId || subject.lease.controller?.controllerId === controllerId) return true;
+      }
+    }
+    return false;
   }
 
   listSubjects(): OwnershipSubject[] {
@@ -2417,8 +2401,14 @@ export class WorkerCoordinationService {
   }
 
   private async commit(transaction: CoordinationTransaction): Promise<void> {
+    const write = this.publish(transaction);
+    if (transaction.subjects?.length) this.publishing = { subjects: transaction.subjects, settled: write.catch(() => {}) };
+    try { await write; } finally { this.publishing = undefined; }
+  }
+
+  private async publish(transaction: CoordinationTransaction): Promise<void> {
     await this.options.store.append(transaction);
-    for (const subject of transaction.subjects ?? []) this.subjects.set(subject.subjectId, subject);
+    for (const subject of transaction.subjects ?? []) this.recordSubject(subject);
     for (const event of transaction.events ?? []) this.recordEvent(event);
     for (const checkpoint of transaction.checkpoints ?? []) {
       this.checkpoints.set(checkpointKey(checkpoint.workerId, checkpoint.correlationId), checkpoint);
@@ -2431,6 +2421,21 @@ export class WorkerCoordinationService {
       this.handoffs.set(handoff.handoffId, handoff);
     }
     for (const receipt of transaction.receipts ?? []) this.receipts.set(receipt.mutationId, receipt);
+  }
+
+  private recordSubject(subject: OwnershipSubject): void {
+    const { subjectId, resources: { sessionId } } = subject;
+    const previous = this.subjects.get(subjectId)?.resources.sessionId;
+    this.subjects.set(subjectId, subject);
+    if (previous === sessionId) return;
+    if (previous) {
+      this.subjectsBySession.get(previous)?.delete(subjectId);
+      if (!this.subjectsBySession.get(previous)?.size) this.subjectsBySession.delete(previous);
+    }
+    if (!sessionId) return;
+    const ids = this.subjectsBySession.get(sessionId) ?? new Set<string>();
+    ids.add(subjectId);
+    this.subjectsBySession.set(sessionId, ids);
   }
 
   private recordEvent(event: StoredWorkerEvent): void {
