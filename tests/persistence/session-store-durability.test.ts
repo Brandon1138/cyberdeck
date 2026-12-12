@@ -11,7 +11,7 @@ import { SessionStore } from "../../src/persistence/session-store.js";
 import { WorkerTurnObservationAdapter } from "../../src/runtime/worker-turn-observation-adapter.js";
 
 const io = vi.hoisted(() => ({
-  events: [] as string[], fail: "", full: false, spaceChecks: 0,
+  events: [] as string[], fail: "", cleanupFailure: "", full: false, spaceChecks: 0,
   duringSync: undefined as (() => Promise<void>) | undefined,
   beforeWrite: undefined as (() => Promise<void>) | undefined,
   beforeSpaceCheck: undefined as (() => Promise<void>) | undefined,
@@ -34,6 +34,13 @@ vi.mock("node:fs/promises", async importOriginal => {
       step("rename");
       return fs.rename(...args);
     },
+    async rm(...args: Parameters<typeof fs.rm>) {
+      if (String(args[0]).includes(".compact-") && io.cleanupFailure === "rm") {
+        step("rm temp");
+        throw Object.assign(new Error("injected temp rm"), { code: "EIO" });
+      }
+      return fs.rm(...args);
+    },
     async open(...args: Parameters<typeof fs.open>) {
       const path = String(args[0]);
       const target = path.endsWith("/sessions") ? "directory" : path.includes(".compact-") ? "temp" : "catalog";
@@ -41,6 +48,10 @@ vi.mock("node:fs/promises", async importOriginal => {
         throw Object.assign(new Error("injected full temp"), { code: "ENOSPC" });
       }
       const handle = await fs.open(...args);
+      if (target === "temp" && io.cleanupFailure === "close") {
+        const close = handle.close.bind(handle);
+        handle.close = async () => { await close(); throw new Error("injected temp close"); };
+      }
       if (target === "catalog" && args[1] === "a") {
         const write = handle.writeFile.bind(handle);
         handle.writeFile = async (...values) => {
@@ -76,6 +87,7 @@ beforeEach(async () => {
   store = new SessionStore(directory);
   io.events.length = 0;
   io.fail = "";
+  io.cleanupFailure = "";
   io.full = false;
   io.spaceChecks = 0;
   io.duringSync = undefined;
@@ -148,15 +160,84 @@ function startup(catalog: SessionStore) {
     catalog, scoutReports: { remove: vi.fn() }, claudeBindings: { dropClaudeBinding: vi.fn() },
   }, { keepPinned: true, maxAgeDays: null, maxThreads: null });
 }
-async function recover(catalog: SessionStore, recoveredSessions: SessionRecord[]) {
+async function recover(catalog: SessionStore, recoveredSessions: SessionRecord[], absent = false) {
   const registry = new SessionRegistry({
     recoveredSessions, store: catalog, adapters: {}, journal: { append: async () => {} },
+    hostProcessGroupAbsent: () => absent,
     config: BrokerRuntimeConfigSchema.parse({}), sessionRuntimeFactory: vi.fn(),
     workerTurnObservation: new WorkerTurnObservationAdapter(),
   });
   await registry.ready();
   return registry;
 }
+
+async function editInPlace(from: string, to: string) {
+  const bytes = await readFile(store.path);
+  const offset = bytes.indexOf(from);
+  expect(offset).toBeGreaterThan(0);
+  expect(Buffer.byteLength(to)).toBe(Buffer.byteLength(from));
+  const file = await open(store.path, "r+");
+  try {
+    await file.write(to, offset);
+    await file.sync();
+  } finally { await file.close(); }
+}
+
+it.each(["before write", "during sync", "receipt key"])("rejects retirement after an edit to its own append (%s)", async phase => {
+  const a = { ...cancelled, providerInstructions: "prompt-one" };
+  await store.put(a);
+  const registry = await recover(store, await store.load(), true);
+  const change = () => editInPlace("prompt-one", "prompt-two");
+  if (phase === "before write") io.beforeWrite = change;
+  else if (phase === "during sync") io.duringSync = change;
+  else io.duringSync = () => editInPlace("retirementObservation", "retirementObservatioX");
+  await expect(registry.residentRetirement(a.id, 1)).rejects.toThrow("Session catalog changed");
+  if (phase === "receipt key") expect(await readFile(store.path, "utf8")).toContain("retirementObservatioX");
+  expect(await new SessionStore(directory).load()).toEqual([phase === "receipt key" ? a : {
+    ...a, providerInstructions: "prompt-two",
+  }]);
+  expect(await registry.residentRetirement(a.id, 1)).toBe("confirmed");
+  expect(await new SessionStore(directory).load()).toEqual([registry.get(a.id)]);
+});
+
+it("keeps checking the preceding references during an inline refresh", async () => {
+  const a = { ...cancelled, providerInstructions: "prompt-one" };
+  await store.put(a);
+  for (let i = 0; i < 8; i++) await store.put({ ...a, latestPreview: "x".repeat(70_000) + i });
+  const before = await readFile(store.path, "utf8");
+  expect(before.match(/prompt-one/g)).toHaveLength(1);
+  io.beforeWrite = () => editInPlace("prompt-one", "prompt-two");
+  await expect(store.put({ ...receipt, providerInstructions: "prompt-one" })).rejects.toThrow("Session catalog changed");
+  expect(await readFile(store.path, "utf8")).toBe(before.replace("prompt-one", "prompt-two"));
+});
+
+it("never retracts a concurrent suffix on failed append verification", async () => {
+  await store.put(cancelled);
+  const other = { ...cancelled, id: "22222222-2222-4222-8222-222222222222" };
+  const row = JSON.stringify({ recordType: "session.snapshot", eventId: other.id,
+    persistedAt: other.createdAt, record: other }) + "\n";
+  io.duringSync = () => appendFile(store.path, row);
+  await expect(store.put(receipt)).rejects.toThrow("Session catalog changed");
+  expect(await new SessionStore(directory).load()).toEqual([receipt, other]);
+});
+
+it.each(["retirement", "duplicate", "rename"])("rejects %s after reassignment between inline source and receipt", async action => {
+  const a = { ...cancelled, providerInstructions: "prompt-one" };
+  const b = { ...cancelled, id: "22222222-2222-4222-8222-222222222222", providerInstructions: "prompt-two" };
+  const observed = { ...receipt, providerInstructions: a.providerInstructions };
+  await store.put(a);
+  await store.put(b);
+  await store.put(observed);
+  const registry = await recover(store, await store.load());
+  io.beforeWrite = () => editInPlace(b.id, a.id);
+  await store.put({ ...record, id: "33333333-3333-4333-8333-333333333333" });
+  await expect(new SessionStore(directory).load()).rejects.toThrow("Invalid session catalog record at line 3");
+  const before = await readFile(store.path);
+  const operation = action === "retirement" ? registry.residentRetirement(a.id, 1)
+    : store.put(action === "duplicate" ? observed : { ...observed, name: "renamed" });
+  await expect(operation).rejects.toThrow("Invalid session catalog record at line 3");
+  expect(await readFile(store.path)).toEqual(before);
+});
 
 it("revalidates A before dedup and reference after a same-size edit during B sync", async () => {
   const a = { ...record, providerInstructions: "prompt-one" };
@@ -251,6 +332,39 @@ async function addHistoryAboveFloor() {
   for (let i = 0; i < 64; i++) await appendFile(store.path, row);
   expect((await stat(store.path)).size).toBeGreaterThan(64 * 1024 * 1024);
 }
+
+it.each(["assignProject", "delete"])("keeps published %s successful when temp removal would fail", async action => {
+  const survivor = { ...cancelled, id: "22222222-2222-4222-8222-222222222222" };
+  await store.put(survivor);
+  await addHistoryAboveFloor();
+  const registry = await recover(store, await store.load());
+  io.events.length = 0;
+  io.cleanupFailure = "rm";
+  if (action === "delete") {
+    await registry.delete(record.id);
+    expect(registry.list()).toEqual([survivor]);
+  } else {
+    await registry.assignProject(record.id, "/new");
+    expect(registry.get(record.id).projectRoot).toBe("/new");
+  }
+  expect(io.events).toEqual(["sync temp", "rename", "sync directory"]);
+  expect(await new SessionStore(directory).load()).toEqual(registry.list());
+}, 60_000);
+
+it("keeps publication and sync results independent of temp cleanup errors", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await store.put(record);
+  io.fail = "rename";
+  io.cleanupFailure = "rm";
+  await expect(store.compact([cancelled])).rejects.toThrow("injected rename");
+  io.fail = "sync directory";
+  io.cleanupFailure = "close";
+  await expect(store.compact([cancelled])).rejects.toThrow("injected sync directory");
+  io.fail = "";
+  await store.compact([receipt]);
+  expect(await new SessionStore(directory).load()).toEqual([receipt]);
+  expect(warn).toHaveBeenCalled();
+});
 
 it.each(["assignProject", "delete"])("keeps registry and disk aligned on low-space %s above 64 MiB", async action => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

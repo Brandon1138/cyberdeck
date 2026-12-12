@@ -116,3 +116,48 @@ $ git log --oneline -5
 e8159df Offer Cursor orchestrator models from the installed agent listing.
 6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
 ```
+
+## Fix round 2
+
+Started at 023a2372774bd8b1b0d9f7596e281ebc0f6130a1 on perf/w3-catalog-growth. Production source at b61b74b. Four untracked brief inputs. Read review2, original brief, prior handoff, CLAUDE.md and standing constraints. Reproducing two retirement blockers and one compaction cleanup major against unchanged source first. No minor listed. Node 24.18.0, isolated HOME and TMPDIR, synthetic data only. CLI event submit routes through withClient to /tmp/cyberdeck-501.sock (src/cli/full-program.ts, src/cli/runtime.ts, src/broker/app-paths.ts). Wave rule 3 forbids that connection. Reports here and in chat. No MCP, staging or commit.
+
+Red run on unchanged production source using direct Vitest 5.0.3 with --no-cache --configLoader runner --testTimeout=30000 --reporter=verbose. tests/persistence/session-store-durability.test.ts had 19 existing passes and all 9 new cases failed.
+
+- Blocker 1, `rejects retirement after an edit to its own append (%s)` returned confirmed for equal-width inline edits before write and during sync and for the receipt key edit during sync. Real registry with synthetic absent process group.
+- Blocker 2, `rejects %s after reassignment between inline source and receipt` confirmed retirement and accepted duplicate and rename despite fresh replay rejecting line 3 in each case.
+- Major 1, `keeps published %s successful when temp removal would fail` rejected both assignProject and delete with injected EIO on rm. `keeps publication and sync results independent of temp cleanup errors` lost the original rename error to the cleanup exception.
+
+Major 1 green. All 10 selected cleanup / publication / sync cases passed (18 filtered). Mark rename success immediately. Remove only an unpublished temporary whose device and inode match the open file. Warn on cleanup errors separately, including close. A committed result, rename error or directory sync error survives cleanup intact.
+
+Long-chain measurement before changing verification. Extracted the unchanged checkpoint and matches functions in temporary scratch. Checked from the inline definition through repeated valid v2 references with a 7000-byte preview. Median of five warm reads after one warm-up per length, same descriptor, SHA-256 chain and 64 KiB buffer. 32 updates / 270734 B took 0.62 ms, 128 / 1009646 B took 2.15 ms, 8000 / 61600430 B took 144.57 ms. Scanning back to the original inline row per update over the entire 10k run would be expensive. Plan continuous verification with periodic self-contained v2 rows.
+
+Blockers 1 and 2 first green. All 48 selected cases in both store files passed, excluding only the storm. Direct tsc passed. Append now checks the synced row and its reference span under matching descriptor and path versions before acknowledgement. On a mismatched span, only a byte-identical owned last row at the expected file size can be retracted and synced. A changed row stays untouched. An observed sync-time change with intact evidence requires replay and re-sync. Reuse now checks the whole interval from the earliest required definition through the tail, including reassigned intervening rows. Dedup on a fresh replay still requires the existing file and directory sync. Checking extra boundary cases before final run.
+
+Boundary checks. `keeps checking the preceding references during an inline refresh` failed on the initial round-2 patch. A pre-write edit to the source of eight prior references could be hidden when writing a self-contained snapshot. Append now checks from the preceding entry's earliest definition through the new row even on refresh. That test and `never retracts a concurrent suffix on failed append verification` passed (2/2). Re-embed unchanged fields after max(512 KiB, twice the projected live bytes) of intervening data. The second term avoids refreshing every id on a busy multi-session catalog. A verified append records the checked size for that entry, so the next hot put does not repeat the same check before writing.
+
+Architecture pair 14/15 passed. Dependency rule 13/13. File-size 1/2 with unchanged src/broker/main.ts (517) and src/client/fleet/picker-orchestrator.ts (587) over 500. git diff --exit-code 188968a on both and docs/architecture/file-size-baseline.json was clean. W3 store 500 lines. No baseline changes. Integration tests/integration/broker-recovery.test.ts 0/6, all blocked at src/broker/server.ts:65 by `listen EPERM` on isolated temporary sockets. Affected cases were queued follow-up, rendered follow-up, injected jobs, interrupted thread metadata/preview, lost generations with aged retirement, and interrupted across second restart. Host rerun required.
+
+Synthetic performance wins survived. Node 24.18.0, direct SessionStore, isolated temporary fixture, equal-width previews, 20480-byte ASCII instructions and 3200-byte launch argument. Inline v1 measured 24428 B, initial v2 24430 B and changed v2 703 B (97.1% smaller than v1). First duplicate after reopen wrote 0 B. Next 1000 duplicates wrote 0 B in 309.1 ms. Offline compactSessionCatalog with the normal lock reduced 23000 rows / 561844000 B (575 orchestrators with 40 generations each) to 575 rows / 14047250 B, 97.5% smaller. Fresh loads before 11742.3, 9042.4, 5054.2 ms and after 431.3, 334.5, 680.2 ms. Median 9042.4 vs 431.3 ms (~21x). Every replay deep-equal to all 575 records. OS cache uncontrolled, concurrent tests. Catalog replay only, no cross-run or broker startup latency claim.
+
+Long-chain follow-up using a temporary process and counting FileHandle.read bytes. Seeded an inline pair of large fields plus 8000 v2 reference rows with a 7000-byte preview (61600430 B), then made 130 distinct synced preview updates. The first update paid the previous chain cost once on this fixture, 61631854 B read in 381.3 ms including sync. Second read 39122 B. Maximum read over the remaining 129 puts was 593942 B, median wall time 22.05 ms. Immediate duplicate read 0 B. Two inline refreshes in 130 writes, 1048064 B total / 8062 B mean vs 31422 B inline legacy per update. Reopen deep-equal. Cold or interleaved writes can still read a large suffix, and the refresh interval scales with the live set.
+
+Final validation. Direct /Users/brandon/code/personal/cyberdeck/node_modules/.bin/tsc -p tsconfig.json --noEmit passed. Same direct Vitest flags as red. 203/203 targeted cases passed across two runs, plus 13/13 dependency checks above. tests/persistence/session-store.test.ts passed 21/21 in 184.43 s. Real-sync 10000-update storm passed in 182.15 s with inode replacement, final size within 64 MiB and exact latest record on fresh replay. Second run passed 182/182 in 81.43 s. Counts under tests/ were persistence/session-store-durability.test.ts 30, orchestration/startup-thread-retention.test.ts 7, persistence/strigoi-sources.test.ts 38 and broker/session-registry.test.ts 107. All nine red probes now pass plus both extra guards. Restart tests still reject while file or directory sync fails, then sync once on retry with no extra bytes or sync on the next duplicate.
+
+Limits remain the single broker writer or offline lock assumption and races after the final identity check. Retraction requires exactly the owned suffix. If a third party also extended or modified that suffix, verification rejects and preserves those bytes. Pre-existing external corruption still requires repair. No power-loss simulation, live run, full host suite or cross-track integration. git diff --check passed. Only the three modified files below belong in the orchestrator commit. Four untracked brief inputs left intact.
+
+```text
+$ git status --short
+ M handoffs/perf-20261212/w3-catalog-growth.md
+ M src/persistence/session-store.ts
+ M tests/persistence/session-store-durability.test.ts
+?? handoffs/perf-20261212/BRIEF.md
+?? handoffs/perf-20261212/FIX-BRIEF.md
+?? handoffs/perf-20261212/REVIEW-BRIEF.md
+?? handoffs/perf-20261212/REVIEW2-BRIEF.md
+$ git log --oneline -5
+023a237 docs(perf): w3-catalog-growth round-2 review
+b61b74b fix(sessions): close review findings — dedup fsync fence, edit-during-append, maintenance isolation
+1495c95 perf(sessions): stop the session catalog from growing without bound
+188968a WIP: journal read reductions and Strigoi evidence reads (operator's uncommitted work)
+46d3953 Derive worker wall-clock usage and persist only deadline transitions
+```
