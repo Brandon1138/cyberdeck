@@ -34,7 +34,7 @@ export class StrigoiDelivery implements StrigoiDeliveryPort, InstructionRouting 
       return state.activeBinding.sessionId;
     });
     await this.flush();
-    return (await this.o.instructions.list()).find(r => r.id === record.id)!;
+    return (await this.o.instructions.get(record.id))!;
   }
   async key(sessionId: string): Promise<string> {
     if (sessionId === "resident:strigoi") return sessionId;
@@ -46,16 +46,36 @@ export class StrigoiDelivery implements StrigoiDeliveryPort, InstructionRouting 
     if (s.transition?.id !== transitionId || s.transition.predecessor?.sessionId !== identity.sessionId) throw fail("STRIGOI_STALE_TRANSITION");
     // The journal phase closes dispatch, including after process reconstruction; acceptance stays open.
   }
+  // Only live obligations can make another session's receipt relevant to this resident.
+  private readonly watched = new Map<string, Set<string>>();
+  watchesTarget(id: string): boolean { return this.watched.has(id); }
+  private watch(record: InstructionRecord): void {
+    // Logical input follows the active identity, already tracked by the lifecycle.
+    if (record.logicalRecipient) return;
+    const target = effectiveInstruction(record).targetSessionId;
+    const ids = this.watched.get(target) ?? new Set<string>();
+    ids.add(record.id);
+    this.watched.set(target, ids);
+  }
+  settled(record: InstructionRecord): void {
+    const target = effectiveInstruction(record).targetSessionId;
+    const ids = this.watched.get(target);
+    if (ids?.delete(record.id) && !ids.size) this.watched.delete(target);
+  }
   async flush(): Promise<void> {
     const s = await this.o.repository.read();
     if (!s.activeBinding || s.desired !== "enabled" || transitioning(s) || s.hold) return;
     const pins = await this.o.repository.retentionPins();
-    for (const record of await this.o.instructions.list()) {
-      if (["completed", "cancelled", "undelivered"].includes(record.status)) continue;
-      if (record.logicalRecipient || pins.has(record.actorSessionId)) await this.o.instructions.revise(record, (current, persist) => this.observe(current, persist));
+    for (const record of await this.o.instructions.listUnsettled()) {
+      if (!record.logicalRecipient && !pins.has(record.actorSessionId)) continue;
+      await this.o.instructions.revise(record, async (current, persist) => {
+        if (["completed", "cancelled", "undelivered"].includes(current.status)) return;
+        this.watch(current);
+        await this.observe(current, persist);
+      });
     }
     const targets = new Set([s.activeBinding.sessionId]);
-    for (const record of await this.o.instructions.list()) {
+    for (const record of await this.o.instructions.listUnsettled()) {
       // Resident recovery must not synchronously retry the entire fleet's unrelated backlog.
       // Outgoing resident work and explicit incoming targets retain their normal queue ordering.
       if (["accepted", "queued"].includes(record.status)
@@ -68,10 +88,10 @@ export class StrigoiDelivery implements StrigoiDeliveryPort, InstructionRouting 
   async needsAdoption(identity: StrigoiIdentity, packet: StrigoiPacketRef): Promise<boolean> {
     const s = await this.o.repository.read(); this.validate(s, identity, packet);
     const ids = await this.o.repository.retentionPins();
-    for (const record of await this.o.instructions.list()) {
+    for (const record of await this.o.instructions.listUnsettled()) {
       if (record.logicalRecipient || ids.has(record.actorSessionId)) await this.o.instructions.revise(record, (current, persist) => this.observe(current, persist));
     }
-    if ((await this.o.instructions.list()).some(r => !["completed", "cancelled", "undelivered"].includes(r.status)
+    if ((await this.o.instructions.listUnsettled()).some(r => !["completed", "cancelled", "undelivered"].includes(r.status)
       && (r.logicalRecipient || ids.has(r.actorSessionId) || ids.has(r.targetSessionId)))) return true;
     if ((await this.o.workflows.continuationHolds([...ids].filter(id => id !== identity.sessionId))).length) return true;
     return this.o.demand(identity);
@@ -80,7 +100,7 @@ export class StrigoiDelivery implements StrigoiDeliveryPort, InstructionRouting 
     const work = this.tail.catch(() => {}).then(async () => {
       this.validate(await this.o.repository.read(), identity, packet);
       const pins = await this.o.repository.retentionPins(), holds: StrigoiHold[] = [];
-      for (const record of await this.o.instructions.list()) {
+      for (const record of await this.o.instructions.listUnsettled()) {
         if (!record.logicalRecipient && !pins.has(record.actorSessionId)) continue;
         if (["completed", "cancelled", "undelivered"].includes(record.status)) continue;
         await this.o.instructions.revise(record, async (current, persist) => {
@@ -125,6 +145,7 @@ export class StrigoiDelivery implements StrigoiDeliveryPort, InstructionRouting 
     const state = await this.o.repository.read(), pins = await this.o.repository.retentionPins();
     const involved = !!record.logicalRecipient || pins.has(record.actorSessionId) || pins.has(record.targetSessionId);
     if (!involved) return undefined;
+    this.watch(record);
     await this.observe(record, persist);
     if (!safe(record)) throw fail("STRIGOI_INSTRUCTION_ALREADY_RENDERED");
     const effective = this.resolve(record, state, pins);

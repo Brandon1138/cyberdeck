@@ -262,7 +262,10 @@ it("replays one suppressed flush on the first resident after timer recovery with
     flush.mockClear();
     vi.spyOn(f.bindings["journal"], "readSelected")
       .mockRejectedValueOnce(Object.assign(new Error("binding read"), { code: "EIO" }));
-    subscribe.mock.calls[0]![0]("unrelated");
+    const resident = f.original.activeBinding!.sessionId;
+    const truth = f.registry.workerTruth(resident);
+    vi.spyOn(f.registry, "workerTruth").mockReturnValueOnce({ ...truth, composerOccupied: !truth.composerOccupied });
+    subscribe.mock.calls[0]![0](resident);
     await setImmediate();
     await reconcile.mock.results.at(-1)!.value;
     expect((await lifecycle.inspect()).state.hold?.code).toBe("succession-io-error");
@@ -310,12 +313,18 @@ it("blocks subscription flushes during a storage hold and recovers on the timer"
   const t = await succession!.renew(1, "delivery", "renew");
   expect((await f.drive(t.id)).transition?.phase).toBe("complete");
   const { flush } = wireDelivery(f);
-  const list = vi.spyOn(f.evidence.instructionStore, "list").mockRejectedValue(Object.assign(new Error("instructions"), { code: "EIO" }));
+  const list = vi.spyOn(f.evidence.instructionStore, "listUnsettled").mockRejectedValue(Object.assign(new Error("instructions"), { code: "EIO" }));
   const subscribe = vi.spyOn(f.registry, "onSessionUpdate");
   f.runtime.start();
   const update = subscribe.mock.calls[0]![0];
+  const resident = (await f.bindings.strigoi.read()).activeBinding!.sessionId;
+  const truth = f.registry.workerTruth(resident);
+  const observe = vi.spyOn(f.registry, "workerTruth");
   for (let i = 0; i <= 5; i++) {
-    if (i) update("unrelated");
+    if (i) {
+      observe.mockReturnValueOnce({ ...truth, completedTurns: truth.completedTurns + i });
+      update(resident);
+    }
     await setImmediate();
     expect(reconcile).toHaveBeenCalledTimes(i + 1);
     await reconcile.mock.results.at(-1)!.value;

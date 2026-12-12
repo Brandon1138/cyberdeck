@@ -1,4 +1,5 @@
 import { admitted, type StrigoiAdmission } from "./strigoi-admission.js";
+import { observeInstructionRepository } from "./observed-instruction-repository.js";
 import { randomUUID } from "node:crypto";
 import { recoverPendingInstructions } from "./instruction-recovery.js";
 import type { WorkerTurnLedger } from "./session/worker-turn-ports.js";
@@ -77,7 +78,11 @@ export class InstructionQueue {
     private readonly store: InstructionRepository,
     private readonly wakeAdmission?: (record: InstructionRecord) => InstructionAdmission,
     private readonly strigoi?: StrigoiAdmission,
-  ) {}
+  ) {
+    this.store = observeInstructionRepository(store, record => {
+      if (["completed", "cancelled", "undelivered"].includes(record.status)) this.routing?.settled?.(record);
+    });
+  }
 
   start(): void {
     if (this.subscriptions.length > 0) return;
@@ -276,7 +281,7 @@ export class InstructionQueue {
     if (this.strigoi?.deferDelivery(() => this.flush(targetSessionId, verifyMessageId))) return Promise.resolve([]);
     return this.serialize(targetSessionId, async () => {
       const key = await this.routing?.key(targetSessionId) ?? targetSessionId;
-      const candidates = await this.store.list(key === "resident:strigoi" ? undefined : targetSessionId);
+      const candidates = key === "resident:strigoi" ? await this.listUnsettled() : await this.store.list(targetSessionId);
       const records = candidates.filter(record => effectiveInstruction(record).targetSessionId === targetSessionId
         || key === "resident:strigoi" && record.logicalRecipient !== undefined);
       const rendered = records.find((record) => record.messageId === verifyMessageId && record.status === "rendered"
@@ -334,6 +339,15 @@ export class InstructionQueue {
     return this.store.list(targetSessionId);
   }
 
+  listUnsettled(): Promise<InstructionRecord[]> {
+    return this.store.listUnsettled?.() ?? this.store.list().then(rows =>
+      rows.filter(row => !["completed", "cancelled", "undelivered"].includes(row.status)));
+  }
+
+  get(id: string): Promise<InstructionRecord | undefined> {
+    return this.store.get ? this.store.get(id) : this.store.list().then(rows => rows.find(row => row.id === id));
+  }
+
   /** Broker-only acceptance into the existing journal; identity resolver runs under its serializer. */
   acceptResident(message: string, messageId: string, actor: () => Promise<string>): Promise<InstructionRecord> {
     return this.serialize("resident:strigoi", async () => {
@@ -353,7 +367,7 @@ export class InstructionQueue {
   /** Reconciliation shares the same writer as withdrawal and provider receipts. */
   revise(record: InstructionRecord, edit: (current: InstructionRecord, persist: () => Promise<void>) => Promise<void>): Promise<void> {
     return this.serialize(record.targetSessionId, async () => {
-      const current = (await this.store.list()).find(r => r.id === record.id);
+      const current = await this.get(record.id);
       if (current) await edit(current, () => this.store.put(current));
     });
   }

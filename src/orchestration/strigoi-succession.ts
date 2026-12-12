@@ -22,6 +22,7 @@ export interface StrigoiSuccessionOptions extends StrigoiLifecycleOptions {
     /** Close ordinary turn dispatch, not durable input acceptance. Idempotent across restart. */
     hold(identity: StrigoiIdentity, transitionId: string): Promise<void>;
     flush?(): Promise<void>;
+    watchesTarget?(sessionId: string): boolean;
     /** Current durable obligations, not transcript byte counts. Missing evidence never wakes a model. */
     needsAdoption?(identity: StrigoiIdentity, packet: import("../domain/strigoi.js").StrigoiPacketRef): Promise<boolean>;
   };

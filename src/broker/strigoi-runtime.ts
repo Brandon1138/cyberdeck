@@ -1,3 +1,4 @@
+import { residentUpdates } from "./strigoi-updates.js";
 import { StrigoiLifecycle, type StrigoiLifecycleOptions } from "../orchestration/strigoi-lifecycle.js";
 import type { StrigoiContinuity } from "../orchestration/strigoi-continuity.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -7,10 +8,12 @@ import { StrigoiSuccession, type StrigoiSuccessionOptions } from "../orchestrati
 export async function composeStrigoiRuntime(options: StrigoiLifecycleOptions & { registry: SessionRegistry; beforeDelete?: (id: string) => Promise<void>; withDeletion?: <T>(id: string, commit: () => Promise<T>) => Promise<T>; continuity?: StrigoiContinuity;
   workers?: import("../orchestration/strigoi-ports.js").StrigoiReconciliationParticipant;
   succession?: Pick<StrigoiSuccessionOptions, "packets" | "sources" | "turns" | "workers" | "delivery" | "activity" | "now"> }) {
-  const lifecycle = new StrigoiLifecycle(options);
+  const updates = residentUpdates(options.repository, options.registry);
+  const lifecycleOptions = { ...options, repository: updates.repository };
+  const lifecycle = new StrigoiLifecycle(lifecycleOptions);
   if (options.succession && !options.continuity) throw new Error("STRIGOI_CONTINUITY_REQUIRED");
   const workers = options.succession?.workers ?? options.workers;
-  const succession = options.succession ? new StrigoiSuccession({ ...options, ...options.succession, ...(workers ? { workers } : {}), lifecycle, continuity: options.continuity! }) : undefined;
+  const succession = options.succession ? new StrigoiSuccession({ ...lifecycleOptions, ...options.succession, ...(workers ? { workers } : {}), lifecycle, continuity: options.continuity! }) : undefined;
   const report = (error: unknown) => options.onError?.(error);
   // Corrupt resident state closes resident work but cannot prevent unrelated Fleet from booting.
   await lifecycle.quiesce().catch(report);
@@ -36,7 +39,7 @@ export async function composeStrigoiRuntime(options: StrigoiLifecycleOptions & {
         try {
           if (refresh) await lifecycle.reconcile();
           if (!disposed && !lifecycle.retry.deferFlushIfBlocked(run)) await options.succession?.delivery?.flush?.();
-        } catch (error) { report(error); }
+        } catch (error) { updates.invalidate(); report(error); }
       } while (dirty);
     }).finally(() => {
       pending = undefined;
@@ -50,7 +53,9 @@ export async function composeStrigoiRuntime(options: StrigoiLifecycleOptions & {
     integration: succession && workers && options.succession?.delivery ? "composed" as const : "incomplete" as const,
     start: () => {
       if (disposed) return;
-      unsubscribe ??= options.registry.onSessionUpdate(reconcile);
+      unsubscribe ??= options.registry.onSessionUpdate(id => {
+        if (updates.changed(id) || options.succession?.delivery?.watchesTarget?.(id)) reconcile();
+      });
       reconcile();
     },
     dispose: () => { disposed = true; dirty = false; unsubscribe?.(); lifecycle.dispose(); },

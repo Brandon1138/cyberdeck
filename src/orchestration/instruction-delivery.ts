@@ -8,6 +8,7 @@ import type { StrigoiAdmission } from "./strigoi-admission.js";
 /** Broker-only routing policy. Provider preflight remains outside final authority. */
 export interface InstructionRouting {
   key(sessionId: string): Promise<string>;
+  settled?(record: InstructionRecord): void;
   prepare(record: InstructionRecord, persist: () => Promise<void>): Promise<{ effective: InstructionRecord; admission: InstructionAdmission } | undefined>;
 }
 export class InstructionDelivery {
