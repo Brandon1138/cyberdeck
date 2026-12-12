@@ -72,15 +72,12 @@ export class SessionLifecycleController {
       return "unknown";
     }
 
-    // Share a single durability barrier for this exact retirement. The exit observer's
-    // fire-and-forget write may still be pending or have failed. A recovered receipt,
-    // however, has already traversed catalog recovery and needs no duplicate append.
+    // Visible bytes can survive a failed sync across broker restart. Share one acknowledged
+    // persist per exact retirement, even for recovered rows. Only the store can safely dedupe.
     const key = retirementKey(record);
     let receipt = this.retirements.get(runtime);
     if (receipt?.key !== key) {
-      const recovered = !runtime.sessionRuntime && this.catalog.options.recoveredSessions?.find(r => r.id === sessionId);
-      const write = recovered && retirementKey(recovered) === key ? Promise.resolve() : this.catalog.persist(runtime);
-      receipt = { key, write };
+      receipt = { key, write: this.catalog.persist(runtime) };
       this.retirements.set(runtime, receipt);
     }
     try { await receipt.write; }

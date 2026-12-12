@@ -6,7 +6,7 @@ import type { StrigoiContinuity } from "./strigoi-continuity.js";
 import { strigoiLaunchFailureIsPermanent, type StrigoiLifecycle, type StrigoiLifecycleOptions } from "./strigoi-lifecycle.js";
 import type { StrigoiInspection, StrigoiPacketPort, StrigoiSourcePort, StrigoiReconciliationParticipant, StrigoiSuccessionTurns } from "./strigoi-ports.js";
 import { loadStrigoiPrompt } from "./strigoi-prompt.js";
-import { resumeRequired, storageFailure } from "./strigoi-succession-retry.js";
+import { resumeRequired, storageFailure, type PollDeadline, type SuccessionWait } from "./strigoi-succession-retry.js";
 
 export interface StrigoiSuccessionOptions extends StrigoiLifecycleOptions {
   lifecycle: StrigoiLifecycle;
@@ -31,6 +31,7 @@ export interface StrigoiSuccessionOptions extends StrigoiLifecycleOptions {
 const terminal = (t?: StrigoiTransition) => !t || t.phase === "complete" || t.phase === "aborted";
 const fault = (code: string) => Object.assign(new Error(code), { code });
 const delays = [1000, 5000, 30000];
+type StepResult = boolean | PollDeadline;
 
 /** One serialized driver per resident. Every effect is preceded by durable intent and fresh authority. */
 export class StrigoiSuccession {
@@ -96,7 +97,7 @@ export class StrigoiSuccession {
   advance(transitionId: string): Promise<StrigoiInspection> {
     return this.serial(() => this.o.lifecycle.driveSuccession(epoch => this.drive(transitionId, epoch)));
   }
-  private async drive(transitionId: string, epoch: number): Promise<"waiting" | "idle"> {
+  private async drive(transitionId: string, epoch: number): Promise<SuccessionWait | "idle"> {
     // A bounded phase loop; waiting turns/unknown effects yield instead of blocking broker boot.
     for (let step = 0; step < 20; step++) {
       const state = await this.o.repository.read(), t = state.transition;
@@ -140,7 +141,8 @@ export class StrigoiSuccession {
         await this.o.delivery?.flush?.();
         return "idle";
       }
-      if (!await this.step(state, epoch)) return "waiting";
+      const result = await this.step(state, epoch);
+      if (result !== true) return result || "waiting";
     }
     return "waiting";
   }
@@ -184,7 +186,7 @@ export class StrigoiSuccession {
       return false;
     });
   }
-  private async step(s: StrigoiState, epoch: number): Promise<boolean> {
+  private async step(s: StrigoiState, epoch: number): Promise<StepResult> {
     const t = s.transition!, old = t.predecessor!;
     if (!this.o.lifecycle.permitsSuccession(epoch) || (await this.o.repository.read()).desired !== "enabled") return false;
     if (["committed", "adopting", "reconciling"].includes(t.phase) && t.successor
@@ -197,16 +199,18 @@ export class StrigoiSuccession {
         await this.o.delivery.hold(old, t.id);
         const retired = await this.o.lifecycle.retirement(old.sessionId, old.generation) === "confirmed";
         if (!retired && this.o.registry.ownsProcess(old.sessionId)) {
-          if (t.checkpointTurn && !await this.turn(s, epoch, "checkpoint")) return false;
+          if (t.checkpointTurn) {
+            const result = await this.turn(s, epoch, "checkpoint");
+            if (result !== true) return result;
+          }
           const boundary = await this.o.turns.boundary(old);
           if (boundary !== "safe") {
-            if (this.now() - Date.parse(t.requestedAt!) >= 120_000 || boundary === "modal")
+            const pollBy = t.requestedAt ? Date.parse(t.requestedAt) + 120_000 : undefined;
+            if (boundary === "modal" || (pollBy !== undefined && this.now() >= pollBy))
               return this.hold(t, epoch, boundary === "modal" ? "provider-permission-modal" : "awaiting-safe-boundary", "The incumbent is not at a confirmed safe boundary; ongoing work is not killed.");
-            return false;
+            return pollBy === undefined ? false : { pollBy };
           }
-          if (!s.latestPacket && !t.checkpointTurn) {
-            if (!await this.turn(s, epoch, "checkpoint")) return false;
-          }
+          if (!s.latestPacket && !t.checkpointTurn) return this.turn(s, epoch, "checkpoint");
         }
         return this.seal(await this.o.repository.read(), epoch);
       }
@@ -228,7 +232,7 @@ export class StrigoiSuccession {
         await this.o.manager.observeResident(s.activeBinding!, this.o.registry.get(t.successor!.sessionId));
         return this.change(t.id, epoch, (_s, current) => ({ transition: this.phase(current, "adopting"), hold: undefined }));
       }
-      case "adopting":
+      case "adopting": {
         if (t.reason === "runtime-recovery" && !t.adoptionTurn) {
           if (!this.o.delivery?.needsAdoption) return this.hold(t, epoch, "recovery-demand-unavailable", "Task 8 must identify current durable obligations before automatic recovery inference.");
           if (!await this.o.delivery.needsAdoption(t.successor!, t.packet!)) {
@@ -237,8 +241,10 @@ export class StrigoiSuccession {
           }
           if (t.adoptionDeferred) await this.change(t.id, epoch, (_s, current) => ({ transition: { ...current, adoptionDeferred: false }, hold: undefined }));
         }
-        if (!await this.turn(s, epoch, "adoption")) return false;
+        const result = await this.turn(s, epoch, "adoption");
+        if (result !== true) return result;
         return this.change(t.id, epoch, (_s, current) => ({ transition: this.phase(current, "reconciling"), hold: undefined }));
+      }
       case "reconciling": {
         if (!this.o.workers || !this.o.delivery) return this.hold(t, epoch, "reconciliation-participants-missing", "Task 7 worker/attention and Task 8 delivery participants must both be wired before release.");
         // Keep the same in-flight operation after timeout; a polling tick must not run a
@@ -337,7 +343,7 @@ export class StrigoiSuccession {
     const manifest = (await this.o.packets.read(packet)).packet;
     return { packet, packetBytes: Buffer.byteLength(JSON.stringify(manifest)) };
   }
-  private async turn(s: StrigoiState, epoch: number, kind: "checkpoint" | "adoption"): Promise<boolean> {
+  private async turn(s: StrigoiState, epoch: number, kind: "checkpoint" | "adoption"): Promise<StepResult> {
     const t = s.transition!, field = kind === "checkpoint" ? "checkpointTurn" : "adoptionTurn";
     const actor = kind === "checkpoint" ? t.predecessor! : t.successor!;
     const attempt = t[field];
@@ -362,9 +368,10 @@ export class StrigoiSuccession {
       }
       if (result.outcome === "unknown") {
         const timeout = result.nativeTurnObserved ? 600_000 : 120_000;
-        if (this.now() - Date.parse(attempt.startedAt) >= timeout)
+        const pollBy = Date.parse(attempt.startedAt) + timeout;
+        if (this.now() >= pollBy)
           return this.hold(t, epoch, `${kind}-outcome-unresolved`, `${timeout / 1000}-second attempt elapsed; rendered/submitted execution is unresolved and will not be retyped.`);
-        return false;
+        return { pollBy };
       }
       if (attempt.outcome !== "terminated") {
         const ended = { ...attempt, outcome: "terminated" as const, endedAt: this.at(), usage: result.usage };
@@ -375,9 +382,10 @@ export class StrigoiSuccession {
       // A proven refusal permits a later attempt, not a retry into the same owner/modal.
       const boundary = await this.o.turns.boundary(actor);
       if (boundary !== "safe") {
-        if (boundary === "modal" || this.now() - Date.parse(attempt.startedAt) >= 120_000)
+        const pollBy = Date.parse(attempt.startedAt) + 120_000;
+        if (boundary === "modal" || this.now() >= pollBy)
           return this.hold(t, epoch, boundary === "modal" ? "provider-permission-modal" : "awaiting-safe-boundary", "The refused turn awaits a confirmed safe boundary before retry.");
-        return false;
+        return { pollBy };
       }
     }
     // A readable startup composer is not native admission. Do not spend bounded inference
@@ -399,7 +407,7 @@ export class StrigoiSuccession {
     // A hung preflight/transport must not hide the 120s hold. The underlying call is not
     // cancelled or retried; it retains this attempt ID and the final deadline/epoch fence.
     if (!(await this.bounded(submission)).done) return this.hold(t, epoch, `${kind}-outcome-unresolved`, "120-second submission elapsed with unknown execution; no concurrent retry.");
-    return false;
+    return { pollBy: Date.parse(next.startedAt) + 120_000 };
   }
   private async bounded<T>(work: Promise<T>): Promise<{ done: true; value: T } | { done: false }> {
     let timer: ReturnType<typeof setTimeout> | undefined;

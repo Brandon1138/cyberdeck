@@ -98,3 +98,90 @@ e8159df Offer Cursor orchestrator models from the installed agent listing.
 6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
 1f65dbf Keep Cursor activity and readiness logic within architecture limits
 ```
+
+## Fix round 1
+
+Intake HEAD `935a178` on `perf/w2-strigoi-backoff`. Four untracked brief/review files already present. Reviewed all five findings, original constraints and resident design. Plan to reproduce each with permanent tests on this HEAD before changing production code. W2 owns one acknowledged retirement persist per recovered runtime. W3 owns store sync and deduplication. No staging, commit or push per fix brief. CLI worker events require `withClient` on /tmp/cyberdeck-501.sock (UID 501), forbidden by BRIEF rule 3. Recording progress here and in chat.
+
+### Finding 1 — restart barrier
+
+Red on 935a178 production code. `rejects a visible exit after restart until a catalog sync succeeds` injected EIO on a real SessionStore FileHandle.sync, loaded the complete row in a new store and got `confirmed` instead of rejection. The corrected unit expectation also saw zero acknowledged puts instead of one. Controller tests 2/4 passed. Before any source change, file-size passed 1/2 with only inherited src/broker/main.ts (517) and src/client/fleet/picker-orchestrator.ts (587).
+
+### Red suite before source edits
+
+Focused Vitest on the three W2 test files passed 9/21 and failed 12/21. All five findings reproduced. Corrected one test-only TypeScript cast after the first typecheck.
+
+- 2. `retries the first journal read EIO after renewal from the timer alone` failed with StrigoiStoreError from the real readSelected translation. Syntax failure control stayed closed.
+- 3. `caps accumulated backoff at the %s hold deadline` missed all five deadlines with deterministic 80% jitter. Busy, unknown checkpoint and adoption were 84 s late, refused retry 84.8 s late, observed native checkpoint 48.8 s late.
+- 4. `keeps an explicit submit wake fired during a capped deferred-adoption poll` used StrigoiControl.submit, InstructionQueue and StrigoiDelivery. Real timer fired while demand was unresolved at the 240 s cap. No adoption on the coalesced pass.
+- 5. `blocks subscription flushes during a storage hold and recovers on the timer` used the composed registry subscription and a failing InstructionStore.list. Startup plus five spaced updates gave seven real flushes and seven diagnostics (one hold plus six raw errors).
+
+### Findings 1 and 2 — green
+
+9/9 selected controller, restart and journal cases passed. Removed the recovered-row shortcut. First exact retirement now shares an awaited catalog.persist, evicts failed attempts, and rechecks runtime identity, generation and terminal facts before confirming. The real sync test proves two rejected syncs across restart, then one successful sync and zero additional puts in 20 checks. W3 sources untouched. No catalog format, rewrite, external-edit or retention changes.
+
+Required W1 overlap under BRIEF's minimal-change exception: two lines in `src/persistence/strigoi-store.ts` pass the original read error via ErrorOptions.cause. The wrapper code and validation behavior stay intact. Without this boundary change W2 cannot distinguish an actual read EIO from corruption. Existing storageFailure follows the cause. Timer alone completed renewal after EIO, one diagnostic. `does not turn a journal validation failure into a transient storage retry` rejected with no wake or submission. Preserve this cause in W1's rewritten select catch during integration.
+
+### Finding 3 — green
+
+All 5 deadline cases passed at exactly 120 s or 600 s. Waiting steps return pollBy from the durable request/attempt timestamp and current native evidence. It caps jittered polling until publication. Published holds resume ordinary backoff and persisted launch/replacement times still take precedence. No extra inference or inferred completion.
+
+### Finding 4 — green
+
+The real submit wake now initiates one adoption on the coalesced pass with zero additional simulated time at the 240 s cap. Lifecycle records accepted immediate wakes across each drive. A newer wake leaves the gate open instead of overwriting it with stale polling. A future launch deadline or storage failure still installs its delay. Selected signal, journal, storage, deadlines and participant cases passed 11/11.
+
+### Finding 5 — green
+
+One necessary line in `src/broker/strigoi-runtime.ts` gates the caller's automatic flush on lifecycle storage backoff. Only the broker knows about this extra flush after a resolved reconcile. No changes to instruction acceptance, delivery state or the instruction store. Same startup and five updates now cause **1 flush, 1 diagnostic, 0 raw errors**. Timer alone triggers the second, successful flush and clears the hold. First full focused pass 27/27 across polling, retry, retirement, wake and broker runtime, direct tsc clean.
+
+Isolated source-journal stress run passed 15/15 in 55.27 s including the original 1,024-capture test (unchanged 120 s limit). Adding signal interleavings on both sides of poll completion and explicit checks for storage and launch fences.
+
+### Extra race checks and integration boundaries
+
+Additional wake checks 4/4 passed. Final test name for finding 4 is `keeps an explicit submit wake fired %s a capped deferred-adoption poll returns` with both before and after cases. Both submit exactly one adoption at the current clock value. `preserves storage backoff when a wake races a failing demand read` and `preserves a durable launch deadline across an in-flight wake` passed. The latter verifies no second preparation at 999 ms and exactly one at 1,000 ms. Moved the decision about an outstanding launch delay into retry.wait alongside scheduling. Direct tsc passed again.
+
+The new test file `tests/orchestration/strigoi-succession-polling.test.ts` is untracked and belongs in the orchestrator's commit along with tracked changes. Exclude all four pre-existing untracked handoff files. No changes to W3, dependencies, shared checkout, live data or git index. This run covers injected failures and real temporary files, no live broker, provider or actual power loss. W3's separate fresh-load sync fix is still required on integration for a zero-byte first confirmation. On this branch the base store appends once for that barrier and its rejected write queue still requires a new store after a real failed append.
+
+Independent final architecture run 14/15. Dependency rule 13/13. File-size 1/2, identical to red run. `git show HEAD` confirms 517 and 587 lines respectively in the two untouched files. Largest changed source is strigoi-succession.ts at 496 lines. No baseline edit. Broad run with three workers hit the delivery integration file's 30 s per-case limit for routine, workflow, workflow-participant and transfer. Isolated verification pending.
+
+Three-worker broad run passed 443/448 across 33 files in 411.35 s. Only failures were the four 30 s timeouts and the identical inherited architecture failure. No EPERM test failures. All W2 regressions passed, including both terminal variants. Performance preserved in the fixture. Cancelled and exited exhausted residents each issue **0 catalog puts, 0 retirement calls and 0 wakes for 20 passes** over 10 simulated minutes, compared to 20 puts per 20 passes on 188968a measured above. Persistent ENOSPC still yields **9 scheduled retries in 600 s**, at most 11 total attempts including initial publication and confirmation, one diagnostic, unchanged durable revision during outage and automatic recovery. No optimization reverted.
+
+### Fix round 1 final verification
+
+Isolated delivery rerun passed **5/5** in 67.35 s with unchanged per-case limits. Routine 15.170 s, workflow 17.914 s, workflow participant 14.748 s, passive 4.197 s and transfer 12.610 s. Across the broad run and disjoint journal stress file, with delivery retried separately, **462/463 distinct tests passed**. Only inherited file-size failure remains. No host-wide or socket suite run. TypeScript clean, no staged changes, no commit attempt. `git diff --check` and separate new-file whitespace scan clean.
+
+Reproduction in this worktree using Node 24.18.0. The parallel run includes the known size violation. Use the last command to isolate delivery under contention.
+
+```sh
+cd /Users/brandon/code/personal/cd-perf-w2-strigoi-backoff
+rtk proxy env PATH="$HOME/.local/share/mise/installs/node/24/bin:$PATH" /Users/brandon/code/personal/cyberdeck/node_modules/.bin/tsc -p tsconfig.json --noEmit
+rtk proxy env PATH="$HOME/.local/share/mise/installs/node/24/bin:$PATH" /Users/brandon/code/personal/cyberdeck/node_modules/.bin/vitest run --configLoader runner --no-cache --maxWorkers 1 --testTimeout 30000 tests/orchestration/strigoi-succession-polling.test.ts tests/orchestration/session/resident-retirement.test.ts tests/orchestration/strigoi-succession-retry.test.ts tests/broker/strigoi-runtime.test.ts tests/orchestration/strigoi-reconcile-wake.test.ts
+rtk proxy env PATH="$HOME/.local/share/mise/installs/node/24/bin:$PATH" /Users/brandon/code/personal/cyberdeck/node_modules/.bin/vitest run --configLoader runner --no-cache --maxWorkers 1 --testTimeout 30000 tests/persistence/strigoi-source-journal.test.ts
+rtk proxy env PATH="$HOME/.local/share/mise/installs/node/24/bin:$PATH" /Users/brandon/code/personal/cyberdeck/node_modules/.bin/vitest run --configLoader runner --no-cache --maxWorkers 3 --testTimeout 30000 tests/orchestration/*strigoi*.test.ts tests/persistence/strigoi-*.test.ts --exclude tests/persistence/strigoi-source-journal.test.ts tests/broker/strigoi-*.test.ts tests/integration/strigoi-{succession,delivery,delivery-retry}.test.ts tests/orchestration/session/resident-retirement.test.ts tests/architecture/{file-size,dependency-rule}.test.ts
+rtk proxy env PATH="$HOME/.local/share/mise/installs/node/24/bin:$PATH" /Users/brandon/code/personal/cyberdeck/node_modules/.bin/vitest run --configLoader runner --no-cache --maxWorkers 1 --testTimeout 30000 tests/integration/strigoi-delivery.test.ts --reporter=verbose
+```
+
+```text
+$ git log --oneline -5
+935a178 perf(strigoi): bounded succession retries and no-op retirement writes
+188968a WIP: journal read reductions and Strigoi evidence reads (operator's uncommitted work)
+46d3953 Derive worker wall-clock usage and persist only deadline transitions
+e8159df Offer Cursor orchestrator models from the installed agent listing.
+6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
+
+$ git status --short
+ M handoffs/perf-20261212/w2-strigoi-backoff.md
+ M src/broker/strigoi-runtime.ts
+ M src/orchestration/session/session-lifecycle-controller.ts
+ M src/orchestration/strigoi-lifecycle.ts
+ M src/orchestration/strigoi-succession-retry.ts
+ M src/orchestration/strigoi-succession.ts
+ M src/persistence/strigoi-store.ts
+ M tests/orchestration/session/resident-retirement.test.ts
+ M tests/orchestration/strigoi-succession-retry.test.ts
+?? handoffs/perf-20261212/BRIEF.md
+?? handoffs/perf-20261212/FIX-BRIEF.md
+?? handoffs/perf-20261212/REVIEW-BRIEF.md
+?? handoffs/perf-20261212/review-w2-strigoi-backoff.md
+?? tests/orchestration/strigoi-succession-polling.test.ts
+```
