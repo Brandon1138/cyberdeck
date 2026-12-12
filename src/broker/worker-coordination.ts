@@ -56,6 +56,9 @@ import {
   type WorkerHandoff,
 } from "../domain/worker-handoff.js";
 import type { CoordinationTransaction } from "../domain/worker-coordination-state.js";
+import {
+  WorkerEventIndex, type EventProjection, type EventProjectionFilter, type WorkerEventSummary,
+} from "./worker-event-index.js";
 import type { WorkerCoordinationRepository } from "./worker-coordination-ports.js";
 import { controllerLiveness, heartbeatObservation, isControlled, leaseHasExpired, observedLeaseCopy,
   storedLeaseMatches, type CurrentLeaseObservation } from "./worker-lease-liveness.js";
@@ -241,25 +244,7 @@ export interface EventResolutionInput {
   reason: string;
 }
 
-export interface EventProjectionFilter {
-  workerIds?: string[];
-  taskId?: string;
-  waveId?: string;
-  severities?: WorkerEvent["severity"][];
-  kinds?: WorkerEvent["kind"][];
-  intervention?: "unresolved" | "resolved" | "any";
-}
-
-export interface EventProjection {
-  events: StoredWorkerEvent[];
-  nextCursor: number;
-  hasMore: boolean;
-}
-
-export interface WorkerEventSummary {
-  unresolvedCount: number;
-  lastOrdinal: number;
-}
+export type { EventProjection, EventProjectionFilter, WorkerEventSummary } from "./worker-event-index.js";
 
 export interface CheckpointRequestInput {
   mutationId: string;
@@ -284,9 +269,8 @@ const BROKER_ACTOR: ControllerIdentity = {
  */
 export class WorkerCoordinationService {
   private readonly subjects = new Map<string, OwnershipSubject>();
-  private readonly events = new Map<string, StoredWorkerEvent>();
+  private readonly events: WorkerEventIndex;
   private readonly checkpoints = new Map<string, CheckpointRequest>();
-  private readonly eventSummaries = new Map<string, WorkerEventSummary>();
   private readonly audits: OwnershipAuditRecord[] = [];
   private readonly liveness = new Map<string, ControllerLiveness>();
   private readonly handoffs = new Map<string, WorkerHandoff>();
@@ -306,6 +290,7 @@ export class WorkerCoordinationService {
     this.leaseDurationMs = options.leaseDurationMs ?? 30_000;
     this.gracePeriodMs = options.gracePeriodMs ?? 15_000;
     this.eventRateLimit = options.eventRateLimit ?? 20;
+    this.events = new WorkerEventIndex(this.eventRateLimit);
     this.eventRateWindowMs = options.eventRateWindowMs ?? 60_000;
     this.maxQueuedEventsPerWorker = options.maxQueuedEventsPerWorker ?? 256;
     this.maxProjectionPageSize = options.maxProjectionPageSize ?? 100;
@@ -316,7 +301,7 @@ export class WorkerCoordinationService {
     const state = await this.options.store.load();
     for (const subject of state.subjects) this.subjects.set(subject.subjectId, subject);
     for (const event of state.events) {
-      this.recordEvent(event);
+      this.events.recordEvent(event);
       this.nextOrdinal = Math.max(this.nextOrdinal, event.ordinal + 1);
     }
     for (const checkpoint of state.checkpoints) {
@@ -703,7 +688,18 @@ export class WorkerCoordinationService {
   }
 
   workerEventSummary(workerId: string): WorkerEventSummary {
-    return this.eventSummaries.get(workerId) ?? { unresolvedCount: 0, lastOrdinal: 0 };
+    return this.events.summary(workerId);
+  }
+
+  findEvent(eventId: string): Readonly<StoredWorkerEvent> | undefined {
+    this.assertReady();
+    return this.events.snapshot(eventId);
+  }
+
+  /** Advisory only. submitEvent rechecks inside the serialized mutation. */
+  nextSequence(workerId: string): number {
+    this.assertReady();
+    return this.events.nextSequence(workerId);
   }
 
   async registerSubject(input: RegisterSubjectInput): Promise<OwnershipMutationResult> {
@@ -1478,7 +1474,7 @@ export class WorkerCoordinationService {
           currentSubject === subject ? {} : { subjects: [currentSubject] },
         );
       }
-      if (this.rateCount(event.workerId, now) >= this.eventRateLimit) {
+      if (this.events.rateLimited(event.workerId, Date.parse(now) - this.eventRateWindowMs)) {
         return this.rejectEvent(
           input.mutationId,
           event.eventId,
@@ -1487,9 +1483,7 @@ export class WorkerCoordinationService {
         );
       }
 
-      const workerEvents = [...this.events.values()].filter((entry) => entry.workerId === event.workerId);
-      const lastSequence = workerEvents.reduce((highest, entry) => Math.max(highest, entry.sequence), 0);
-      const expected = lastSequence + 1;
+      const expected = this.events.nextSequence(event.workerId);
       if (event.sequence < expected) {
         if (event.kind === "PROGRESS") {
           return this.recordAck(input.mutationId, "event-submit", {
@@ -1514,9 +1508,7 @@ export class WorkerCoordinationService {
       const supersededIds: string[] = [];
       let materialEvent = event;
       if (event.kind === "PROGRESS") {
-        const previous = workerEvents
-          .filter((entry) => entry.kind === "PROGRESS" && entry.state === "active")
-          .sort((left, right) => right.sequence - left.sequence)[0];
+        const previous = this.events.latestProgress(event.workerId);
         if (previous !== undefined) {
           materialEvent = mergeProgress(previous, event);
           changedEvents.push({
@@ -1530,12 +1522,9 @@ export class WorkerCoordinationService {
         }
       }
 
-      const active = workerEvents.filter((entry) => entry.state === "active");
       const growth = event.kind === "PROGRESS" && supersededIds.length > 0 ? 0 : 1;
-      if (active.length + growth > this.maxQueuedEventsPerWorker) {
-        const evictable = active
-          .filter((entry) => !isPinned(entry))
-          .sort((left, right) => left.ordinal - right.ordinal)[0];
+      if (this.events.activeCount(event.workerId) + growth > this.maxQueuedEventsPerWorker) {
+        const evictable = this.events.oldestEvictable(event.workerId);
         if (evictable === undefined) {
           return this.rejectEvent(
             input.mutationId,
@@ -1688,32 +1677,7 @@ export class WorkerCoordinationService {
     this.assertReady();
     const cursor = input.cursor ?? 0;
     const limit = Math.min(Math.max(input.limit ?? this.maxProjectionPageSize, 1), this.maxProjectionPageSize);
-    const filter = input.filter;
-    const candidates = [...this.events.values()]
-      .filter((event) => event.ordinal > cursor)
-      .sort((left, right) => left.ordinal - right.ordinal);
-    const matches = candidates
-      .filter((event) => filter?.workerIds === undefined || filter.workerIds.includes(event.workerId))
-      .filter((event) => filter?.taskId === undefined || event.taskId === filter.taskId)
-      .filter((event) => filter?.waveId === undefined || event.waveId === filter.waveId)
-      .filter((event) => filter?.severities === undefined || filter.severities.includes(event.severity))
-      .filter((event) => filter?.kinds === undefined || filter.kinds.includes(event.kind))
-      .filter((event) => {
-        if (filter?.intervention === "any") return true;
-        const unresolved = isPinned(event) && event.state === "active";
-        if (filter?.intervention === "resolved") return isPinned(event) && !unresolved;
-        if (filter?.intervention === "unresolved") return unresolved;
-        return event.state === "active";
-      });
-    const page = matches.slice(0, limit);
-    const hasMore = matches.length > page.length;
-    return {
-      events: page,
-      nextCursor: hasMore
-        ? page.at(-1)!.ordinal
-        : candidates.at(-1)?.ordinal ?? cursor,
-      hasMore,
-    };
+    return this.events.project(cursor, Math.trunc(limit), input.filter);
   }
 
   /**
@@ -2419,7 +2383,7 @@ export class WorkerCoordinationService {
   private async commit(transaction: CoordinationTransaction): Promise<void> {
     await this.options.store.append(transaction);
     for (const subject of transaction.subjects ?? []) this.subjects.set(subject.subjectId, subject);
-    for (const event of transaction.events ?? []) this.recordEvent(event);
+    for (const event of transaction.events ?? []) this.events.recordEvent(event);
     for (const checkpoint of transaction.checkpoints ?? []) {
       this.checkpoints.set(checkpointKey(checkpoint.workerId, checkpoint.correlationId), checkpoint);
     }
@@ -2431,35 +2395,6 @@ export class WorkerCoordinationService {
       this.handoffs.set(handoff.handoffId, handoff);
     }
     for (const receipt of transaction.receipts ?? []) this.receipts.set(receipt.mutationId, receipt);
-  }
-
-  private recordEvent(event: StoredWorkerEvent): void {
-    const previous = this.events.get(event.eventId);
-    this.events.set(event.eventId, event);
-    if (previous !== undefined && previous.workerId !== event.workerId) {
-      this.rebuildEventSummary(previous.workerId);
-    }
-    const summary = this.eventSummaries.get(event.workerId) ?? {
-      unresolvedCount: 0,
-      lastOrdinal: 0,
-    };
-    this.eventSummaries.set(event.workerId, {
-      unresolvedCount: summary.unresolvedCount
-        - (previous !== undefined && previous.workerId === event.workerId && isUnresolved(previous) ? 1 : 0)
-        + (isUnresolved(event) ? 1 : 0),
-      lastOrdinal: Math.max(summary.lastOrdinal, event.ordinal),
-    });
-  }
-
-  private rebuildEventSummary(workerId: string): void {
-    let unresolvedCount = 0;
-    let lastOrdinal = 0;
-    for (const event of this.events.values()) {
-      if (event.workerId !== workerId) continue;
-      if (isUnresolved(event)) unresolvedCount += 1;
-      lastOrdinal = Math.max(lastOrdinal, event.ordinal);
-    }
-    this.eventSummaries.set(workerId, { unresolvedCount, lastOrdinal });
   }
 
   private async rejectEvent(
@@ -2584,13 +2519,6 @@ export class WorkerCoordinationService {
       throw new WorkerCoordinationError("SUBJECT_NOT_FOUND", `Subject ${subjectId} not found`);
     }
     return subject;
-  }
-
-  private rateCount(workerId: string, now: string): number {
-    const floor = Date.parse(now) - this.eventRateWindowMs;
-    return [...this.events.values()].filter(
-      (event) => event.workerId === workerId && Date.parse(event.receivedAt) > floor,
-    ).length;
   }
 
   private ordinal(): number {
@@ -2748,16 +2676,6 @@ function canonicalJson(value: unknown): string {
 
 function checkpointKey(workerId: string, correlationId: string): string {
   return `${workerId}\0${correlationId}`;
-}
-
-function isPinned(event: StoredWorkerEvent): boolean {
-  return event.kind === "EXCEPTION"
-    || event.kind === "DECISION_REQUEST"
-    || event.interventionRequired;
-}
-
-function isUnresolved(event: StoredWorkerEvent): boolean {
-  return isPinned(event) && event.state === "active";
 }
 
 function eventIdOf(value: unknown): string {

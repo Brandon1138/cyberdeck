@@ -69,20 +69,20 @@ export async function captureAttentionSources(
       ledger.completedTurns >= target.completionTarget ? target.completionTarget : 0);
     const completionUnavailable = completionTurn > (consumed?.completionTurn ?? 0) && completion === undefined;
     if (completionUnavailable) gaps.push({ sessionId: target.sessionId, reason: "completion-unavailable" });
-    const reports = supervision === "held" && reportBudget > 0 ? options.coordination.projectEvents({
-      cursor: consumed?.eventOrdinal ?? 0, limit: reportBudget,
-      filter: { workerIds: [target.sessionId], intervention: "any" },
-    }).events : [];
-    reportBudget -= reports.length;
     const eventOrdinal = Math.max(prior?.eventOrdinal ?? consumed?.eventOrdinal ?? 0,
       supervision === "held" ? options.coordination.workerEventSummary(target.sessionId).lastOrdinal : 0);
-    // The bounded read page is not the policy's history. Scan metadata beyond it, conservatively
-    // surfacing an oversized unresolved backlog rather than hiding an intervention behind progress.
+    // Display shares the first policy page. Even when another worker exhausted the display
+    // budget, scan up to 20 full pages for interventions and flag any remaining backlog.
+    let reports: StoredWorkerEvent[] = [];
     let cursor = consumed?.eventOrdinal ?? 0, intervention = false, blocked = false;
     for (let pageNumber = 0; supervision === "held" && cursor < eventOrdinal && pageNumber < 20; pageNumber += 1) {
-      const page = options.coordination.projectEvents({ cursor, limit: 50,
+      const page = options.coordination.projectEvents({ cursor, limit: ATTENTION_LIMITS.reports,
         filter: { workerIds: [target.sessionId], intervention: "any" } }).events;
       if (page.length === 0) { cursor = eventOrdinal; break; }
+      if (pageNumber === 0 && reportBudget > 0) {
+        reports = page.slice(0, reportBudget);
+        reportBudget -= reports.length;
+      }
       for (const event of page) if (event.state === "active") {
         intervention ||= event.interventionRequired || event.kind === "DECISION_REQUEST";
         blocked ||= event.continuation !== "continuing";

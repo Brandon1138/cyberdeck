@@ -136,6 +136,37 @@ async function harness(options: {
 }
 
 describe("WorkerEventChannel", () => {
+  it("uses isolated ID and sequence lookups without paging, including retries after replay", async () => {
+    const credentials = credentialCustodian();
+    const first = await harness({ credentials });
+    const report = {
+      workerId: WORKER_ID, eventId: "direct", kind: "RISK" as const, summary: "review",
+      structuredFacts: { tags: ["original"] }, evidenceRefs: ["ref"],
+    };
+    try {
+      const projection = vi.spyOn(first.coordination, "projectEvents");
+      expect(first.coordination.findEvent(report.eventId)).toBeUndefined();
+      await expect(first.channel.submit(report)).resolves.toMatchObject({ code: "accepted", sequence: 1 });
+      const saved = first.coordination.findEvent(report.eventId)!;
+      expect(Object.isFrozen(saved)).toBe(true);
+      expect(Object.isFrozen(saved.structuredFacts!.tags)).toBe(true);
+      expect(() => saved.evidenceRefs.push("overwrite")).toThrow(TypeError);
+      expect(first.coordination.findEvent(report.eventId)).toEqual(saved);
+      expect(first.coordination.nextSequence(WORKER_ID)).toBe(2);
+      expect(first.coordination.nextSequence(ORC_ID)).toBe(1);
+      expect(projection).not.toHaveBeenCalled();
+
+      const replay = await harness({ credentials, directory: first.directory });
+      const pages = vi.spyOn(replay.coordination, "projectEvents");
+      await expect(replay.channel.submit(report)).resolves.toMatchObject({ code: "duplicate", sequence: 1 });
+      await expect(replay.channel.submit({ ...report, summary: "different" }))
+        .resolves.toMatchObject({ code: "rejected", errorCode: "EVENT_ID_COLLISION" });
+      await expect(replay.channel.submit({ ...report, eventId: "next" }))
+        .resolves.toMatchObject({ code: "accepted", sequence: 2 });
+      expect(pages).not.toHaveBeenCalled();
+    } finally { await rm(first.directory, { recursive: true, force: true }); }
+  });
+
   it("rejects an orchestrator report with a role-specific error before registration", async () => {
     const { directory, coordination, enqueue } = await harness();
     try {
