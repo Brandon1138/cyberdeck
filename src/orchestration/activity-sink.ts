@@ -8,8 +8,8 @@ export type ActivityWrite = { inserted: true; event: AgentActivity } | { inserte
 export interface ProjectionRecorder extends AgentActivityPort {
   capture?(input: ActivityInput, skipExisting: boolean): Promise<ActivityWrite>;
   noteGap?(source?: string): Promise<void>;
-  restoreProjection?(): Promise<string | undefined>;
-  saveProjection?(prefix: string): Promise<void>;
+  restoreProjection?(): Promise<{ prefix: string | undefined; generation: number }>;
+  saveProjection?(prefix: string, generation: number): Promise<boolean>;
 }
 
 /** Only acknowledged, newly inserted local records flow downstream. */

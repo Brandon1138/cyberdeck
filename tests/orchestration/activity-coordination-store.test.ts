@@ -167,7 +167,7 @@ it("repairs only the missing projection after a mid-replay failure without re-ex
   const record = vi.fn(), sink = { record, health: () => ({}) };
   await activityCoordinationStore(durable, withActivitySink(activity, sink)).load();
   expect(record.mock.calls.map(([e]) => e.kind)).toEqual(["worker.control", "worker.handoff"]);
-  expect(await activity.restoreProjection()).toBeUndefined();
+  expect((await activity.restoreProjection()).prefix).toBeUndefined();
   await activity.close();
   const recovered = await AgentActivityStore.open(join(root, "activity"));
   try {
@@ -192,16 +192,16 @@ it("reconciles an interior authority replacement, detects hash conflict and reta
   const projected = activityCoordinationStore({ load: async () => state, append: async () => {} }, withActivitySink(activity, sink));
   try {
     await projected.load();
-    const prefix = await activity.restoreProjection();
+    const prefix = (await activity.restoreProjection()).prefix;
     expect(prefix).toBeDefined();
     state.events[0] = { ...f.report, submissionHash: "f".repeat(64) };
     await projected.load();
     expect(activity.health()).toMatchObject({ retained: 4, dropped: 1 });
-    expect(await activity.restoreProjection()).toBe(prefix);
+    expect((await activity.restoreProjection()).prefix).toBe(prefix);
     expect(record).toHaveBeenCalledTimes(4);
     state.events[0] = { ...f.report, eventId: "replacement" };
     await projected.load();
-    expect(await activity.restoreProjection()).not.toBe(prefix);
+    expect((await activity.restoreProjection()).prefix).not.toBe(prefix);
     expect(record).toHaveBeenCalledTimes(5);
     expect(record.mock.calls.at(-1)?.[0].coordination.reportId).toBe("replacement");
     state.events[0] = { ...f.report, state: "acknowledged", resolvedAt: f.now };
@@ -221,7 +221,7 @@ it("rejects a stale projection hint after the local journal is replaced", async 
   await writeFile(path, [lines[0], lines[2], ""].join("\n"));
   const store = await AgentActivityStore.open(directory);
   try {
-    expect(await store.restoreProjection()).toBeUndefined();
+    expect((await store.restoreProjection()).prefix).toBeUndefined();
     await activityCoordinationStore(durable, store).load();
     expect((await store.read(f.workerId)).map(e => e.sequence)).toEqual([1, 3, 4]);
   } finally { await store.close(); }
@@ -256,3 +256,137 @@ it("revalidates a live recorder's watermark after external tail replacement", as
     expect(activity.health()).toMatchObject({ uncertain: false, retained: 3 });
   } finally { await activity.close(); }
 });
+
+it("reconciles a skipped audit when queued recovery invalidates its proof before the next capture", async () => {
+  const { root, durable, activity, projected } = await setup(), f = fixture();
+  const directory = join(root, "activity"), second = { ...f.audit, auditId: randomUUID() };
+  const ids = [f.audit.auditId, second.auditId].sort();
+  try {
+    await durable.append({ subjects: [f.subject], audits: [f.audit] });
+    await projected.load();
+    await durable.append({ audits: [second] });
+    const recorder = withActivitySink(activity), capture = recorder.capture!;
+    const attempted: string[] = [];
+    let failure: unknown;
+    recorder.capture = async (input, skip) => {
+      attempted.push(input.coordination!.auditId!);
+      if (attempted.length === 1) {
+        await writeFile(join(directory, "activity.jsonl"), "");
+        // Poison the queue after the wrapper verified A. B's own operation will rebuild.
+        await activity.append({ ...input, eventId: randomUUID(), sourceKey: "unrelated" })
+          .catch(error => { failure = error; });
+      }
+      return capture(input, skip);
+    };
+    await activityCoordinationStore(durable, recorder).load();
+    expect(attempted[0]).toBe(second.auditId);
+    expect(failure).toMatchObject({ message: "ACTIVITY_JOURNAL_CHANGED" });
+    expect.soft((await activity.read(f.workerId)).map(e => e.coordination?.auditId).sort()).toEqual(ids);
+  } finally { await activity.close(); }
+  const reopened = await AgentActivityStore.open(directory);
+  try {
+    const capture = vi.spyOn(reopened, "capture");
+    await activityCoordinationStore(durable, reopened).load();
+    expect(capture).not.toHaveBeenCalled();
+    expect((await reopened.read(f.workerId)).map(e => e.coordination?.auditId).sort()).toEqual(ids);
+  } finally { await reopened.close(); }
+});
+
+it.each(["retained", "retired"])("refuses to checkpoint an operation change against a %s audit", async state => {
+  const { root, durable, activity, projected } = await setup(), f = fixture();
+  const directory = join(root, "activity"), checkpoint = join(directory, "activity-projection.json");
+  await durable.append({ subjects: [f.subject], audits: [{ ...f.audit, operation: "renew" }] });
+  await projected.load();
+  const original = await activity.read(f.workerId), prefix = await readFile(checkpoint, "utf8");
+  expect(original[0]?.coordination?.operation).toBe("renew");
+  await activity.close();
+  if (state === "retired") {
+    const prune = await AgentActivityStore.open(directory, {
+      maxAgeMs: 1, maxBytes: 2 ** 20, now: () => Date.now() + 10_000,
+    });
+    try {
+      await prune.append({ ...original[0]!, sourceKey: "marker", eventId: randomUUID(), runId: randomUUID() });
+      expect(prune.health().dropped).toBe(1);
+    } finally { await prune.close(); }
+  }
+  const authority = await durable.load();
+  authority.audits[0] = f.audit; // same key, actor, time, session and worker.control kind, now handoff
+  const reopened = await AgentActivityStore.open(directory);
+  try {
+    const before = reopened.health().dropped, capture = vi.spyOn(reopened, "capture");
+    const replay = activityCoordinationStore({ load: async () => authority, append: async () => {} }, reopened);
+    await replay.load();
+    expect.soft(reopened.health()).toMatchObject({ degraded: true, dropped: before + 1 });
+    expect.soft(await readFile(checkpoint, "utf8")).toBe(prefix);
+    await replay.load();
+    expect(capture).toHaveBeenCalledTimes(2);
+    expect(await reopened.read(f.workerId)).toEqual(state === "retained" ? original : []);
+  } finally { await reopened.close(); }
+});
+
+it("degrades when a missing-session gap cannot fit and retries it once after restart", async () => {
+  const { root, durable, activity } = await setup(), f = fixture();
+  const directory = join(root, "activity"), maxBytes = 65_536;
+  const frameBytes = maxBytes - activity.health().indexBytes - 16;
+  await activity.close();
+  await durable.append({ subjects: [{ ...f.subject, resources: { eventStreamId: f.workerId } }], audits: [f.audit] });
+  const frame = JSON.stringify({ schemaVersion: 1, sequence: 1, eventId: randomUUID(), sourceKey: "filler",
+    workerId: f.workerId, runId: f.workerId, sessionId: f.sessionId, observedAt: f.now, kind: "worker.control",
+    provenance: "broker", coverage: "complete-for-source", operation: "control", outcome: "observed" });
+  await writeFile(join(directory, "activity.jsonl"), frame.padEnd(frameBytes - 1) + "\n");
+  const full = await AgentActivityStore.open(directory, { maxBytes, maxAgeMs: 60_000 });
+  try {
+    expect(full.health().indexBytes + full.health().journalBytes).toBe(maxBytes - 16);
+    const replay = activityCoordinationStore(durable, full);
+    await replay.load();
+    expect(full.health()).toMatchObject({ degraded: true, pendingGap: true, dropped: 0 });
+    await replay.load();
+    await expect(readFile(join(directory, "activity-projection.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  } finally { await full.close(); }
+  const recovered = await AgentActivityStore.open(directory);
+  try {
+    expect(recovered.health()).toMatchObject({ degraded: true, pendingGap: true, dropped: 0 });
+    const replay = activityCoordinationStore(durable, recovered);
+    await replay.load();
+    await replay.load();
+    expect(recovered.health()).toMatchObject({ degraded: true, dropped: 1, retained: 1, uncertain: false, pendingGap: false });
+    expect((await readFile(join(directory, "activity-retired.bin"))).length).toBe(64);
+    expect((await recovered.restoreProjection()).prefix).toBeDefined();
+  } finally { await recovered.close(); }
+});
+
+it("replays 8192 verified audits after restart with zero captures and exports", async () => {
+  const root = await mkdtemp(join(tmpdir(), "activity-replay-"));
+  roots.push(root);
+  const f = fixture(), count = 8192;
+  const audits = Array.from({ length: count }, () => ({ ...f.audit, auditId: randomUUID() }));
+  const state = { subjects: [f.subject], audits, events: [], handoffs: [], receipts: [], checkpoints: [], liveness: [] };
+  const authority = { load: async () => state, append: async () => {} };
+  // Seed the exact legacy projection, avoiding thousands of individual fixture fsyncs.
+  const lines: string[] = [];
+  await activityCoordinationStore(authority, {
+    append: async input => {
+      const row = { ...input, sequence: lines.length + 1 };
+      lines.push(JSON.stringify(row));
+      return row;
+    },
+    read: async () => [], health: () => ({ degraded: false, dropped: 0, retained: lines.length }),
+  }).load();
+  expect(lines).toHaveLength(count);
+  await writeFile(join(root, "activity.jsonl"), lines.join("\n") + "\n");
+  const record = vi.fn();
+  for (const restart of [false, true]) {
+    const activity = await AgentActivityStore.open(root);
+    try {
+      const capture = vi.spyOn(activity, "capture");
+      const projected = activityCoordinationStore(authority, withActivitySink(activity, { record, health: () => ({}) }));
+      const start = performance.now();
+      await projected.load();
+      const elapsed = performance.now() - start;
+      expect(capture).toHaveBeenCalledTimes(restart ? 0 : count);
+      expect(record).not.toHaveBeenCalled();
+      expect(activity.health()).toMatchObject({ retained: count, dropped: 0, degraded: false });
+      if (process.env.W9_METRICS) console.log({ restart, elapsed, captures: capture.mock.calls.length, ...activity.health() });
+    } finally { await activity.close(); }
+  }
+}, 60_000);

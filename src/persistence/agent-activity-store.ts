@@ -21,10 +21,12 @@ export class AgentActivityStore implements ProjectionRecorder {
   private dropped = 0;
   private retained = 0;
   private poisoned = false;
+  private pendingGap = false;
   private tail: Promise<void> = Promise.resolve();
   private captureHash = createHash("sha256");
   private captures = 0;
   private prefix: string | undefined;
+  private generation = 0;
   private get projectionPath(): string { return join(this.directory, "activity-projection.json"); }
   private constructor(private readonly directory: string, private readonly retention: ActivityRetention) {}
   static async open(directory: string, retention: ActivityRetention = { maxBytes: 2 * 1024 ** 3, maxAgeMs: 30 * 86400000 }): Promise<AgentActivityStore> {
@@ -62,6 +64,8 @@ export class AgentActivityStore implements ProjectionRecorder {
       for (const run of parsed) this.pins.add(run);
       this.captureHash = digest; this.captures = count; this.prefix = prefix;
       this.dropped = Math.max(this.dropped, journal.dropped);
+      this.pendingGap ||= journal.pendingGap;
+      this.generation++;
     } catch (error) {
       index.rollback(); index.close(); throw error;
     }
@@ -81,21 +85,29 @@ export class AgentActivityStore implements ProjectionRecorder {
     this.tail = operation.then(() => {}, () => {});
     return operation;
   }
-  restoreProjection(): Promise<string | undefined> {
+  restoreProjection() {
     return this.serialize(async () => {
       try { await this.journal.verify(); }
       catch { this.poisoned = true; await this.recover(); }
-      return this.prefix;
+      return { prefix: this.pendingGap ? undefined : this.prefix, generation: this.generation };
     });
   }
-  saveProjection(prefix: string): Promise<void> {
+  saveProjection(prefix: string, generation: number): Promise<boolean> {
     return this.serialize(async () => {
-      if (prefix === this.prefix) return;
-      await this.journal.verify();
+      // Another queued operation may have rebuilt the capture chain after we skipped a prefix.
+      if (generation !== this.generation) return false;
+      try { await this.journal.verify(); }
+      catch { this.poisoned = true; return false; }
+      if (prefix === this.prefix && !this.pendingGap) return true;
       await writeAtomicPrivateFile(this.projectionPath, JSON.stringify({
         prefix, count: this.captures, hash: this.captureHash.copy().digest("hex"),
       }));
       this.prefix = prefix;
+      if (this.pendingGap) {
+        await this.journal.setPendingGap(false);
+        this.pendingGap = false;
+      }
+      return true;
     });
   }
   async append(input: ActivityInput): Promise<AgentActivity> {
@@ -139,7 +151,7 @@ export class AgentActivityStore implements ProjectionRecorder {
       try {
         if (plan.remove) index.prepareRetirement(plan.through);
         const record = index.add(event, plan.rotate ? event.sequence : journal.active,
-          plan.rotate ? 0 : journal.length, line.length);
+          plan.rotate ? 0 : journal.length, line);
         const size = index.bytes();
         if (size + plan.bytes + line.length > this.retention.maxBytes) {
           index.rollback();
@@ -211,9 +223,9 @@ export class AgentActivityStore implements ProjectionRecorder {
     return this.serialize(() => this.journal.read(locations()));
   }
   health() {
-    return { degraded: this.dropped > 0, dropped: this.dropped, retained: this.retained,
+    return { degraded: this.dropped > 0 || this.pendingGap || this.poisoned, dropped: this.dropped, retained: this.retained,
       journalBytes: this.journal.bytes, indexBytes: this.index.bytes(), capBytes: this.retention.maxBytes,
-      pinned: this.pins.size, uncertain: this.poisoned };
+      pinned: this.pins.size, uncertain: this.poisoned, pendingGap: this.pendingGap };
   }
   noteGap(source?: string): Promise<void> {
     return this.serialize(async () => {
@@ -232,7 +244,19 @@ export class AgentActivityStore implements ProjectionRecorder {
         await this.journal.publish(this.journal.through, this.dropped + 1, false, gap ? [gap] : []);
         this.index.commit();
         this.dropped = this.journal.dropped;
-      } catch (error) { this.poisoned = writing; this.index.rollback(); throw error; }
+      } catch (error) {
+        this.index.rollback();
+        this.poisoned = writing;
+        // A refused gap has no committed key yet. Keep it visible without counting
+        // retries as separate losses. Only a complete, current replay clears the flag.
+        this.pendingGap = true;
+        this.generation++;
+        try {
+          await this.recover();
+          await this.journal.setPendingGap(true);
+        } catch { this.poisoned = true; }
+        throw error;
+      }
     });
   }
   pin(runId: string, pinned: boolean): Promise<void> {

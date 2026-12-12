@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { ProjectionRecorder } from "./activity-sink.js";
 
 const boundary = z.object({ count: z.number().int().nonnegative(), hash: z.string() });
-const watermark = z.object({ version: z.literal(1), audits: boundary, events: boundary, handoffs: boundary });
+const watermark = z.object({ version: z.literal(2), audits: boundary, events: boundary, handoffs: boundary });
 type Boundary = z.infer<typeof boundary>;
 
 /** The repository supplies reconstructed state, not a byte cursor. Verify each ordered prefix
@@ -33,21 +33,21 @@ function eventId(key: string): string {
  * any mutation or deriving a controller. Reports remain worker claims, never verified outcomes.
  */
 export function activityCoordinationStore(store: WorkerCoordinationRepository, activity: ProjectionRecorder): WorkerCoordinationRepository {
-  const subjects = new Map<string, OwnershipSubject>();
-  function mapping(id: string) {
-    const subject = subjects.get(id);
-    return [subject?.subjectKind, subject?.resources.sessionId];
-  }
-  async function project(transaction: CoordinationTransaction, replay = false): Promise<void> {
-    if (replay) subjects.clear();
-    for (const subject of transaction.subjects ?? []) subjects.set(subject.subjectId, subject);
-    let complete = true, prefix: string | undefined;
+  const live = new Map<string, OwnershipSubject>();
+  async function project(transaction: CoordinationTransaction, snapshot?: ReadonlyMap<string, OwnershipSubject>) {
+    const subjects = snapshot ?? live;
+    function mapping(id: string) {
+      const subject = subjects.get(id);
+      return [subject?.subjectKind, subject?.resources.sessionId];
+    }
+    let complete = true, prefix: string | undefined, generation: number | undefined;
     let auditStart = 0, eventStart = 0, handoffStart = 0;
     const { audits = [], events = [], handoffs = [] } = transaction;
-    if (replay && activity.restoreProjection && activity.saveProjection) {
+    if (snapshot && activity.restoreProjection && activity.saveProjection) {
       const saved = await activity.restoreProjection();
+      generation = saved.generation;
       let prior: z.infer<typeof watermark> | undefined;
-      try { if (saved) prior = watermark.parse(JSON.parse(saved)); } catch { /* reconcile from keys */ }
+      try { if (saved.prefix) prior = watermark.parse(JSON.parse(saved.prefix)); } catch { /* reconcile from keys */ }
       const audit = verify(audits, prior?.audits, a => [a.auditId, a.subjectId, a.operation, a.actor,
         a.occurredAt, mapping(a.subjectId), subjects.get(a.subjectId)?.budget?.declaration.allocation.unit]);
       const event = verify(events, prior?.events, e => [e.eventId, e.workerId, e.submissionHash, e.timestamp,
@@ -55,7 +55,7 @@ export function activityCoordinationStore(store: WorkerCoordinationRepository, a
       const handoff = verify(handoffs, prior?.handoffs, h => [h.handoffId, h.issuedBy, h.recipient, h.issuedAt,
         h.state, h.acknowledgedAt, h.consumedAt, h.manifest.map(w => [w.workerId, mapping(w.workerId)])]);
       auditStart = audit.skip; eventStart = event.skip; handoffStart = handoff.skip;
-      prefix = JSON.stringify({ version: 1, audits: audit.next, events: event.next, handoffs: handoff.next });
+      prefix = JSON.stringify({ version: 2, audits: audit.next, events: event.next, handoffs: handoff.next });
     }
     const emit = async (workerId: string, key: string, fields: Pick<ActivityInput, "kind" | "provenance" | "operation" | "occurredAt" | "coordination"> & Partial<ActivityInput>) => {
       const subject = subjects.get(workerId);
@@ -126,16 +126,29 @@ export function activityCoordinationStore(store: WorkerCoordinationRepository, a
         });
       }
     }
-    if (complete && prefix) await activity.saveProjection?.(prefix);
+    if (complete && prefix && generation !== undefined && activity.saveProjection) {
+      return activity.saveProjection(prefix, generation);
+    }
+    return true;
   }
   return {
     append: async (transaction) => {
       await store.append(transaction);
+      for (const subject of transaction.subjects ?? []) live.set(subject.subjectId, subject);
       try { await project(transaction); } catch { await activity.noteGap?.().catch(() => undefined); }
     },
     load: async () => {
       const state = await store.load();
-      try { await project(state, true); } catch { await activity.noteGap?.().catch(() => undefined); }
+      live.clear();
+      for (const subject of state.subjects) live.set(subject.subjectId, subject);
+      // Keep session mapping fixed across proof verification, capture and any recovery retry.
+      const snapshot = new Map(live);
+      try {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (await project(state, snapshot)) return state;
+        }
+        throw new Error("ACTIVITY_PROJECTION_UNSTABLE");
+      } catch { await activity.noteGap?.().catch(() => undefined); }
       return state;
     },
   };
