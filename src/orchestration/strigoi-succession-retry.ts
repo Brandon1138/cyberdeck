@@ -1,4 +1,4 @@
-import type { StrigoiHold, StrigoiState } from "../domain/strigoi.js";
+import type { StrigoiState } from "../domain/strigoi.js";
 import type { StrigoiLifecycleOptions } from "./strigoi-lifecycle.js";
 
 export interface PollDeadline { pollBy: number }
@@ -27,7 +27,7 @@ export class StrigoiSuccessionRetry {
   private delay = 1000;
   private due = 0;
   private boundary: string | undefined;
-  private storageHold: StrigoiHold | undefined;
+  private storageHold: { detail: string; resumeFlush?: () => void } | undefined;
 
   constructor(
     private readonly options: Pick<StrigoiLifecycleOptions, "registry" | "onError">,
@@ -51,9 +51,20 @@ export class StrigoiSuccessionRetry {
 
   storageBlocked(): boolean { return !!this.storageHold && this.due > this.now(); }
 
-  // An initial journal read or passive lifecycle operation can fail before the phase
-  // driver is reached. A successful pass must also clear that diagnostic.
-  reconciled(): void { if (this.storageHold) this.reset(); }
+  deferFlushIfBlocked(resume: () => void): boolean {
+    if (!this.storageHold) return false;
+    this.storageHold.resumeFlush = resume;
+    return true;
+  }
+
+  // Succession owns its terminal flush and clears the hold via wait/reset. Passive
+  // recovery has no such step, so return one skipped pass to the broker serializer.
+  reconciled(): void {
+    if (!this.storageHold) return;
+    const { resumeFlush } = this.storageHold;
+    this.reset();
+    resumeFlush?.();
+  }
 
   observe(state: StrigoiState, epoch: number): void {
     const t = state.transition;
@@ -96,7 +107,7 @@ export class StrigoiSuccessionRetry {
     const code = storageFailure(error);
     if (code && !this.storageHold) {
       const detail = `Strigoi succession held by storage failure (${code}). Check disk space and write access. Retrying automatically.`;
-      this.storageHold = { code: "succession-io-error", detail, sourceIds: [] };
+      this.storageHold = { detail };
       this.options.onError?.(detail);
     }
     this.arm(0);
@@ -104,7 +115,8 @@ export class StrigoiSuccessionRetry {
 
   /** Never write a second journal entry to report a failed write or alter replay markers. */
   inspect(state: StrigoiState): StrigoiState {
-    return this.storageHold && state.desired === "enabled" ? { ...state, hold: { ...this.storageHold, sourceIds: [] } } : state;
+    if (!this.storageHold || state.desired !== "enabled") return state;
+    return { ...state, hold: { code: "succession-io-error", detail: this.storageHold.detail, sourceIds: [] } };
   }
 
   private arm(launchAt: number, pollBy = Infinity): void {

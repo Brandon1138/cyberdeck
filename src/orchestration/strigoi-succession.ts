@@ -186,6 +186,12 @@ export class StrigoiSuccession {
       return false;
     });
   }
+  private async waitForCheckpointBoundary(t: StrigoiTransition, epoch: number, modal: boolean): Promise<StepResult> {
+    const pollBy = t.requestedAt ? Date.parse(t.requestedAt) + 120_000 : undefined;
+    if (modal || (pollBy !== undefined && this.now() >= pollBy))
+      return this.hold(t, epoch, modal ? "provider-permission-modal" : "awaiting-safe-boundary", "The incumbent is not at a confirmed safe boundary; ongoing work is not killed.");
+    return pollBy === undefined ? false : { pollBy };
+  }
   private async step(s: StrigoiState, epoch: number): Promise<StepResult> {
     const t = s.transition!, old = t.predecessor!;
     if (!this.o.lifecycle.permitsSuccession(epoch) || (await this.o.repository.read()).desired !== "enabled") return false;
@@ -204,12 +210,7 @@ export class StrigoiSuccession {
             if (result !== true) return result;
           }
           const boundary = await this.o.turns.boundary(old);
-          if (boundary !== "safe") {
-            const pollBy = t.requestedAt ? Date.parse(t.requestedAt) + 120_000 : undefined;
-            if (boundary === "modal" || (pollBy !== undefined && this.now() >= pollBy))
-              return this.hold(t, epoch, boundary === "modal" ? "provider-permission-modal" : "awaiting-safe-boundary", "The incumbent is not at a confirmed safe boundary; ongoing work is not killed.");
-            return pollBy === undefined ? false : { pollBy };
-          }
+          if (boundary !== "safe") return this.waitForCheckpointBoundary(t, epoch, boundary === "modal");
           if (!s.latestPacket && !t.checkpointTurn) return this.turn(s, epoch, "checkpoint");
         }
         return this.seal(await this.o.repository.read(), epoch);
@@ -393,7 +394,7 @@ export class StrigoiSuccession {
     if (!attempt) {
       const boundary = await this.o.turns.boundary(actor);
       if (boundary === "modal") return this.hold(t, epoch, "provider-permission-modal", "The provider startup prompt requires operator attention before recovery input.");
-      if (boundary !== "safe") return false;
+      if (boundary !== "safe") return kind === "checkpoint" ? this.waitForCheckpointBoundary(t, epoch, false) : false;
     }
     const next = { id: randomUUID(), attempt: (attempt?.attempt ?? 0) + 1, startedAt: this.at(), outcome: "unknown" as const };
     if (!await this.change(t.id, epoch, (_s, current) => ({ transition: { ...this.phase(current, kind === "checkpoint" ? "checkpointing" : "adopting"), [field]: next }, hold: undefined }))) return false;

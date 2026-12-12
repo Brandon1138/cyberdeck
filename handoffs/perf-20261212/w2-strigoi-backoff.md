@@ -185,3 +185,42 @@ $ git status --short
 ?? handoffs/perf-20261212/review-w2-strigoi-backoff.md
 ?? tests/orchestration/strigoi-succession-polling.test.ts
 ```
+
+## Fix round 2
+
+Intake HEAD `7607446b026a08062f15d9b7d5bd820ff56792a9` on `perf/w2-strigoi-backoff` includes W1. Four untracked brief files, no tracked edits or competing round-2 notes. This worker owns the second checkpoint deadline, suppressed first-resident flush and W1 resident read fault coverage. First reproduce each on this merge before production changes. No staging, commit or push per FIX-BRIEF. CLI event submit uses withClient and /tmp/cyberdeck-501.sock (UID 501), forbidden by BRIEF rule 3. Progress recorded here and in chat.
+
+### W1 read seam and baseline
+
+Before test or source edits, direct Vitest on polling and architecture passed 24/27. EIO spy got zero calls and the validation case resolved. Both targeted the old resident readSelected. The merged StrigoiStore.snapshot already preserves the original error in cause around journal.readSnapshot. Its fold rejects invalid records with STRIGOI_CORRUPT_STATE. No W1 source change needed. Dependency rule 13/13, file-size 1/2. Only src/client/fleet/picker-orchestrator.ts exceeded the limit at 587 lines, outside W2.
+
+### Permanent regression probes on unchanged 7607446 production code
+
+Focused subset passed 3/6. Both W1 tests now inject faults through readSnapshot. `retries the first journal read EIO after renewal from the timer alone` produced one EIO diagnostic, held the requested phase, then completed on its timers. `does not turn a journal validation failure into a transient storage retry` rejected with STRIGOI_CORRUPT_STATE and the injected SyntaxError cause, no wake or submission. The existing completed-succession storm control also passed.
+
+- Major 1. `keeps the first checkpoint deadline when readiness changes at %i ms` used production StrigoiTurns.boundary, real lifecycle timers under fake time and 80% jitter. At 101,600 ms, a safe first check and unsafe second check scheduled the next wake 84,000 ms past deadline. Flipping only at 120,000 ms gave no hold. Both failed, zero checkpoint attempts on the deadline tick.
+- Major 2. `replays one suppressed flush on the first resident after timer recovery without another update` used started InstructionQueue, StrigoiControl, StrigoiDelivery, real admission, fixture stores and registry subscription. A resident readSnapshot EIO in delivery preparation queued the instruction. A binding readSelected EIO suppressed the update pass. After recovery and another simulated 600 s the status was queued with 0 flushes and 0 provider calls.
+
+### Deadline fix and W1 verification
+
+Both checkpoint preflights now use waitForCheckpointBoundary to cap non-modal waits at requestedAt + 120 s or publish awaiting-safe-boundary immediately if due. Both readiness checks remain, as do the immediate modal holds, admission fences and attempt limits. Focused journal and deadline cases passed 10/10 including both readiness changes. No provider submission at 120 s and no zero-delay repoll. Direct Vitest with one worker passed 121/121 across all 12 tests/persistence/strigoi-*.test.ts and validated-journal*.test.ts files in 154.78 s, including the 1,024-capture test. No persistence edits.
+
+### Suppressed flush fix
+
+StrigoiSuccessionRetry retains one callback on the storage hold. Successful passive reconciliation consumes it once. Terminal succession already flushes and clears the hold itself. The broker serializer in src/broker/strigoi-runtime.ts owns both updates and this deferred pass. Recovery skips redundant lifecycle work and checks disposal and the storage gate before delivery. No new timer or unbounded queue. Only the broker knows when a subscription flush was suppressed, so this is the same W2 integration file as round 1.
+
+Initial direct tsc clean. Polling, broker runtime and reconcile wake passed 21/21. The first resident had 0 flushes through 799 ms, then 1 flush, 1 provider-facing fixture call and a rendered receipt on the original instruction at 800 ms, still 1 after another 600 s. The completed-succession control still made 1 failed flush and 1 diagnostic through startup and five updates, then 1 successful recovery flush.
+
+### Timer isolation and disposal
+
+Added `discards the suppressed passive flush when disposed during storage recovery`. No delivery after disposal during reconcileActive. The passive recovery case also counts exactly three lifecycle calls over the full interval (startup, update and retry).
+
+Under concurrent load, the existing completed-succession control once counted 4 flushes instead of 2 on both archived 7607446 and patched source. A three-case instrumented temporary export reproduced it once. Trace showed WorkerTurnEngine.mergeNativeObservation at worker-turn-engine.ts:1431 publishing an extra registry update during recovery, after the five explicit updates. Its native poll started under wall time before fake timers were installed. Started the successor under fake time and excluded the first resident's unrelated startup poll before enabling broker recovery timers. All original assertions retained. The three delivery and disposal cases then passed 3/3 under load. Scratch exports self-removed. No change to production native polling.
+
+### Differential and wider checks
+
+A fresh temporary git archive of 7607446 with the final polling file passed 4/7 in the selected regression subset. Both journal tests, the disposal guard and the completed-succession storm control passed. Only the two changing-readiness cases and the passive recovery case failed as expected. Final tsc -p tsconfig.json --noEmit passed.
+
+Two-worker Strigoi, retirement and architecture run passed 375/382 across 26 files in 600.30 s. Seven failures included the inherited Fleet picker file size and the native polling race diagnosed above, before fixture isolation. Delivery integration hit its explicit 30 s limit on routine, workflow, workflow-participant and transfer. The restart test at strigoi-restart-reliability.test.ts:21 found nextAttemptAt undefined after a 20 ms wait for the fixture exit. No socket EPERM. Rerunning delivery integration, restart and the complete final polling file with one worker.
+
+Performance assertions passed in the wider run. For both exhausted cancelled and exited successors, 20 checks over 600 simulated seconds gave **0 catalog puts, 0 retirement calls, 0 scheduled wakes** compared with 20 puts per 20 checks on 188968a measured earlier. Persistent ENOSPC still caused **9 scheduled retries in 600 s**, at most 11 attempts including initial publication and confirmation, one diagnostic and no durable revision growth during failure. Automatic recovery completed with one checkpoint and one adoption. No optimization reverted.
