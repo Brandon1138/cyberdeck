@@ -1,3 +1,4 @@
+import { NATIVE_DISCOVERY_PENDING } from "../../domain/fleet-projection.js";
 import type { FleetSnapshot, FleetState } from "./state.js";
 import type { FleetListRow, FleetTreeRow } from "./list-rows.js";
 import { sessionTree, workerTreeKey, visibleInLive, activitySummary, type SessionNode } from "./session-tree.js";
@@ -14,7 +15,10 @@ export function currentSessionRows(snapshot: FleetSnapshot, state: FleetState): 
   const view = state.listView ?? "live";
   const filter = state.projectFilter?.replace(/\/$/u, "");
   if (filter) rows.push({ kind: "section", label: `Project: ${filter} · /filter all to clear` });
-  if (view !== "live" && snapshot.nativeAgentNotice) rows.push({ kind: "section", label: snapshot.nativeAgentNotice });
+  if (snapshot.projectionNotice) rows.push({ kind: "section", label: snapshot.projectionNotice });
+  if (snapshot.nativeAgentNotice && (view !== "live" || snapshot.nativeAgentNotice === NATIVE_DISCOVERY_PENDING)) {
+    rows.push({ kind: "section", label: snapshot.nativeAgentNotice });
+  }
   const inScope = (thread: FleetThread): boolean => !filter || thread.record.id === state.revealedHistorySessionId
     || [thread.record.cwd, sectionPath(thread)].some(path => path === filter || path.startsWith(`${filter}/`));
   // Ownership can cross projects. Keep only matching descendants and their structural ancestors.

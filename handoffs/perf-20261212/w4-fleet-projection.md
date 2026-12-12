@@ -221,3 +221,90 @@ b77b9fa perf(fleet): revisioned projection cache and render gating; stop re-pars
 e8159df Offer Cursor orchestrator models from the installed agent listing.
 6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
 ```
+
+## Fix round 2
+
+Started on `perf/w4-fleet-projection` at 8f3f67f. Only change since reviewed 9619a23 is the review handoff. Initially four untracked briefs. One major, no blockers or minors. Reproduce the 600-session finite native delay through the in-process snapshot handler and runFleet before changing production. Keep the two-second observation limit, bounded physical work, fresh action reads, and single custody join. No staging or commit. Rule 3 of BRIEF.md excludes the live socket used by worker.event.submit (src/cli/full-program.ts and src/broker/app-paths.ts). Progress recorded here and in chat.
+
+### Red on unchanged production code
+
+Direct Node 24.18.0, Vitest 5.0.3. Projection startup, races and cache, 14 passed and 5 failed (dist/w4-fix2-red.log). No-emit TypeScript clean.
+
+- `paints managed Fleet on every launch during sustained 2400ms native discovery` failed all three launches with `Fleet projection timed out`. All 1,800 delayed binding reads completed. Fresh connections 5,001 ms apart with real runFleet, fleet.snapshot handler, projection, CodexNativeAgentSources and CodexNativeAgentInventory. Fake time, synthetic transport, 24 present and 576 historical Codex workers, no database or rollout.
+- `starts with current custody and a pending notice even when both project reads stall` failed on the first launch. This covers the brief's general slow-source requirement.
+- `keeps only generation-matched native rows as unknown until discovery recovers` failed with a stale cached feed. Strengthened `lets a second feed refresh past a hung inventory and discards late results without a backlog` and `bounds physical inventory work even across repeated client deadlines` to require successful degraded reads as well as the original bounds. First feed failed and 0/10 stalled reads returned snapshots.
+
+### First fix and wider checks
+
+Split optional discovery from managed availability. An unfinished native read still owns one of two slots. A 500 ms wait returns pending status, filters retained rows through the existing root-generation check and marks presence and activity unknown. The Live view now shows this pending notice. The existing managed observation timeout and exhausted slots return a fresh synchronous registry and custody join with a pending notice. No new transport methods. All 19 projection checks passed including the five red cases above, TypeScript no-emit passed. First 28-file run 549 passed, 2 failed of 551. Existing failures were the disposable wire test (`listen EPERM`) and out-of-scope src/broker/main.ts (517 lines). Next check covers native results that finish after first paint under sustained latency.
+
+### Recovery and independent availability
+
+The first wait limit alone left steady finite discovery pending on every retry. `uses completed slow discovery only on a fresh compatible check and never across an action fence` reproduced this (missing child, dist/w4-fix2-recovery-red.log). Strengthening the project stall case to include a fast native child also failed before running sources independently (dist/w4-fix2-independent-red.log).
+
+Final native wait 1,500 ms within the existing 2,000 ms refresh limit, leaving time for managed publication. One recent observation per projection may supply the next compatible validation within four seconds of its start. The completion itself only fills that observation and releases a slot. No direct publication. Fresh checks retake the registry, runtime, custody and root generations. Resyncs, newer reads, expiry and failed refreshes discard the previous observation. A late older read cannot replace its successor. Slow projects, bindings or Strigoi no longer block the other available data. Their pending notice transitions force full replies. Native pending and recovery use the existing notice delta and null clearing. Two physical native reads maximum, independently of the two metadata slots, 64-reader cap and one coalesced follow-up unchanged.
+
+All 20 projection checks passed including both additional red cases. Source and tests stay under 500 lines. No persistence or authorization change. Existing atomic two-member handoff tests check the fsynced store before observer delivery and across a validation deadline. Existing stamp tests check external creation, same-size rename, truncation, deletion and failed journal validation. No writer, fsync, atomic replacement, key or fragment path edited.
+
+### Wall clock and performance
+
+Recompiled committed 8f3f67f via git archive under ignored dist/w4-fix2-head-src. Emitted src matched dist/w4-final/src byte for byte. Real timers with the same synthetic 600-worker, 4 ms serial binding delay, one non-TTY launch per build (dist/w4-fix2-wall.mjs and dist/w4-fix2-wall.jsonl). HEAD threw after 2,012 ms at 336 reads with no writes, all 600 done in 3,357 ms. Fixed Fleet painted once in 1,536 ms at 278 reads with 600 managed rows retained and visible pending status. All 600 reads finished in 3,107 ms. The output spy saw the first managed worker and the notice. This tests injected delays only. No live storage, terminal, broker or provider measurements.
+
+Three paired long runs of the round 1 extended --fleet-only command on w4-fix2-head and w4-fix2 with order reversed for pair two. 600 sessions, 24 present, 595 subjects, empty synthetic native inventory, real fixture stat targets, no socket or terminal writes. Results in dist/w4-fix2-long-*.json. Median of three per-run means below in ms.
+
+| Work | Samples per run | Round 1 | Round 2 |
+|---|---:|---:|---:|
+| Warm poll | 5,000 | 0.0783 | 0.0903 |
+| Timed validation | 150 | 4.097 | 3.767 |
+| One changed row | 1,500 | 0.108 | 0.152 |
+| Unchanged feed | 100 | 0.0108 | 0.0113 |
+| Forced Live frame | 100 | 0.820 | 1.311 |
+| Idle wake | 5,000 | 0.00041 | 0.00053 |
+| One-row refresh and frame | 100 | 0.958 | 1.239 |
+| History frame | 50 | 2.064 | 2.005 |
+
+Same bytes on each long pair, 745,317 full, 91 warm, 1,242 one-row delta. Median of warm medians 0.0658 ms before and 0.0670 ms after. Substantial scheduling noise, including a 1.239 ms first round 2 one-row poll mean versus 0.152 and 0.119 ms in the other two runs. No claim that every mean improved. Cache tests still require zero warm row serialization and a single serialized row for an update burst.
+
+**W4 performance wins survive.** Recompiled original 188968a under dist/w4-fix2-base and ran the unmodified short script sequentially against that build and round 2 (dist/w4-fix2-base.json and dist/w4-fix2-after-base.json). Warm mean 13.857 ms / 134 bytes before, 0.199 ms / 91 bytes after. One-row poll 25.949 ms / 1,483 bytes before, 0.161 ms / 1,236 bytes after. Validation 11.662 vs 3.701 ms. Client unchanged refresh 0.0179 vs 0.0162 ms, idle wake 84.481 vs 0.00043 ms, one-row refresh and frame 97.768 vs 2.196 ms. The short script uses shorter fixture version and preview strings.
+
+### Verification and disposition
+
+- Direct Node 24.18.0 tools. TypeScript no-emit and isolated emit passed. Focused startup, races, cache, current sessions, feed and dependency rule **67/67 passed** (dist/w4-fix2-green.log). Final wider run **550 passed, 2 failed of 552** across 28 files (dist/w4-fix2-whole.log). Same suite as round 1 plus the new startup file. Both failures unchanged.
+- tests/broker/fleet-projection.test.ts, `coalesces updates for every session kind on the wire, retains full details and resyncs new connections`, disposable broker.sock at src/broker/server.ts:65, `listen EPERM`. Requires host run. No host suite, live state, activation, broker connection, worker CLI event, MCP or network.
+- tests/architecture/file-size.test.ts, `rejects new monoliths and growth above recorded ceilings`, `src/broker/main.ts: 517 lines exceeds 500`. No diff from 188968a in that file or the baseline. Both outside W4. Largest touched file src/broker/fleet-projection.ts is 469 lines.
+- Pending status covers slow asynchronous projection reads. It cannot preempt synchronous event-loop stalls. With both slots hung, that source stays pending until work settles. Unrelated errors, including validation failures and the existing 64-reader admission cap, still propagate. No new retry queue.
+- Orchestrator owns commit. Include this handoff, the four changed source files, modified races suite and new tests/broker/fleet-projection-startup.test.ts. Exclude four pre-existing untracked briefs and node_modules. No staging, commit or push.
+
+```sh
+cd /Users/brandon/code/personal/cd-perf-w4-fleet-projection
+export PATH=/Users/brandon/.local/share/mise/installs/node/24.18.0/bin:$PATH
+tools=/Users/brandon/code/personal/cyberdeck/node_modules/.bin
+rtk proxy "$tools/tsc" -p tsconfig.json --noEmit
+rtk proxy "$tools/vitest" run --configLoader runner --no-cache --maxWorkers 1 --no-color tests/broker/fleet-projection-{races,startup,cache}.test.ts tests/client/{fleet-current-sessions,fleet-snapshot-feed}.test.ts tests/architecture/dependency-rule.test.ts
+rtk proxy "$tools/vitest" run --configLoader runner --no-cache --maxWorkers 2 --no-color tests/client/fleet*.test.ts tests/client/lease-custody.test.ts tests/broker/fleet*.test.ts tests/broker/{strigoi-methods,observed-worker-coordination}.test.ts tests/persistence/{fleet-preference-store,codex-native-agent-inventory,orchestrator-store,strigoi-store}.test.ts tests/orchestration/thread-read-page.test.ts tests/architecture/{file-size,dependency-rule}.test.ts
+rtk proxy "$tools/tsc" -p tsconfig.json --outDir dist/w4-fix2 --sourceMap false --declaration false
+rtk proxy node dist/w4-fix2-wall.mjs w4-fix2-head w4-fix2
+rtk proxy node scripts/bench-fleet-performance.mjs dist/w4-fix2-base --fleet-only
+rtk proxy node scripts/bench-fleet-performance.mjs dist/w4-fix2 --fleet-only
+```
+
+```text
+$ git status --short
+ M handoffs/perf-20261212/w4-fleet-projection.md
+ M src/broker/fleet-projection.ts
+ M src/client/fleet/current-sessions.ts
+ M src/client/fleet/state.ts
+ M src/domain/fleet-projection.ts
+ M tests/broker/fleet-projection-races.test.ts
+?? handoffs/perf-20261212/BRIEF.md
+?? handoffs/perf-20261212/FIX-BRIEF.md
+?? handoffs/perf-20261212/REVIEW-BRIEF.md
+?? handoffs/perf-20261212/REVIEW2-BRIEF.md
+?? tests/broker/fleet-projection-startup.test.ts
+$ git log --oneline -5
+8f3f67f docs(perf): w4-fleet-projection round-2 review
+9619a23 fix(fleet): close review findings — atomic custody, bounded projection work, validation cadence
+b77b9fa perf(fleet): revisioned projection cache and render gating; stop re-parsing previews per frame
+188968a WIP: journal read reductions and Strigoi evidence reads (operator's uncommitted work)
+46d3953 Derive worker wall-clock usage and persist only deadline transitions
+```

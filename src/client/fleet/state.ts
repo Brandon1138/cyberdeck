@@ -63,6 +63,7 @@ export interface FleetThread {
 export interface FleetSnapshot {
   currentLayout?: "sessions";
   nativeAgentNotice?: string | undefined;
+  projectionNotice?: string;
   threads: FleetThread[];
   /**
    * The operator's registered project roots, or `undefined` when this Fleet has no registry to
