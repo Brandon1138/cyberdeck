@@ -158,11 +158,14 @@ it("lets a second feed refresh past a hung inventory and discards late results w
     a.feed.dispose(); b.feed.dispose();
     held.resolve([]);
     await vi.advanceTimersByTimeAsync(0);
-    expect(results).toEqual(["failed", "ok", "ok"]);
+    expect(results).toEqual(["ok", "ok", "ok"]);
+    expect(a.feed.snapshot.nativeAgentNotice).toMatch(/pending/i);
+    expect(a.feed.snapshot.projects).toEqual(["/obsolete"]);
+    expect(b.feed.snapshot.nativeAgentNotice).toBeUndefined();
     expect(b.feed.snapshot.projects).toEqual(["/current"]);
     expect(inventory).toHaveBeenCalledTimes(calls);
-    // A timed-out generation must not have advanced the revision, even temporarily.
-    expect((await projection.read()).reply.version).toBe(`${projection.epoch}:1`);
+    // Exactly two publications: managed rows with discovery pending, then the current view.
+    expect((await projection.read()).reply.version).toBe(`${projection.epoch}:2`);
   } finally { held.resolve([]); a.feed.dispose(); b.feed.dispose(); }
 });
 
@@ -192,18 +195,90 @@ it("bounds physical inventory work even across repeated client deadlines", async
   const { registry } = fixture(), held = gate<FleetProjectionSnapshot["threads"]>();
   const list = vi.fn(() => held.promise);
   const projection = new FleetProjection({ registry, nativeAgents: { list } } as unknown as BrokerServerOptions);
-  let settled = 0;
+  const pending: FleetProjectionSnapshot[] = [];
   for (let i = 0; i < 10; i++) {
-    void projection.read().then(() => settled++, () => settled++);
+    void projection.read().then(result => pending.push(result.retained.snapshot), () => {});
     await vi.advanceTimersByTimeAsync(5_000);
   }
-  const expired = settled;
   held.resolve([]);
   await vi.advanceTimersByTimeAsync(0);
-  expect(expired).toBe(10);
+  expect(pending).toHaveLength(10);
+  expect(pending.every(snapshot => snapshot.threads.length === 5 && snapshot.nativeAgentNotice?.includes("pending"))).toBe(true);
   expect(list.mock.calls.length).toBeLessThanOrEqual(2);
   expect(vi.getTimerCount()).toBe(0);
   expect((await projection.read()).reply.kind).toBe("full");
+});
+
+it("keeps only generation-matched native rows as unknown until discovery recovers", async () => {
+  vi.useFakeTimers();
+  const { registry, sessions, a, b } = fixture();
+  const prior = [a, b].map(rootSessionId => ({
+    record: { id: `native-${rootSessionId}` }, nativeAgent: { rootSessionId, rootGeneration: 1 },
+    runtimePresence: "present", workerTruth: { state: "working", terminal: false, lastConfirmed: { state: "working" } },
+  })) as unknown as FleetProjectionSnapshot["threads"];
+  const held = gate<typeof prior>();
+  const list = vi.fn(async () => prior);
+  const projection = new FleetProjection({ registry, nativeAgents: { list } } as unknown as BrokerServerOptions);
+  const { feed } = connection(projection);
+  try {
+    await feed.refresh();
+    const original = feed.snapshot;
+    list.mockImplementationOnce(() => held.promise);
+    feed.start(() => {});
+    await vi.advanceTimersByTimeAsync(2_001);
+    sessions[0]!.name = "current";
+    sessions[1]!.generation++;
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(feed.error).toBeUndefined();
+    expect(feed.snapshot.nativeAgentNotice).toMatch(/pending/i);
+    expect(feed.snapshot.threads[0]!.record.name).toBe("current");
+    expect(feed.snapshot.threads.slice(5)).toMatchObject([{ record: { id: `native-${a}` }, runtimePresence: "unknown",
+      workerTruth: { state: "unknown", terminal: false, lastConfirmed: { state: "working" } } }]);
+    expect(original.threads[5]!.workerTruth?.state).toBe("working");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(feed.snapshot.nativeAgentNotice).toBeUndefined();
+    expect(feed.snapshot.threads[5]!.workerTruth?.state).toBe("working");
+    const recovered = feed.snapshot;
+    held.resolve([]);
+    await vi.advanceTimersByTimeAsync(0);
+    await feed.refresh();
+    expect(feed.snapshot).toBe(recovered);
+  } finally { held.resolve([]); feed.dispose(); }
+});
+
+it("uses completed slow discovery only on a fresh compatible check and never across an action fence", async () => {
+  vi.useFakeTimers();
+  const { registry, sessions, a, b } = fixture();
+  const list = vi.fn(async () => {
+    await new Promise(resolve => setTimeout(resolve, 2_400));
+    return [a, b].map(rootSessionId => ({ record: { id: `child-${rootSessionId}` },
+      nativeAgent: { rootSessionId, rootGeneration: 1 } }));
+  });
+  const projection = new FleetProjection({ registry, nativeAgents: { list } } as unknown as BrokerServerOptions);
+  const { feed } = connection(projection);
+  try {
+    const loading = feed.refresh();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await loading;
+    const pending = feed.snapshot;
+    feed.start(() => {});
+    await vi.advanceTimersByTimeAsync(401);
+    expect(feed.snapshot).toBe(pending);
+    sessions[1]!.generation++;
+    await vi.advanceTimersByTimeAsync(1_599);
+    expect(feed.snapshot.threads.slice(5).map(thread => thread.record.id)).toEqual([`child-${a}`]);
+    expect(feed.snapshot.nativeAgentNotice).toBeUndefined();
+    expect(list).toHaveBeenCalledOnce();
+    feed.dispose();
+    const next = projection.read();
+    await vi.advanceTimersByTimeAsync(2_401);
+    expect((await next).retained.snapshot.nativeAgentNotice).toMatch(/pending/i);
+    list.mockResolvedValueOnce([]);
+    const action = await projection.read();
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(action.retained.snapshot.threads).toHaveLength(5);
+    expect(action.retained.snapshot.nativeAgentNotice).toBeUndefined();
+  } finally { feed.dispose(); }
 });
 
 it("keeps a hung project read counted when parallel binding validation fails", async () => {

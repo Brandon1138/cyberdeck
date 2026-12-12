@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
+import { NATIVE_DISCOVERY_PENDING } from "../domain/fleet-projection.js";
 import type {
   FleetOrchestratorOwnershipView, FleetProjectionReply, FleetProjectionSnapshot, FleetWorkerCoordinationView,
 } from "../domain/fleet-projection.js";
@@ -20,6 +21,8 @@ type CoordinationSignals = Partial<Pick<ObservedWorkerCoordinationService,
   "onSubjectChanged" | "onEventSubmitted" | "onHandoffCommitted">>;
 type Delta = Extract<FleetProjectionReply, { kind: "delta" }>;
 interface Entry { thread: Thread; serialized: string; revision: number; index: number }
+interface NativeSample { threads: Thread[]; notice: string | undefined }
+interface NativeObservation { until: number; sample?: NativeSample }
 interface Metadata {
   owners: Map<string, FleetOrchestratorOwnershipView>;
   coordination: Map<string, FleetWorkerCoordinationView>;
@@ -34,6 +37,7 @@ interface Stamps {
 const VALIDATE_MS = 2_000;
 // One active validation plus a later action fence must fit inside the feed's 5 s RPC.
 const REFRESH_MS = 2_000;
+const NATIVE_WAIT_MS = 1_500;
 const MAX_READERS = 64;
 const MAX_SOURCE_RUNS = 2;
 
@@ -43,26 +47,35 @@ function settledValue<T>(result: PromiseSettledResult<T>): T {
   return result.value;
 }
 
-function projectionTimeout() {
-  return Object.assign(new Error("Fleet projection timed out"), { code: "CONTROL_PLANE_TIMEOUT" });
-}
+class ProjectionTimeout extends Error {}
 
 /** One publication permit per refresh. Expiry fences both late I/O and delayed timers. */
 class Refresh {
   private readonly deadline = performance.now() + REFRESH_MS;
   private expired = false;
   started = false;
+  readonly pending = new Set<string>();
+  bindings: OrchestratorBinding[] = [];
+  projects: string[] | undefined;
+  resident: StrigoiInspection | undefined;
+  native: NativeSample | undefined;
   constructor(public resync: boolean) {}
 
+  async observe<T>(name: string, source: Promise<T>): Promise<T> {
+    this.pending.add(name);
+    try { return await source; }
+    finally { this.pending.delete(name); }
+  }
+
   check(): void {
-    if (this.expired || performance.now() >= this.deadline) throw projectionTimeout();
+    if (this.expired || performance.now() >= this.deadline) throw new ProjectionTimeout();
   }
 
   async wait(source: Promise<void>): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([source, new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(projectionTimeout()), Math.max(0, this.deadline - performance.now()));
+        timer = setTimeout(() => reject(new ProjectionTimeout()), Math.max(0, this.deadline - performance.now()));
       })]);
     } finally {
       this.expired = true;
@@ -121,6 +134,8 @@ export class FleetProjection {
   private followUp: Promise<void> | undefined;
   private readers = 0;
   private sourceRuns = 0;
+  private nativeRuns = 0;
+  private deferredNative: NativeObservation | undefined;
   private readonly observable: boolean;
   private stamps: Stamps | undefined;
   private observing = false;
@@ -189,13 +204,19 @@ export class FleetProjection {
     }
     // Non-cancellable ports retain a slot until they actually settle. One spare
     // allows a new observation to succeed past a single stalled source.
-    if (this.sourceRuns >= MAX_SOURCE_RUNS) return Promise.reject(new Error("Fleet projection sources busy"));
     const run = new Refresh(resync);
-    this.sourceRuns++;
-    const source = this.refresh(run).finally(() => { this.sourceRuns--; });
+    const busy = this.sourceRuns >= MAX_SOURCE_RUNS;
+    if (!busy) this.sourceRuns++;
+    const source = busy ? Promise.reject(new ProjectionTimeout()) : this.refresh(run).finally(() => { this.sourceRuns--; });
     const done = run.wait(source).catch(error => {
       this.validateAt = 0;
-      throw error;
+      this.deferredNative = undefined;
+      if (!(error instanceof ProjectionTimeout)) throw error;
+      // The expired run can no longer publish. Take fresh managed rows and one
+      // custody observation even if no async slot is available for this launch.
+      this.stamps = undefined;
+      const pending = [...run.pending].join(", ") || "Fleet metadata";
+      this.reconcile(run, (busy && this.current?.snapshot.projectionNotice) || `${pending} pending`);
     }).finally(() => { this.pending = undefined; });
     this.pending = { run, done };
     return done;
@@ -220,17 +241,17 @@ export class FleetProjection {
       const bindingsChanged = residentStamp !== this.stamps.resident || bindingStamp !== this.stamps.bindings;
       const metadata = { ...this.metadata };
       if (bindings && bindingsChanged) {
-        const rows = await bindings.list();
+        const rows = await run.observe("Orchestrator bindings", bindings.list());
         run.check();
         metadata.owners = ownerViews(rows, id => this.entries.has(id));
       }
       if (strigoi && (bindingsChanged || [...this.dirty].some(id => this.metadata.residents.get(id)?.canonical))) {
-        const resident = await strigoi.inspect().catch(() => undefined);
+        const resident = await run.observe("Strigoi", strigoi.inspect().catch(() => undefined));
         run.check();
         metadata.residents = residentViews(resident);
       }
       const projects = fleetProjects && projectStamp !== this.stamps.projects
-        ? await fleetProjects.list() : this.current.snapshot.projects;
+        ? await run.observe("Projects", fleetProjects.list()) : this.current.snapshot.projects;
       run.check();
       // A metadata await may have crossed the point where observers stop accumulating ids.
       if (this.now() >= this.validateAt || !this.updateDirty(run, metadata, projects)) await this.validate(run);
@@ -332,22 +353,55 @@ export class FleetProjection {
     return true;
   }
 
+  // Keep the slot until physical completion. A slow result can supply the next
+  // periodic check, but cannot publish itself or cross a resync or newer read.
+  private async discover(run: Refresh): Promise<NativeSample | undefined> {
+    const { registry, nativeAgents } = this.options;
+    if (!nativeAgents) return { threads: [], notice: undefined };
+    const previous = this.deferredNative;
+    this.deferredNative = undefined;
+    if (!run.resync && previous?.sample && this.now() < previous.until) return previous.sample;
+    if (this.nativeRuns >= MAX_SOURCE_RUNS) return;
+    const observation: NativeObservation = { until: this.now() + 2 * VALIDATE_MS };
+    const read = nativeAgents.list(registry.list());
+    this.nativeRuns++;
+    const source = read.then(threads => {
+      observation.sample = { threads, notice: nativeAgents.notice };
+      return observation.sample;
+    }).finally(() => { this.nativeRuns--; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const sample = await Promise.race([source, new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), NATIVE_WAIT_MS);
+      })]);
+      run.check();
+      if (!sample) this.deferredNative = observation;
+      return sample;
+    } finally { clearTimeout(timer); }
+  }
+
   /**
    * Source ports without a change feed (including external journal edits and native discovery)
    * are checked independently of session activity. Collect asynchronous data first, then take
    * a coherent registry observation and reject native edges whose root generation moved.
    */
   private async validate(run: Refresh): Promise<void> {
-    const { registry, orchestratorBindings, fleetProjects, nativeAgents, strigoi } = this.options;
-    const [bindingRead, projectRead] = await Promise.allSettled([orchestratorBindings?.list() ?? [], fleetProjects?.list()]);
+    const { orchestratorBindings, fleetProjects, strigoi } = this.options;
+    const reads = await Promise.allSettled([
+      orchestratorBindings && run.observe("Orchestrator bindings", orchestratorBindings.list()).then(rows => { run.bindings = rows; }),
+      fleetProjects && run.observe("Projects", fleetProjects.list()).then(projects => { run.projects = projects; }),
+      strigoi && run.observe("Strigoi", strigoi.inspect().catch(() => undefined)).then(resident => { run.resident = resident; }),
+      this.discover(run).then(sample => { run.native = sample; }),
+    ]);
     run.check();
-    const bindings = settledValue(bindingRead), projects = settledValue(projectRead);
-    const native = await nativeAgents?.list(registry.list()) ?? [];
-    run.check();
-    const notice = nativeAgents?.notice;
-    const resident = await strigoi?.inspect().catch(() => undefined);
-    run.check();
-    const sessions = registry.list();
+    reads.forEach(settledValue);
+    this.reconcile(run);
+  }
+
+  private reconcile(run: Refresh, projectionNotice?: string): void {
+    const { bindings, projects, resident, native } = run;
+    const notice = !native && this.options.nativeAgents ? NATIVE_DISCOVERY_PENDING : native?.notice;
+    const sessions = this.options.registry.list();
     const records = new Map(sessions.map(record => [record.id, record]));
     const checkedAt = this.now();
     const metadata: Metadata = {
@@ -368,17 +422,20 @@ export class FleetProjection {
       threads.push(entry.thread);
     };
     for (const record of sessions) add(this.managed(record, metadata));
-    for (const thread of native) {
+    for (const thread of native?.threads ?? this.current?.snapshot.threads ?? []) {
       const root = thread.nativeAgent && records.get(thread.nativeAgent.rootSessionId);
       if (!root || root.generation !== thread.nativeAgent?.rootGeneration || entries.has(thread.record.id)) continue;
-      add(thread);
+      add(native ? thread : { ...thread, runtimePresence: "unknown", ...(thread.workerTruth && {
+        workerTruth: { ...thread.workerTruth, state: "unknown", terminal: false, detail: NATIVE_DISCOVERY_PENDING },
+      }) });
     }
     const remove = [...this.entries.keys()].filter(id => !entries.has(id));
-    run.check();
+    if (!projectionNotice) run.check();
     const previous = this.current?.snapshot;
     if (!previous || upsert.length || remove.length || reordered || notice !== previous.nativeAgentNotice
-      || !isDeepStrictEqual(projects, previous.projects)) {
+      || projectionNotice !== previous.projectionNotice || !isDeepStrictEqual(projects, previous.projects)) {
       this.publish({ currentLayout: "sessions", threads,
+        ...(projectionNotice === undefined ? {} : { projectionNotice }),
         ...(notice === undefined ? {} : { nativeAgentNotice: notice }),
         ...(projects === undefined ? {} : { projects: [...projects] }),
       }, upsert, remove, reordered || !!remove.length);
@@ -398,6 +455,7 @@ export class FleetProjection {
     // Send full for a majority change. Unchanged optional metadata is inherited from
     // the exact base, including the distinction between no registry and no projects.
     if (!previous || !snapshot.threads.length || upsert.length + remove.length > snapshot.threads.length / 2
+      || previous.snapshot.projectionNotice !== snapshot.projectionNotice
       || previous.snapshot.projects !== undefined && snapshot.projects === undefined) return;
     this.delta = {
       kind: "delta", baseVersion: previous.version, version, upsert, remove, currentLayout: "sessions",

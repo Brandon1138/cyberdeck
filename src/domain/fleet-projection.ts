@@ -40,10 +40,13 @@ export interface FleetOrchestratorOwnershipView {
 }
 
 
+export const NATIVE_DISCOVERY_PENDING = "Native worker discovery pending";
+
 /** Display data only. Full launch details remain available through session.get. */
 export interface FleetProjectionSnapshot {
   currentLayout?: "sessions";
   nativeAgentNotice?: string;
+  projectionNotice?: string;
   threads: Array<{
     record: SessionRecord;
     strigoi?: import("./strigoi.js").StrigoiFleetView;
