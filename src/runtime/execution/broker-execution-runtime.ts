@@ -76,7 +76,7 @@ export async function brokerExecutionRuntime(options: {
   // a half-finished retirement would otherwise be re-run only at the next start.
   let timeoutWork: Promise<void> | undefined, cleanupWork: Promise<void> | undefined, closing = false;
   let timeoutTimer: NodeJS.Timeout | undefined, cleanupTimer: NodeJS.Timeout | undefined;
-  function scheduleTimeout(retry = false): void {
+  function scheduleTimeout(): void {
     if (closing || timeoutWork) return;
     clearTimeout(timeoutTimer);
     const deadline = localStore.nextDeadline("timeout");
@@ -84,13 +84,15 @@ export async function brokerExecutionRuntime(options: {
     // Timers use elapsed time, deadlines use wall time. Bound forward-jump
     // latency and recheck backward jumps without cloning future records.
     const remaining = deadline - Date.now();
-    const delay = remaining <= 0 ? (retry ? 1000 : 0) : Math.min(60_000, remaining);
+    const delay = Math.max(0, Math.min(60_000, remaining));
     timeoutTimer = setTimeout(() => {
       if (closing) return;
       if (Date.now() < deadline) return scheduleTimeout();
-      timeoutWork = executions.expireAttempts().catch(() => { failures++; }).finally(() => {
+      // Back off only visited attempts that remain eligible, including busy sessions.
+      const sweep = executions.expireAttempts(undefined, candidate => localStore.deferTimeoutRetry(candidate, 1000));
+      timeoutWork = sweep.catch(() => { failures++; }).finally(() => {
         timeoutWork = undefined;
-        scheduleTimeout(true);
+        scheduleTimeout();
       });
     }, delay).unref();
   }

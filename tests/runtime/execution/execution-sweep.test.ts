@@ -7,6 +7,7 @@ import { BrokerRuntimeConfigSchema } from "../../../src/config.js";
 import type { ExecutionRecord } from "../../../src/domain/worker-execution.js";
 import type { SessionRecord } from "../../../src/domain/session.js";
 import { WorkerExecutionService } from "../../../src/orchestration/worker-execution-service.js";
+import * as privateFiles from "../../../src/persistence/private-files.js";
 import { WorkerExecutionStore } from "../../../src/persistence/worker-execution-store.js";
 import { WorkerGateway } from "../../../src/broker/worker-gateway.js";
 import { WorkerEgressProxy } from "../../../src/runtime/execution/worker-egress-proxy.js";
@@ -129,6 +130,110 @@ it("rearms on renewal, handles clock jumps and retries failed stops without spin
   expect(stop).toHaveBeenCalledTimes(2);
   expect(store.get(item.ref.sessionId)?.phase).toBe("stopped");
   expect(vi.getTimerCount()).toBe(0);
+  await broker.close();
+});
+
+it.each([1, 2])("retries after a fallback journal open fails on stop %i", async failedStop => {
+  const reopen = WorkerExecutionStore.open;
+  const broker = await runtime();
+  const sweep = vi.spyOn(broker.executions, "expireAttempts");
+  const append = vi.spyOn(privateFiles, "openPrivateAppendFile");
+  let attempts = 0;
+  const stop = vi.spyOn(OrbStackExecutor.prototype, "stop").mockImplementation(async ref => {
+    if (++attempts === failedStop) {
+      append.mockRejectedValueOnce(Object.assign(new Error("EMFILE"), { code: "EMFILE" }));
+    }
+    if (attempts <= failedStop) throw new Error("offline");
+    return { ref, state: "stopped" };
+  });
+  const item = record();
+  await store.put(item);
+  if (failedStop === 2) {
+    await vi.advanceTimersByTimeAsync(0);
+    await sweep.mock.results[0]!.value;
+    expect(store.get(item.ref.sessionId)).toMatchObject({ phase: "failed", cleanupFailed: true });
+  }
+  await vi.advanceTimersByTimeAsync(failedStop === 1 ? 0 : 1000);
+  await expect(sweep.mock.results.at(-1)!.value).rejects.toThrow("EMFILE");
+  expect(store.get(item.ref.sessionId)).toMatchObject({ phase: "stopping", failure: "timeout" });
+  await store.put(record(0, "host")); // A pre-write open error leaves the store usable.
+  const replay = await reopen(root);
+  expect([...replay.due("timeout")]).toEqual([store.get(item.ref.sessionId)]);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(stop).toHaveBeenCalledTimes(failedStop);
+  expect(vi.getTimerCount()).toBe(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await sweep.mock.results[failedStop]!.value;
+  expect(stop).toHaveBeenCalledTimes(failedStop + 1);
+  expect(store.get(item.ref.sessionId)?.phase).toBe("stopped");
+  expect(vi.getTimerCount()).toBe(0);
+  await broker.close();
+});
+
+it("keeps the original retry time across five unrelated renewals", async () => {
+  const broker = await runtime();
+  const sweep = vi.spyOn(broker.executions, "expireAttempts");
+  const stop = vi.spyOn(OrbStackExecutor.prototype, "stop").mockRejectedValue(new Error("offline"));
+  const overdue = record(), later = record(5000);
+  await store.put(later);
+  await store.put(overdue);
+  await vi.advanceTimersByTimeAsync(0);
+  await sweep.mock.results[0]!.value;
+  for (let i = 1; i <= 5; i++) {
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await broker.executions.renewAttempt(later.ref.sessionId, iso(5000 + i))).toBe("renewed");
+    await vi.advanceTimersByTimeAsync(1);
+    await sweep.mock.results.at(-1)!.value;
+  }
+  expect(stop).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(744);
+  expect(sweep).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await sweep.mock.results[1]!.value;
+  expect(stop).toHaveBeenCalledTimes(2);
+  await broker.close();
+});
+
+it("stops a newly due worker during another worker's retry delay", async () => {
+  const broker = await runtime();
+  const sweep = vi.spyOn(broker.executions, "expireAttempts");
+  const stop = vi.spyOn(OrbStackExecutor.prototype, "stop").mockRejectedValueOnce(new Error("offline"))
+    .mockImplementation(async ref => ({ ref, state: "stopped" }));
+  const overdue = record(), earlier = record(250);
+  await store.put(overdue);
+  await vi.advanceTimersByTimeAsync(0);
+  await sweep.mock.results[0]!.value;
+  await store.put(earlier);
+  await vi.advanceTimersByTimeAsync(249);
+  expect(sweep).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await sweep.mock.results[1]!.value;
+  expect(stop.mock.calls.map(([ref]) => ref)).toEqual([overdue.ref, earlier.ref]);
+  await vi.advanceTimersByTimeAsync(750);
+  await sweep.mock.results[2]!.value;
+  expect(stop).toHaveBeenLastCalledWith(overdue.ref, false);
+  expect(vi.getTimerCount()).toBe(0);
+  await broker.close();
+});
+
+it("keeps backoff across a wall clock jump but releases a replacement at the same deadline", async () => {
+  const broker = await runtime();
+  const sweep = vi.spyOn(broker.executions, "expireAttempts");
+  const stop = vi.spyOn(OrbStackExecutor.prototype, "stop").mockRejectedValueOnce(new Error("offline"))
+    .mockImplementation(async ref => ({ ref, state: "stopped" }));
+  const item = record();
+  await store.put(item);
+  await vi.advanceTimersByTimeAsync(0);
+  await sweep.mock.results[0]!.value;
+  vi.setSystemTime(now + 60_000);
+  await store.put(record(120_000));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(sweep).toHaveBeenCalledTimes(1);
+  const replacement = { ...item, ref: { ...item.ref, generation: 2 } };
+  await store.put(replacement);
+  await vi.advanceTimersByTimeAsync(0);
+  await sweep.mock.results[1]!.value;
+  expect(stop.mock.calls.map(([ref]) => ref)).toEqual([item.ref, replacement.ref]);
   await broker.close();
 });
 

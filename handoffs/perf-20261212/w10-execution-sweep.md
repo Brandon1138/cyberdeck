@@ -38,3 +38,44 @@ e8159df Offer Cursor orchestrator models from the installed agent listing.
 6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
 1f65dbf Keep Cursor activity and readiness logic within architecture limits
 ```
+
+## Fix round 1
+
+Starting from 1041d17 (review of 9a10116). Reproducing both findings with fake timers, a real temporary journal and mocked container backend. Cover initial and repeated stop failures, independent future renewals and a new deadline during backoff. Keeping the per-session guard, post-sync projection and one-shot timer. Orchestrator owns commit.
+
+Red before production edits. Direct Vitest execution-sweep.test.ts had 11 passes and 4 failures.
+- Major. `retries after a fallback journal open fails on stop %i` failed for stop 2 (review probe) and stop 1. Both had zero timers after EMFILE despite a successful host append.
+- Minor. `keeps the original retry time across five unrelated renewals` saw 6 stops in 255 ms instead of 1. `stops a newly due worker during another worker's retry delay` saw 2 sweeps before the 250 ms deadline instead of 1.
+
+Major fix. Index timeout stopping frames with an attempt deadline until a synced transition supersedes them. This also covers first-stop EMFILE, when cleanupFailed is still unset. Existing service guard still serializes by session. Focused rerun passed both variants (2/2). Each reached stopped 1 s after the error with no restart or remaining timer.
+
+Minor fix. A runtime sweep marks each visited attempt still indexed, including busy sessions and rejected fallback writes. A per-session monotonic 1 s floor applies to both timer selection and due iteration. The next durable record clears that session's floor, including replacement at the same deadline. No global delay for unrelated candidates. Both minor cases passed in a 15/15 sweep run. Five renewals left 1 stop at 255 ms and 2 at 1000 ms. A second worker stopped at 250 ms, the first retried at 1000 ms.
+
+### Fix verification
+
+- Final direct Vitest 5.0.3 with `--no-cache --configLoader runner` passed 79/79 across the same six execution, launch and dependency-rule suites listed above. Sweep suite passed 16/16, including an extra guard, `keeps backoff across a wall clock jump but releases a replacement at the same deadline`. Both fallback tests also verify independent journal replay while the original runtime recovers.
+- Performance preserved. Across 120 simulated seconds with 303 host records, with and without container configuration, idle expiry plus a forced pass still took 0 timers, 0 lists and 0 structured clones. Health used 1 list and 303 clones. The previous per-second approach would have made 36,360 clones in 120 completed passes. Retry state is memory-only, at most one entry per indexed timeout. No new periodic work.
+- No changes to append, fsync, torn-tail handling or external-edit behavior. Only validated replay or synced writes publish records. Pre-write EMFILE preserves the last intent, while the existing failed-sync case still proves uncertain writes poison the store and leave the projection unchanged. Retry timing is discarded on restart. Startup reconciliation remains authoritative.
+- Direct `tsc -p tsconfig.json --noEmit` and `git diff --check` passed. Combined run with file-size had 80 passes and 1 failure. File-size alone accounts for 1 pass and 1 failure, unchanged `src/broker/main.ts` (517) and `src/client/fleet/picker-orchestrator.ts` (587). Both and the baseline have zero diff from 188968a. Outside scope, left for integration. Largest W10 file changed this round is 328 lines.
+- No EPERM test failures. No live broker or container calls. Full server suite left to orchestrator. CLI event submission requires the broker socket forbidden by BRIEF.md rule 3, so progress recorded here. No commit or staging. Four untracked brief/report files predate this round.
+
+### Fix round 1 git evidence
+
+```
+$ git status --short
+ M handoffs/perf-20261212/w10-execution-sweep.md
+ M src/orchestration/worker-execution-service.ts
+ M src/persistence/worker-execution-store.ts
+ M src/runtime/execution/broker-execution-runtime.ts
+ M tests/runtime/execution/execution-sweep.test.ts
+?? handoffs/perf-20261212/BRIEF.md
+?? handoffs/perf-20261212/FIX-BRIEF.md
+?? handoffs/perf-20261212/REPORT.md
+?? handoffs/perf-20261212/REVIEW-BRIEF.md
+$ git log --oneline -5
+1041d17 docs(perf): w10-execution-sweep review
+9a10116 perf(execution): index sweep candidates instead of cloning every execution each second
+188968a WIP: journal read reductions and Strigoi evidence reads (operator's uncommitted work)
+46d3953 Derive worker wall-clock usage and persist only deadline transitions
+e8159df Offer Cursor orchestrator models from the installed agent listing.
+```
