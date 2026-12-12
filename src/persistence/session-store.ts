@@ -50,14 +50,15 @@ function resolveField<T>(field: T | z.infer<typeof Reference>, previous?: Field<
   return previous;
 }
 
-// A chain checkpoint lets us verify the suffix beginning at a session's
-// latest row. Checking just that row would miss a later id edited to this id.
+// Verify every row from the earliest field definition through the tail.
+// Any intervening id could have changed the context of a later reference.
 function checkpoint(start: number, seed: string, body: string) {
   return { start, seed, end: start + Buffer.byteLength(body),
     hash: createHash("sha256").update(seed).update(body).digest("hex") };
 }
 type Checkpoint = ReturnType<typeof checkpoint>;
-interface Evidence { row: Checkpoint; instructions: Checkpoint; launch: Checkpoint }
+interface Evidence { instructions: Checkpoint; launch: Checkpoint }
+const earliest = ({ instructions, launch }: Evidence) => instructions.start < launch.start ? instructions : launch;
 
 async function matches(file: FileHandle, from: Checkpoint, through = from): Promise<boolean> {
   let position = Math.max(0, from.start - 1), seed = from.seed;
@@ -118,14 +119,13 @@ async function projectCatalog(lines: AsyncIterable<string>): Promise<Projection>
         if (record.providerInstructions === undefined) delete record.providerInstructions;
         if (record.launchRecord === undefined) delete record.launchRecord;
         latest.set(snapshot.id, { record, instructions, launch, evidence: {
-          row: point,
           instructions: isReference(snapshot.providerInstructions) ? previous!.evidence.instructions : point,
           launch: isReference(snapshot.launchRecord) ? previous!.evidence.launch : point,
         } });
       } else {
         const { record } = Legacy.parse(row);
         latest.set(record.id, { record,
-          evidence: { row: point, instructions: point, launch: point },
+          evidence: { instructions: point, launch: point },
           instructions: { value: record.providerInstructions }, launch: { value: record.launchRecord },
         });
       }
@@ -160,7 +160,7 @@ function fingerprint(record: RecordData, hash = digest(record)) {
   };
 }
 type Fingerprint = ReturnType<typeof fingerprint>;
-type Mutation = { id: string; put?: { data: RecordData; entry: Fingerprint } };
+type Mutation = { id: string; put?: { data: RecordData; entry: Fingerprint; reuse: boolean } };
 
 const version = (file: BigIntStats | undefined) => file &&
   `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
@@ -178,7 +178,7 @@ class WriteIndex {
 
   update(id: string, entry?: Fingerprint & { evidence: Evidence }): void {
     this.liveBytes += (entry?.bytes ?? 0) - (this.entries.get(id)?.bytes ?? 0);
-    if (entry) this.entries.set(id, entry);
+    if (entry) this.entries.set(id, { ...entry, checkedAt: this.bytes });
     else this.entries.delete(id);
   }
 
@@ -218,7 +218,11 @@ export class SessionStore {
         return;
       }
       const next = fingerprint(data, hash);
-      await this.append(index, encode(this.header(), data, previous, next), { id: data.id, put: { data, entry: next } });
+      // Refresh long chains inline. Allow at least two live sets to avoid
+      // re-embedding every prompt when many different sessions take turns.
+      const reuse = !!previous && index.committedBytes - earliest(previous.evidence).end < Math.max(512 * 1024, 2 * index.liveBytes);
+      const body = encode(this.header(), data, reuse ? previous : undefined, next);
+      await this.append(index, body, { id: data.id, put: { data, entry: next, reuse } });
     });
   }
 
@@ -322,20 +326,26 @@ export class SessionStore {
     const index = await this.currentIndex();
     const entry = index.entries.get(id);
     if (!entry || index.validated || entry.checkedAt === index.bytes) return index;
+    if (!await this.verify(index.file, earliest(entry.evidence), index.tail!)) return (await this.read()).index;
+    entry.checkedAt = index.bytes;
+    return index;
+  }
+
+  private async verify(expected: BigIntStats | undefined, from: Checkpoint, tail: Checkpoint, writer?: FileHandle) {
     const file = await open(this.path, "r");
     try {
-      if (version(await file.stat({ bigint: true })) !== version(index.file)) throw new Error("Session catalog changed");
-      const { row, instructions, launch } = entry.evidence;
-      const valid = await matches(file, row, index.tail) &&
-        (instructions === row || await matches(file, instructions)) &&
-        (launch === row || launch === instructions || await matches(file, launch));
-      await this.assertVersion(index.file);
-      if (valid) {
-        entry.checkedAt = index.bytes;
-        return index;
+      if (version(await file.stat({ bigint: true })) !== version(expected)) throw new Error("Session catalog changed");
+      const valid = await matches(file, from, tail);
+      // A prefix edit may have orphaned our reference. Retract only our
+      // byte-identical last line, never an edited row or another writer's tail.
+      const ownTail = !valid && writer && expected?.size === BigInt(tail.end) && await matches(file, tail);
+      await this.assertVersion(expected);
+      if (ownTail) {
+        await writer.truncate(tail.start);
+        await writer.sync();
       }
+      return valid;
     } finally { await file.close(); }
-    return (await this.read()).index;
   }
 
   // Publish a threshold-crossing mutation in the replacement itself. A failed
@@ -392,22 +402,30 @@ export class SessionStore {
       await handle.writeFile(body, "utf8");
       const written = await handle.stat({ bigint: true });
       await handle.sync();
-      const after = await handle.stat({ bigint: true });
-      if (after.size !== before.size + BigInt(Buffer.byteLength(body))) throw new Error("Session catalog changed during append");
       if (!index.file || this.syncedVersion !== version(index.file)) await this.syncDirectory();
-      await this.assertVersion(after);
-      this.syncedVersion = version(written);
-      if (version(written) !== version(after)) this.index = undefined;
-      index.validated = false;
-      index.file = after;
+      const after = await handle.stat({ bigint: true });
       const row = checkpoint(index.committedBytes, index.tail?.hash ?? "", body);
-      index.tail = row;
-      const prior = index.entries.get(id);
-      index.update(id, entry && { ...entry, evidence: {
-        row,
-        instructions: prior?.instructions && prior.instructions === entry.instructions ? prior.evidence.instructions : row,
-        launch: prior?.launch && prior.launch === entry.launch ? prior.evidence.launch : row,
-      } });
+      // Check the previous chain even when this row refreshes it inline.
+      const previous = index.entries.get(id);
+      const from = previous ? earliest(previous.evidence) : row;
+      if (after.size !== BigInt(row.end) || !await this.verify(after, from, row, handle)) {
+        throw new Error("Session catalog changed during append");
+      }
+      const prior = put?.reuse ? previous : undefined;
+      const evidence = {
+        instructions: prior?.instructions && prior.instructions === entry?.instructions ? prior.evidence.instructions : row,
+        launch: prior?.launch && prior.launch === entry?.launch ? prior.evidence.launch : row,
+      };
+      if (version(written) !== version(after)) {
+        await this.read();
+        await this.syncExisting(after);
+      } else {
+        this.syncedVersion = version(after);
+        index.validated = false;
+        index.file = after;
+        index.tail = row;
+        index.update(id, entry && { ...entry, evidence });
+      }
     } finally { await handle.close(); }
     this.needsSync = false;
   }
@@ -428,6 +446,7 @@ export class SessionStore {
     }
     const temporary = `${this.path}.compact-${randomUUID()}`;
     const handle = await open(temporary, "wx", 0o600);
+    let pending = true;
     try {
       for (const [i, record] of records.entries()) {
         await handle.writeFile(encode(headers[i]!, record), "utf8");
@@ -436,6 +455,7 @@ export class SessionStore {
       await handle.sync();
       await this.assertVersion(previous.file);
       await rename(temporary, this.path);
+      pending = false;
       this.needsSync = true;
       await this.syncDirectory();
       const published = await handle.stat({ bigint: true });
@@ -448,7 +468,15 @@ export class SessionStore {
       this.index = undefined;
       return { lines: records.length, bytes };
     } finally {
-      try { await handle.close(); } finally { await rm(temporary, { force: true }); }
+      // Cleanup must neither undo a published success nor mask a durability failure.
+      if (pending) {
+        try {
+          const file = await handle.stat({ bigint: true });
+          const path = await inspect(temporary);
+          if (path?.dev === file.dev && path.ino === file.ino) await rm(temporary, { force: true });
+        } catch (error) { console.warn("Session catalog temp removal failed", error); }
+      }
+      await handle.close().catch(error => console.warn("Session catalog temp close failed", error));
     }
   }
 
