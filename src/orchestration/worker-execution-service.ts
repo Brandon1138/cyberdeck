@@ -53,9 +53,12 @@ export class WorkerExecutionService implements SessionExecutionPort {
       && current.ref.generation === candidate.ref.generation && current.ref.backendId === candidate.ref.backendId
       && current.attemptDeadline === candidate.attemptDeadline;
   }
-  async expireAttempts(now?: number): Promise<void> {
+  async expireAttempts(now?: number, afterVisit?: (candidate: ExecutionRecord) => void): Promise<void> {
     for (const candidate of this.store.due("timeout", now)) {
-      if (this.starting.has(candidate.ref.sessionId)) continue;
+      if (this.starting.has(candidate.ref.sessionId)) {
+        afterVisit?.(candidate);
+        continue;
+      }
       const id = candidate.ref.sessionId; this.starting.add(id);
       try {
         const backend = this.backends[candidate.ref.executor];
@@ -69,7 +72,10 @@ export class WorkerExecutionService implements SessionExecutionPort {
         });
       } catch {
         await this.store.put({ ...candidate, phase: "failed", failure: "timeout", cleanupFailed: true, updatedAt: new Date().toISOString() });
-      } finally { this.starting.delete(id); }
+      } finally {
+        this.starting.delete(id);
+        afterVisit?.(candidate);
+      }
     }
   }
   async retire(sessionId: string): Promise<void> {
