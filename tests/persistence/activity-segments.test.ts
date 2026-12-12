@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import { appendFile, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -10,6 +11,7 @@ import { withActivitySink } from "../../src/orchestration/activity-sink.js";
 const roots: string[] = [];
 const fault = vi.hoisted(() => ({
   rename: undefined as undefined | ((manifest: string) => "before" | "after" | undefined),
+  editBeforeWrite: undefined as undefined | (() => Promise<void>), damageChunk: false,
   fail: "", sync: undefined as undefined | (() => Promise<void>),
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -18,6 +20,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     const at = fault.rename && basename(to) === "activity-health.json" && fault.rename(await fs.readFile(from, "utf8"));
     if (at === "before") throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
     await fs.rename(from, to);
+    if (fault.damageChunk && basename(to) === "activity-segment-1.jsonl") {
+      await fs.writeFile(to, (await fs.readFile(to, "utf8")).replace("xxxx", "yyyy"));
+    }
     if (at === "after") throw new Error("crash-after-rename");
   } };
 });
@@ -25,6 +30,10 @@ vi.mock("../../src/persistence/private-files.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("../../src/persistence/private-files.js")>();
   return { ...original, openPrivateAppendFile: async (path: string) => {
     const handle = await original.openPrivateAppendFile(path);
+    if (fault.editBeforeWrite) {
+      const write = handle.writeFile.bind(handle);
+      handle.writeFile = async (...args) => { await fault.editBeforeWrite?.(); return write(...args); };
+    }
     if (basename(path) === fault.fail) {
       const write = handle.writeFile.bind(handle);
       handle.writeFile = async () => {
@@ -41,6 +50,7 @@ vi.mock("../../src/persistence/private-files.js", async (importOriginal) => {
 });
 afterEach(async () => {
   fault.rename = undefined; fault.sync = undefined; fault.fail = "";
+  fault.editBeforeWrite = undefined; fault.damageChunk = false;
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 async function directory() {
@@ -197,7 +207,9 @@ it("expires exactly one row per append at 140k rows without copying the retained
     elapsed.push(performance.now() - start);
     expect(store.health()).toMatchObject({ dropped: tick - 1, retained: count });
   }
-  const changed = (await snapshot()).filter((row, i) => row[2] !== original[i]![2] || row[1] !== original[i]![1]);
+  const updated = await snapshot();
+  expect(updated.map(row => row[0])).toEqual(original.map(row => row[0]));
+  const changed = updated.filter((row, i) => row[2] !== original[i]![2] || row[1] !== original[i]![1]);
   expect(changed.length).toBeLessThanOrEqual(1);
   expect((await store.read(id, 0, 1))[0]!.sequence).toBe(17);
   expect((await store.readSession(id, count, 16)).at(-1)?.sequence).toBe(count + 16);
@@ -210,10 +222,12 @@ it("expires exactly one row per append at 140k rows without copying the retained
   const restart = performance.now();
   const reopened = await AgentActivityStore.open(root, retention);
   const restartMs = performance.now() - restart;
-  expect(reopened.health()).toMatchObject({ dropped: 16, retained: count + 1 });
+  const storeHealth = reopened.health();
+  expect(storeHealth).toMatchObject({ dropped: 16, retained: count + 1 });
   expect((await reopened.read(id, 0, 1))[0]!.sequence).toBe(17);
   await reopened.close();
-  if (process.env.W9_METRICS) console.log({ before, segments: files.length, migration, elapsed, steadyMs, restartMs });
+  if (process.env.W9_METRICS) console.log({ before, segments: files.length, changed: changed.length,
+    migration, elapsed, steadyMs, restartMs, ...storeHealth });
 }, 120_000);
 
 it("fails closed on a missing manifest without deleting segments or truncating retirement evidence", async () => {
@@ -288,4 +302,160 @@ it("rejects a changed retirement log even when its length matches the checkpoint
   await writeFile(path, bytes);
   await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ACTIVITY_RETIREMENT_CONFLICT");
   expect(await readFile(path)).toEqual(bytes);
+});
+
+it("preserves pinned segment zero when its sealed entry is missing", async () => {
+  const root = await directory(), retention = { ...options, maxBytes: 128 * 1024 };
+  const store = await AgentActivityStore.open(root, retention);
+  await store.pin(id, true);
+  for (let i = 1; i <= 3; i++) await store.append(input(i));
+  await store.close();
+  const original = join(root, "activity.jsonl"), bytes = await readFile(original);
+  const state = await manifest(root);
+  expect(state).toMatchObject({ active: 3, sequence: 2, through: 0, sealed: [{ id: 0, last: 2 }] });
+  await writeFile(join(root, "activity-health.json"), JSON.stringify({ ...state, sealed: [] }));
+  await expect(AgentActivityStore.open(root, retention)).rejects.toThrow("ACTIVITY_UNEXPECTED_SEGMENT");
+  expect(await readFile(original)).toEqual(bytes);
+  expect((await manifest(root)).dropped).toBe(0);
+});
+
+it("refuses to delete changed bytes after a committed retirement", async () => {
+  const root = await directory();
+  await seed(root, 30);
+  const store = await AgentActivityStore.open(root, { ...options, now: () => epoch + 112 });
+  fault.rename = body => JSON.parse(body).through === 11 ? "after" : undefined;
+  await expect(store.append(input(31))).rejects.toThrow("crash-after-rename");
+  await store.close(); fault.rename = undefined;
+  const path = join(root, "activity-segment-1.jsonl");
+  const changed = (await readFile(path, "utf8")).replace("xxxx", "yyyy");
+  await writeFile(path, changed);
+  await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ACTIVITY_UNEXPECTED_SEGMENT");
+  expect(await readFile(path, "utf8")).toBe(changed);
+});
+
+it("refuses to overwrite a nonempty future segment during rotation", async () => {
+  const root = await directory(), retention = { ...options, maxBytes: 128 * 1024 };
+  const store = await AgentActivityStore.open(root, retention);
+  try {
+    await store.append(input(1)); await store.append(input(2));
+    const path = join(root, "activity-segment-3.jsonl");
+    await writeFile(path, "unexplained evidence");
+    await expect(store.append(input(3))).rejects.toThrow("ACTIVITY_UNEXPECTED_SEGMENT");
+    expect(await readFile(path, "utf8")).toBe("unexplained evidence");
+  } finally { await store.close(); }
+});
+
+it("rejects reads and sealing after a same-size edit inside append", async () => {
+  const root = await directory(), retention = { ...options, maxBytes: 128 * 1024 };
+  const path = join(root, "activity.jsonl"), store = await AgentActivityStore.open(root, retention);
+  try {
+    await store.append(input(1));
+    const offset = (await readFile(path)).indexOf("xxxx");
+    expect(offset).toBeGreaterThan(0);
+    fault.editBeforeWrite = async () => {
+      const file = await open(path, "r+");
+      try { await file.write("yyyy", offset); await file.sync(); } finally { await file.close(); }
+    };
+    await store.append(input(2));
+    fault.editBeforeWrite = undefined;
+    await expect.soft(store.read(id)).rejects.toThrow("ACTIVITY_JOURNAL_CHANGED");
+    await expect.soft(store.append(input(3))).rejects.toThrow("ACTIVITY_JOURNAL_CHANGED");
+    expect(await manifest(root)).toMatchObject({ active: 0, sealed: [] });
+  } finally { await store.close(); }
+  const recovered = await AgentActivityStore.open(root, retention);
+  try { expect(recovered.health().retained).toBe(2); } finally { await recovered.close(); }
+});
+
+it("resumes a staged migration with its original target after a cap change", async () => {
+  const root = await directory();
+  await seed(root, 30);
+  fault.rename = body => JSON.parse(body).sealed.length ? "before" : undefined;
+  await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ENOSPC");
+  fault.rename = undefined;
+  const chunks = (await readdir(root)).filter(name => name.startsWith("activity-segment-")).sort();
+  expect(chunks).toHaveLength(6);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const store = await AgentActivityStore.open(root);
+    try {
+      expect((await store.read(id)).map(e => e.sequence)).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+      expect((await readdir(root)).filter(name => name.startsWith("activity-segment-")).sort()).toEqual(chunks);
+    } finally { await store.close(); }
+  }
+});
+
+it("never lowers a durable high water mark when migrating a truncated legacy file", async () => {
+  const root = await directory(), path = join(root, "activity.jsonl");
+  await seed(root, 30);
+  const bytes = await readFile(path);
+  await writeFile(join(root, "activity-health.json"), JSON.stringify({ dropped: 5, sequence: 31 }));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ACTIVITY_JOURNAL_TRUNCATED");
+    expect(await manifest(root)).toMatchObject({ sequence: 31, dropped: 5, active: 0 });
+    expect(await readFile(path)).toEqual(bytes);
+  }
+});
+
+it("retains the original when a legacy frame contains invalid UTF-8", async () => {
+  const root = await directory(), path = join(root, "activity.jsonl");
+  await seed(root, 30);
+  const bytes = await readFile(path);
+  bytes[bytes.indexOf("xxxx")] = 0xff;
+  await writeFile(path, bytes);
+  await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ACTIVITY_INVALID_UTF8");
+  expect(await readFile(path)).toEqual(bytes);
+  expect(await manifest(root)).toMatchObject({ active: 0, migrating: true });
+});
+
+it("verifies staged bytes before switching away from the original", async () => {
+  const root = await directory(), path = join(root, "activity.jsonl");
+  await seed(root, 30);
+  const bytes = await readFile(path);
+  fault.damageChunk = true;
+  await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ACTIVITY_SEGMENT_CONFLICT");
+  expect(await readFile(path)).toEqual(bytes);
+  expect(await manifest(root)).toMatchObject({ active: 0, migrating: true });
+});
+
+it("keeps the legacy original if the staged active chunk changes after the switch", async () => {
+  const root = await directory(), path = join(root, "activity.jsonl");
+  await seed(root, 30);
+  const bytes = await readFile(path);
+  fault.rename = body => JSON.parse(body).sealed.length ? "after" : undefined;
+  await expect(AgentActivityStore.open(root, options)).rejects.toThrow("crash-after-rename");
+  fault.rename = undefined;
+  const tail = join(root, `activity-segment-${(await manifest(root)).active}.jsonl`);
+  await writeFile(tail, (await readFile(tail, "utf8")).replace("xxxx", "yyyy"));
+  await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ACTIVITY_SEGMENT_CONFLICT");
+  expect(await readFile(path)).toEqual(bytes);
+});
+
+it("keeps a concurrently completed frame while preserving torn evidence", async () => {
+  const root = await directory(), path = join(root, "activity.jsonl");
+  const frame = JSON.stringify({ ...input(1), sequence: 1 }) + "\n";
+  await writeFile(path, frame.slice(0, -2));
+  fault.rename = body => {
+    if (JSON.parse(body).torn) appendFileSync(path, frame.slice(-2));
+    return undefined;
+  };
+  await expect(AgentActivityStore.open(root, options)).rejects.toThrow("ACTIVITY_JOURNAL_CHANGED");
+  expect(await readFile(path, "utf8")).toEqual(frame);
+  fault.rename = undefined;
+  const repaired = await AgentActivityStore.open(root, options);
+  try {
+    expect((await repaired.read(id))[0]?.sequence).toBe(1);
+    expect(repaired.health().dropped).toBe(0);
+  } finally { await repaired.close(); }
+});
+
+it("rejects a retirement cursor that hides the entire pinned active file", async () => {
+  const root = await directory(), retention = { ...options, maxBytes: 128 * 1024 };
+  const path = join(root, "activity.jsonl"), store = await AgentActivityStore.open(root, retention);
+  await store.pin(id, true);
+  await store.append(input(1)); await store.append(input(2)); await store.noteGap();
+  await store.close();
+  const original = await readFile(path), state = await manifest(root);
+  expect(state).toMatchObject({ sequence: 2, through: 0, active: 0 });
+  await writeFile(join(root, "activity-health.json"), JSON.stringify({ ...state, through: 2 }));
+  await expect(AgentActivityStore.open(root, retention)).rejects.toThrow("ACTIVITY_MANIFEST_CONFLICT");
+  expect(await readFile(path)).toEqual(original);
 });

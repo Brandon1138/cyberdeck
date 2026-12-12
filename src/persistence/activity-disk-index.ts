@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import type { ActivityInput, AgentActivity } from "../domain/agent-activity.js";
+import { AgentActivitySchema, type ActivityInput, type AgentActivity } from "../domain/agent-activity.js";
 
 export interface ActivityLocation {
   sequence: number; segment: number; offset: number; bytes: number; observed: number; run: string;
+  frameHash: Uint8Array;
 }
 const uuidBlob = (id: string): Buffer => Buffer.from(id.replaceAll("-", ""), "hex");
 const uuidText = (blob: Uint8Array): string => {
@@ -14,12 +15,16 @@ const uuidText = (blob: Uint8Array): string => {
 const row = (record: Record<string, unknown>): ActivityLocation => ({
   sequence: Number(record.sequence), segment: Number(record.segment), offset: Number(record.offset),
   bytes: Number(record.bytes), observed: Number(record.observed), run: uuidText(record.run as Uint8Array),
+  frameHash: record.frameHash as Uint8Array,
 });
-const digest = (key: string) => createHash("sha256").update(key).digest();
+const digest = (key: string | Buffer) => createHash("sha256").update(key).digest();
 export const RETIRED_BYTES = 64;
-// Preserve attribution, including submissionHash, without keeping any report payload or raw ID.
-function attribution(input: ActivityInput): Buffer {
-  return digest(JSON.stringify([input.sessionId, input.instructionId, input.kind, input.sourceHash, input.workerId, input.runId]));
+// Schema parsing fixes field order for both stored and replayed events. Only the local
+// sequence and observation time may differ. Keep the key stable across proof versions so
+// an older, weaker retired proof conflicts instead of resurrecting immutable evidence.
+function attribution(event: AgentActivity): Buffer {
+  const { sequence, observedAt, ...fields } = event;
+  return digest(JSON.stringify([2, fields]));
 }
 export function gapRecord(key: string): Buffer {
   return Buffer.concat([digest(`missing-session:${key}`), Buffer.alloc(32)]);
@@ -44,11 +49,11 @@ export class ActivityDiskIndex {
       PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
       CREATE TABLE activity(sequence INTEGER PRIMARY KEY, source BLOB UNIQUE NOT NULL, run BLOB NOT NULL,
         segment INTEGER NOT NULL, offset INTEGER NOT NULL, bytes INTEGER NOT NULL, observed REAL NOT NULL,
-        session BLOB NOT NULL, proof BLOB);
+        session BLOB NOT NULL, proof BLOB, frameHash BLOB NOT NULL);
       CREATE INDEX activity_run ON activity(run, sequence);
       CREATE INDEX activity_session ON activity(session, sequence);
       CREATE TABLE retired(source BLOB PRIMARY KEY, proof BLOB NOT NULL) WITHOUT ROWID;`);
-    this.insert = this.db.prepare("INSERT INTO activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    this.insert = this.db.prepare("INSERT INTO activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     this.retire = this.db.prepare("INSERT INTO retired VALUES (?, ?)");
     this.find = this.db.prepare("SELECT * FROM activity WHERE source=?");
     this.retired = this.db.prepare("SELECT proof FROM retired WHERE source=?");
@@ -59,12 +64,12 @@ export class ActivityDiskIndex {
   rollback(): void {
     try { this.db.exec("ROLLBACK"); } catch { /* preserve original failure */ }
   }
-  add(event: AgentActivity, segment: number, offset: number, bytes: number): Buffer | undefined {
+  add(event: AgentActivity, segment: number, offset: number, line: Buffer): Buffer | undefined {
     const source = digest(event.sourceKey);
     const proof = event.sourceKey.startsWith("coordination:") ? attribution(event) : null;
     if (proof && this.retired.get(source)) throw new Error("ACTIVITY_JOURNAL_CONFLICT");
-    this.insert.run(event.sequence, source, uuidBlob(event.runId), segment, offset, bytes,
-      Date.parse(event.observedAt), uuidBlob(event.sessionId), proof);
+    this.insert.run(event.sequence, source, uuidBlob(event.runId), segment, offset, line.length,
+      Date.parse(event.observedAt), uuidBlob(event.sessionId), proof, digest(line));
     return proof ? Buffer.concat([source, proof]) : undefined;
   }
   /** Projection hits need only the proof, never a payload read or a new observation. */
@@ -74,7 +79,8 @@ export class ActivityDiskIndex {
     if (!input.sourceKey.startsWith("coordination:")) return found ? row(found) : undefined;
     const match = found ?? this.retired.get(key);
     if (!match) return undefined;
-    if (!attribution(input).equals(match.proof as Uint8Array)) throw new Error("ACTIVITY_ATTRIBUTION_CONFLICT");
+    const proof = attribution(AgentActivitySchema.parse({ ...input, sequence: 1 }));
+    if (!proof.equals(match.proof as Uint8Array)) throw new Error("ACTIVITY_ATTRIBUTION_CONFLICT");
     return found ? row(found) : "retired";
   }
   hasGap(record: Buffer): boolean { return !!this.retired.get(record.subarray(0, 32)); }

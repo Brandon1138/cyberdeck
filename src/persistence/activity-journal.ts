@@ -1,7 +1,8 @@
+import { isUtf8 } from "node:buffer";
 import { createHash, type Hash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { open, readFile, readdir, stat, unlink, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import { AgentActivitySchema, type AgentActivity } from "../domain/agent-activity.js";
 import { RETIRED_BYTES, type ActivityDiskIndex, type ActivityLocation } from "./activity-disk-index.js";
@@ -17,14 +18,29 @@ const manifest = legacy.extend({
   version: z.literal(2), through: number, active: number, sealed: z.array(segment),
   retiredBytes: number.multipleOf(RETIRED_BYTES), retiredHash: hash,
   torn: z.string().optional(), migrating: z.boolean().optional(),
+  migrationTarget: z.number().int().min(1).max(2 ** 20).optional(),
+  reclaim: z.array(segment).optional(), migrated: segment.extend({ copyHash: hash }).optional(),
+  pendingGap: z.boolean().optional(),
 });
 type Manifest = z.infer<typeof manifest>;
 type Segment = z.infer<typeof segment>;
 const sha = () => createHash("sha256");
 const checksum = (value: Hash) => value.copy().digest("hex");
+const segmentHash = (segments: Segment[]) => sha().update(JSON.stringify(segments)).digest("hex");
 const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT";
 const identity = (s: BigIntStats) => [s.dev, s.ino, s.ctimeNs, s.mtimeNs, s.size].join(":");
 const stamp = async (path: string) => identity(await stat(path, { bigint: true }));
+async function verifyFile(path: string, bytes: number, expected: string, error: string): Promise<string> {
+  const file = await open(path, "r");
+  try {
+    const before = await file.stat({ bigint: true });
+    if (Number(before.size) !== bytes) throw new Error(error);
+    const hash = sha();
+    for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+    if (hash.digest("hex") !== expected || identity(before) !== await stamp(path)) throw new Error(error);
+    return identity(before);
+  } finally { await file.close(); }
+}
 async function syncDirectory(directory: string): Promise<void> {
   const handle = await open(directory, "r");
   try { await handle.sync(); } finally { await handle.close(); }
@@ -81,6 +97,10 @@ export class ActivityJournal {
   get active(): number { return this.state.active; }
   get through(): number { return this.state.through; }
   get dropped(): number { return this.state.dropped; }
+  get pendingGap(): boolean { return !!this.state.pendingGap; }
+  async setPendingGap(value: boolean): Promise<void> {
+    if (this.pendingGap !== value) await this.save({ ...this.state, pendingGap: value });
+  }
   get bytes(): number {
     return this.state.sealed.reduce((n, s) => n + s.bytes, this.length + this.state.retiredBytes);
   }
@@ -100,10 +120,16 @@ export class ActivityJournal {
   private async check(id: number): Promise<void> {
     if (this.stamps.get(id) !== await stamp(this.path(id))) throw new Error("ACTIVITY_JOURNAL_CHANGED");
   }
+  // An in-place edit can share our own append's timestamp change. Compare the bounded
+  // active bytes to the incremental digest before certifying them.
+  private async verifyActive(): Promise<void> {
+    const verified = await verifyFile(this.path(this.active), this.length, checksum(this.activeHash), "ACTIVITY_JOURNAL_CHANGED");
+    if (verified !== this.stamps.get(this.active)) throw new Error("ACTIVITY_JOURNAL_CHANGED");
+  }
   /** One identity check per segment on authority replay, never one open per projected row. */
   async verify(): Promise<void> {
     await this.checkManifest();
-    await this.check(this.active);
+    await this.verifyActive();
     for (const segment of this.sealed) await this.check(segment.id);
     if (this.retiredStamp && this.retiredStamp !== await stamp(this.retiredPath)) {
       throw new Error("ACTIVITY_RETIREMENT_CONFLICT");
@@ -129,7 +155,8 @@ export class ActivityJournal {
         await file.sync();
         const { size } = await file.stat();
         await this.save({ ...initial, version: 2, active: 0, sealed: [], through: size ? 0 : initial.sequence,
-          retiredBytes: 0, retiredHash: checksum(this.retiredHash), migrating: size > this.target });
+          retiredBytes: 0, retiredHash: checksum(this.retiredHash), migrating: size > this.target,
+          migrationTarget: size > this.target ? this.target : undefined });
       } finally { await file.close(); }
     }
     if (this.through > this.state.sequence || this.sealed.some(s => s.last <= this.through)
@@ -139,11 +166,11 @@ export class ActivityJournal {
     this.sequence = this.through;
     await this.restoreRetired(index, captured);
     let last = 0;
-    const visit = (event: AgentActivity, id: number, offset: number, bytes: number) => {
+    const visit = (event: AgentActivity, id: number, offset: number, line: Buffer) => {
       if (event.sequence <= last) throw new Error("ACTIVITY_JOURNAL_CONFLICT");
       last = event.sequence;
       if (last <= this.through) return;
-      const record = index.add(event, id, offset, bytes);
+      const record = index.add(event, id, offset, line);
       if (record) captured(record);
       this.sequence = last;
     };
@@ -156,10 +183,6 @@ export class ActivityJournal {
     const data = await this.scan(this.active, true, visit);
     this.length = data.bytes;
     this.activeHash = data.digest;
-    if (this.sequence < this.state.sequence && this.through < this.state.sequence && !this.state.migrating) {
-      throw new Error("ACTIVITY_JOURNAL_TRUNCATED");
-    }
-    this.sequence = Math.max(this.sequence, this.state.sequence);
     if (this.state.torn) await this.save({ ...this.state, torn: undefined });
     await this.checkManifest();
     await syncPrivateFile(this.path(this.active));
@@ -169,19 +192,21 @@ export class ActivityJournal {
   /** For a large v1 file, stage bounded chunks under their first sequence. Resume by validating
    * existing chunks. Only the atomic manifest rename switches readers off the original. */
   private async scan(id: number, active: boolean,
-    visit: (event: AgentActivity, id: number, offset: number, bytes: number) => void) {
+    visit: (event: AgentActivity, id: number, offset: number, line: Buffer) => void) {
     const path = this.path(id), before = await stamp(path);
     const file = await open(path, active ? "r+" : "r");
     const migrate = active && this.state.migrating;
+    const target = this.state.migrationTarget ?? this.target;
+    const original = migrate ? sha() : undefined;
     let bytes = 0, last = 0, start = id, digest = sha(), torn: Buffer | undefined;
     const staged: Segment[] = [], parts: Buffer[] = [];
     const stage = async () => {
       const chunk = this.path(start), expected = checksum(digest);
-      const existing = await readFile(chunk).catch(e => { if (!missing(e)) throw e; });
-      if (!existing || sha().update(existing).digest("hex") !== expected) {
+      const existing = await stat(chunk).catch(e => { if (!missing(e)) throw e; });
+      if (!existing) {
         await writeAtomicPrivateFile(chunk, Buffer.concat(parts).toString("utf8"));
       }
-      this.stamps.set(start, await stamp(chunk));
+      this.stamps.set(start, await verifyFile(chunk, bytes, expected, "ACTIVITY_SEGMENT_CONFLICT"));
       staged.push({ id: start, last, bytes, hash: expected });
       parts.length = 0;
     };
@@ -189,47 +214,67 @@ export class ActivityJournal {
       const size = (await file.stat()).size;
       for await (const line of lines(file, size)) {
         if (line.at(-1) !== 10) { torn = line; break; }
+        original?.update(line);
         if (line.length === 1) {
           if (!migrate) { digest.update(line); bytes++; }
           continue;
         }
+        if (!isUtf8(line)) throw new Error("ACTIVITY_INVALID_UTF8");
         const event = AgentActivitySchema.parse(JSON.parse(line.toString("utf8")));
-        if (migrate && bytes && bytes + line.length > this.target) {
+        if (migrate && bytes && bytes + line.length > target) {
           await stage(); digest = sha(); bytes = 0;
         }
         if (migrate) {
           if (!bytes) start = event.sequence;
           parts.push(line);
         } else if (!last && id && event.sequence !== id) throw new Error("ACTIVITY_SEGMENT_CONFLICT");
-        visit(event, start, bytes, line.length);
+        visit(event, start, bytes, line);
         digest.update(line); bytes += line.length; last = event.sequence;
       }
       if (before !== await stamp(path)) throw new Error("ACTIVITY_JOURNAL_CHANGED");
+      // Check the legacy high water before a switch or even a torn-tail repair can
+      // replace the durable checkpoint. The retirement cursor already seeds sequence.
+      if (active && this.sequence < this.state.sequence) throw new Error("ACTIVITY_JOURNAL_TRUNCATED");
+      // Fully retired tails are always rotated out by publish, never left active.
+      if (active && (last ? last <= this.through : id && id !== this.sequence + 1)) {
+        throw new Error("ACTIVITY_MANIFEST_CONFLICT");
+      }
       if (torn) {
         if (!active) throw new Error("ACTIVITY_SEGMENT_CONFLICT");
-        await this.preserveTail(file, size - torn.length, torn);
+        await this.preserveTail(file, size - torn.length, torn, before);
       }
       if (migrate && bytes) {
         const verified = torn ? await stamp(path) : before;
         await stage();
+        for (const chunk of staged) await this.check(chunk.id);
+        const migrated = { id, last, bytes: size - (torn?.length ?? 0), hash: checksum(original!), copyHash: segmentHash(staged) };
         staged.pop();
         if (verified !== await stamp(path)) throw new Error("ACTIVITY_JOURNAL_CHANGED");
-        await this.save({ ...this.state, migrating: false, active: start, sealed: staged, sequence: this.sequence });
+        await this.save({ ...this.state, migrating: false, active: start, sealed: staged, sequence: this.sequence, migrated });
       } else {
-        this.stamps.set(id, await stamp(path));
-        if (migrate) await this.save({ ...this.state, migrating: false });
+        this.stamps.set(id, torn ? await stamp(path) : before);
+        if (migrate) await this.save({ ...this.state, migrating: false, migrationTarget: undefined });
       }
       return { bytes, digest };
     } finally { await file.close(); }
   }
 
-  private async preserveTail(file: FileHandle, offset: number, tail: Buffer): Promise<void> {
-    const marker = `${this.active}-${offset}-${sha().update(tail).digest("hex")}`;
+  private async preserveTail(file: FileHandle, offset: number, tail: Buffer, before: string): Promise<void> {
+    const hash = sha().update(tail).digest("hex");
+    const marker = `${this.active}-${offset}-${hash}`;
     const evidence = join(this.directory, `activity-torn-tail-${marker}.bin`);
     if (this.state.torn !== marker) {
-      const saved = await open(evidence, "w", 0o600);
-      try { await saved.writeFile(tail); await saved.sync(); } finally { await saved.close(); }
+      const saved = await open(evidence, "wx", 0o600).catch(e => { if (e.code !== "EEXIST") throw e; });
+      if (saved) {
+        try { await saved.writeFile(tail); await saved.sync(); } finally { await saved.close(); }
+        await syncDirectory(this.directory);
+      }
       await this.save({ ...this.state, dropped: this.dropped + 1, torn: marker });
+    }
+    await verifyFile(evidence, tail.length, hash, "ACTIVITY_TORN_EVIDENCE_CONFLICT");
+    if (before !== identity(await file.stat({ bigint: true })) || before !== await stamp(this.path(this.active))) {
+      await this.save({ ...this.state, torn: undefined, dropped: this.dropped - 1 });
+      throw new Error("ACTIVITY_JOURNAL_CHANGED");
     }
     await file.truncate(offset); await file.sync();
     await this.save({ ...this.state, torn: undefined });
@@ -242,6 +287,7 @@ export class ActivityJournal {
       return;
     }
     try {
+      const before = await file.stat({ bigint: true });
       const buffer = Buffer.alloc(64 * 1024);
       for (let offset = 0; offset < this.state.retiredBytes;) {
         const length = Math.min(buffer.length, this.state.retiredBytes - offset);
@@ -257,24 +303,52 @@ export class ActivityJournal {
       }
       if (checksum(this.retiredHash) !== this.state.retiredHash) throw new Error("ACTIVITY_RETIREMENT_CONFLICT");
       // A crash before publishing a tombstone may leave an uncommitted suffix.
-      if ((await file.stat()).size > this.state.retiredBytes) {
+      if (identity(before) !== await stamp(this.retiredPath)) throw new Error("ACTIVITY_RETIREMENT_CONFLICT");
+      if (Number(before.size) > this.state.retiredBytes) {
+        await this.checkManifest();
         await file.truncate(this.state.retiredBytes); await file.sync();
       }
       this.retiredStamp = await stamp(this.retiredPath);
     } finally { await file.close(); }
   }
 
-  private async cleanup(): Promise<void> {
+  /** File IDs say nothing about the last sequence, especially for the v1 file (ID zero).
+   * Only the manifest transaction retiring or replacing those exact bytes permits unlink. */
+  private async cleanup(published = false): Promise<void> {
     const live = new Set([this.active, ...this.sealed.map(s => s.id)]);
-    for (const name of await readdir(this.directory)) {
+    const pending = new Map<number, Segment>();
+    for (const s of this.state.reclaim ?? []) {
+      if (s.last > this.through || live.has(s.id)) throw new Error("ACTIVITY_MANIFEST_CONFLICT");
+      pending.set(s.id, s);
+    }
+    const source = this.state.migrated;
+    if (source) {
+      if (source.id || live.has(0) || source.last !== this.state.sequence) throw new Error("ACTIVITY_MANIFEST_CONFLICT");
+      // The final staged chunk becomes mutable only after the source has been reclaimed.
+      // Include it in the copy proof even across a crash just after manifest rename.
+      const active = { id: this.active, last: this.sequence, bytes: this.length, hash: checksum(this.activeHash) };
+      if (source.copyHash !== segmentHash([...this.sealed, active])) throw new Error("ACTIVITY_SEGMENT_CONFLICT");
+      pending.set(0, source);
+    }
+    const names = published ? [...pending.keys()].map(id => basename(this.path(id))) : await readdir(this.directory);
+    const verified = new Map<string, string>();
+    for (const name of names) {
       const id = name === "activity.jsonl" ? 0 : /^activity-segment-([1-9]\d*)\.jsonl$/.exec(name)?.[1];
       if (id === undefined || live.has(Number(id))) continue;
-      if (Number(id) > this.through && (await stat(join(this.directory, name))).size > 0) {
-        throw new Error("ACTIVITY_UNEXPECTED_SEGMENT");
-      }
-      await unlink(join(this.directory, name));
+      const path = join(this.directory, name), proof = pending.get(Number(id));
+      const info = await stat(path, { bigint: true });
+      if (!proof && info.size) throw new Error("ACTIVITY_UNEXPECTED_SEGMENT");
+      verified.set(path, proof ? await verifyFile(path, proof.bytes, proof.hash, "ACTIVITY_UNEXPECTED_SEGMENT") : identity(info));
     }
+    if (source) await this.verify();
+    else await this.checkManifest();
+    for (const [path, before] of verified) {
+      if (before !== await stamp(path)) throw new Error("ACTIVITY_JOURNAL_CHANGED");
+      await unlink(path);
+    }
+    for (const id of pending.keys()) this.stamps.delete(id);
     await syncDirectory(this.directory);
+    if (pending.size) await this.save({ ...this.state, reclaim: undefined, migrated: undefined, migrationTarget: undefined });
   }
 
   /** Publish keys and the exact dropped count in the same commit as the prefix cursor.
@@ -286,7 +360,12 @@ export class ActivityJournal {
     if (rotate) {
       sealed.push({ id: active, last: this.sequence, bytes: this.length, hash: checksum(this.activeHash) });
       active = this.sequence + 1;
-      await writeAtomicPrivateFile(this.path(active), "");
+      const next = await open(this.path(active), "wx", 0o600).catch(error => {
+        if (error.code === "EEXIST") throw new Error("ACTIVITY_UNEXPECTED_SEGMENT");
+        throw error;
+      });
+      try { await next.sync(); } finally { await next.close(); }
+      await syncDirectory(this.directory);
       this.stamps.set(active, await stamp(this.path(active)));
     }
     const obsolete = sealed.filter(s => s.last <= through);
@@ -311,14 +390,11 @@ export class ActivityJournal {
         this.retiredStamp = await stamp(this.retiredPath);
       }
     } finally { await ledger?.close(); }
-    await this.save({ ...this.state, sequence: this.sequence, dropped, through, active,
+    if (rotate || through > (this.sealed.at(-1)?.last ?? this.through)) await this.verifyActive();
+    await this.save({ ...this.state, sequence: this.sequence, dropped, through, active, reclaim: obsolete.length ? obsolete : undefined,
       sealed: sealed.filter(s => s.last > through), retiredBytes, retiredHash: checksum(this.retiredHash) });
     if (rotate) { this.length = 0; this.activeHash = sha(); }
-    for (const segment of obsolete) {
-      await unlink(this.path(segment.id));
-      this.stamps.delete(segment.id);
-    }
-    if (obsolete.length) await syncDirectory(this.directory);
+    if (obsolete.length) await this.cleanup(true);
   }
 
   async append(line: Buffer): Promise<void> {
@@ -369,6 +445,7 @@ export class ActivityJournal {
         const buffer = Buffer.alloc(location.bytes);
         const { bytesRead } = await file.read(buffer, 0, buffer.length, location.offset);
         if (bytesRead !== buffer.length) throw new Error("ACTIVITY_JOURNAL_TRUNCATED");
+        if (!sha().update(buffer).digest().equals(location.frameHash)) throw new Error("ACTIVITY_JOURNAL_CHANGED");
         const event = AgentActivitySchema.parse(JSON.parse(buffer.toString("utf8")));
         if (event.sequence !== location.sequence) throw new Error("ACTIVITY_INDEX_CONFLICT");
         events.push(event);
