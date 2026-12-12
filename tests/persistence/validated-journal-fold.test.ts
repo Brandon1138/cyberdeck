@@ -137,9 +137,11 @@ it("never folds past a torn boundary or publishes partial state after invalid in
 
 it("aborts atomic tail repair if validated input changed before rewrite", async () => {
   const { path, journal } = await fixture("1\n2");
-  await journal.read();
+  const { snapshot } = await journal.readSnapshot(() => undefined);
+  expect(snapshot.committedBytes).toBe(2);
+  expect(Object.isFrozen(snapshot)).toBe(true);
   await appendFile(path, "\n");
-  await expect(journal.repairTail()).rejects.toThrow("Journal changed");
+  await expect(journal.repairTail(snapshot)).rejects.toThrow("Journal changed");
   expect(await readFile(path, "utf8")).toBe("1\n2\n");
   expect(await journal.read()).toEqual([1, 2]);
 });

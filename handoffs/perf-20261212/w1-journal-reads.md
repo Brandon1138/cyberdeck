@@ -25,7 +25,7 @@ Initial targeted tests passed 20/20 (unchanged validated journal, coordination c
 ## Store conversions
 
 - Converted instructions, Fleet preferences, resident records and ordinary bindings to streaming folds. Instruction indexes maintain original/effective target membership, unsettled state and first-seen order. Preferences select the requested field. Binding lookups select by key or session, clone a list only when requested, and share validation with Strigoi collision checks. Existing collision, revocation and legacy-resident behavior remains covered by orchestrator-store tests.
-- Two supporting edits outside the initial list, both in persistence. Converted only the binding projection in binding-authority.ts to avoid two separate parsers. Queue and identity derivation untouched. Extracted a string-or-stream writer in atomic-private-file.ts so rare resident tail repairs can reuse existing private temp, fsync, rename, directory fsync and cleanup. Quarantine still stores exact base64 bytes. A changed input aborts repair. No work on W2–W6 files.
+- Two supporting edits outside the initial list, both in persistence. Converted only the binding projection in binding-authority.ts to avoid two separate parsers. Queue and identity derivation untouched. Extracted a string-or-stream writer in atomic-private-file.ts so rare resident tail repairs can reuse existing private temp, fsync, rename, directory fsync and cleanup. Quarantine still stores exact base64 bytes. Repair aborts on detected changes. Independent writers can still race the final check and rename. No work on W2–W6 files.
 - Typecheck clean. Seven store/relevance files 101/101 passed. Separate new fold suite 10/10 passed. Includes 36 records with exactly 36 line visits despite intervening reads, replacement, same-inode edits before and during writeFile, intervening growth, shrink, deletion, timestamp drift, torn boundary, failed fold, failed sync/close, changed repair input. No EPERM.
 - First post-change medians (same fixture order and counts as baseline) preference write + read **20.230 ms**, instruction put + get **91.567 ms**, warm event **0.012 / 0.011 ms**, coordination write + event **32.328 / 27.797 ms**. Small-journal write + event was slower in this sample. Isolating event time from variable fsync cost below.
 
@@ -106,4 +106,76 @@ $ git log --oneline -5
 e8159df Offer Cursor orchestrator models from the installed agent listing.
 6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
 1f65dbf Keep Cursor activity and readiness logic within architecture limits
+```
+
+## Fix round 1
+
+Started on `perf/w1-journal-reads` at `21d76534d239bfe74273cdf4b83d579dd15aec4c`. Read both briefs, review, prior handoff, CLAUDE.md and standing constraints in BUGS.md. Baseline direct Node 24.18.0 typecheck passed. Preserving pre-existing untracked briefs, review and tests/review-scratch/ (reviewer's reproductions). Leave changes unstaged for orchestrator. Progress recorded here because CLI event submission uses the live broker socket forbidden by BRIEF.md. No MCP calls.
+
+Three reviewer probes to reproduce before production edits. Require immediate capture after ambiguous publication, a revision conflict on reentrant refresh during quarantine, and preservation of the competing commit during temporary file sync.
+
+**Regression run before any production edits**. Four cases failed as expected on 21d7653. Both captures had empty archives despite durable ownership. Both competing mutations incorrectly resolved with revision 2.
+
+1. **Major | ambiguous coordination publication.** `captures a waiting turn after coordination close rejects a synced registration` and `captures a later turn after coordination close rejects a synced registration` each exercise a real append, fsync and close followed by EIO. The settled promise marks live evidence uncertain before releasing readers. Affected waiters and future lookups use the existing validated disk selector until service recovery. Registration still rejects, and no rejected mutation enters the service map. Separate unwritten failure test keeps the successful shared-session and transfer tests on the live path. Relevance suite **9/9 passed**, including both regression cases and zero coordination reads in healthy 0/32 MiB fixtures. After failure, durable reads cost more for the remaining lifetime of that service.
+
+2. **Major | stale CAS during quarantine.** `rechecks the resident revision when a reentrant read refreshes the tail during quarantine`. Selection binds the torn bytes to the validated file version and committed byte boundary. Prefix streaming uses those values regardless of a later cache refresh. On a detected change, restart the full mutation check under binding authority (three attempts maximum). With this change alone, the reentry test and ten fold cases passed and only the temp-sync test still failed. Revision conflict preserved both the competing committed row and its new unquarantined suffix. Warm and reopened reads agree.
+3. **Minor | repair installation window.** `preserves a resident commit synced during repair temp sync`. Added an optional check after temp fsync and close immediately before atomic rename. Revalidation uses the original version. Mismatch discards the pending file, and CAS rechecks the revision. Both cases verify original quarantine bytes, exact file contents, and no pending file. Fold, resident store and repair suites **23/23 passed**. Corrected the broad claim above. Last stat and rename are separate operations. Preventing an independent writer from changing the source in that gap requires shared exclusion or atomic conditional replacement. Host-owned, cooperating writers still use binding authority.
+
+**Follow-up inspection**. Both `rechecks the selected revision at append open (torn tail: true/false)` cases initially resolved a stale CAS after a second valid row was synced while opening our append descriptor. Also, structuredClone removed the initial repair token freeze. All three checks failed before the follow-up change. A separate frozen snapshot now travels alongside the cloned selection. Reentrant refresh cannot substitute its token. Successful repair restarts validation on the new inode. Resident append checks opened descriptor, byte boundary and current path against the selected snapshot. Any mismatch before write retries the mutation. No retry on ambiguous I/O. External writers can still race the final stat and write system calls. Both journal suites plus both resident suites **32/32 passed**. Direct typecheck exited 0.
+
+Performance check on disposable fixtures, Node 24.18.0, same two benchmark programs as W1. Fresh 188968a versus repaired W1 medians in ms. Full-store event after fsync (11 events, excluding write) at 16 KiB **10.021 vs 2.571**, at 32 MiB **291.705 vs 2.353**. Warm events (25) **9.402 vs 2.046** and **4.296 vs 2.121**. Preferences (20 writes with reads, 20,000 rows) **36.128 vs 10.520**. Instructions (10 puts with gets, 64,944,000 bytes) **152.386 vs 69.270**. Performance wins survive these fixes. Fixture timings include host load.
+
+**Source journal review**. Three additional deterministic regressions reproduced before source archive changes, **3 failed**, then **3 passed**. No change to archive format, ownership, retention or coordination checkpoints.
+
+- `detects an initialized empty journal disappearing at open` previously returned an empty list. Require a present file in the actual validated snapshot. An initialized missing body now reports STRIGOI_MISSING_PIN_INDEX.
+- `does not append a stale source link after a competing link lands during open` previously appended an invalid link behind the competing valid row. Guard append with the snapshot associated with the selected chain head. Interference now rejects before writing and both valid links remain readable.
+- `refuses to publish a source head if the journal changes during head sync` previously acknowledged a lost event. Bind the head to the checked journal snapshot, then recheck it after temporary head sync and close. A mismatch rejects and leaves the prior head readable. Only count and sha256 go to disk. The same final stat/rename limitation applies here. Initial creation also checks for an intervening journal before replacing the absent body.
+
+**Restoration compatibility**. First broad run **246 passed, 1 failed across 25 files**. `isolates journal-missing archive state introduced after startup and recaptures after explicit repair` exposed a permission repair that changes ctime on append open. Reproduced separately with `revalidates a restored source journal after append open repairs its permissions` using mode 0644. The source journal now retries a pre-write mismatch once after fully revalidating the same chain count and digest. A changed chain still rejects without writing. Restored file returns to mode 0600. Both restore cases and the three source probes **5/5 passed**. Typecheck passed again.
+
+### Final verification
+
+- Self-review from 20:02 to 20:10 EET covered publication ordering, resident CAS, source-body selection, source appends and head installation. Ran the final nine race tests against a disposable 21d7653 source tree with only test changes applied, then against this worktree. **9 failed on original, 9 passed on final**. Permission restoration and pre-I/O rejection have separate coverage.
+- Final direct `tsc -p tsconfig.json --noEmit` exited 0 on Node 24.18.0. Standalone architecture **14 passed, 1 failed**. Dependency rules pass. Only inherited failure is `src/client/fleet/picker-orchestrator.ts: 587 lines exceeds 500` in W4 scope. W1 worker-coordination.ts remains 2,806/2,807. Every other changed file is below 500 lines. No baseline edits.
+- Both architecture suites **15/15 passed** in a disposable copy using final W1 source plus the committed W4 Fleet files from `b77b9fad2c2ed3113beaf4b102b72e9550a67578` (picker 475 lines). Sorted TypeScript source SHA-256 manifest digest `21bd595b77374f8538b07fb294675d5fe89cfe1d00833960845f9756a35f37d2`. No W4 changes in this worktree.
+- Repeated the same benchmarks after the source archive changes. **Final 32 MiB post-append event median 1.823 ms vs 293.680 ms on 188968a**. 16 KiB post-append 2.627 vs 9.773 ms. Warm 16 KiB 2.406 vs 11.375 ms and 32 MiB 1.976 vs 9.879 ms. Preferences 14.038 vs 36.880 ms. Instructions 74.312 vs 126.881 ms. Measurements use disposable fixtures only. Healthy ownership stays in memory. Dirty incremental reads still hash all bytes.
+- Temporary code/test patch at `/private/tmp/w1-repair.Ai9MdKGe/fix-round-1.patch`, SHA-256 `b2f54e944460d75858731a5e4553135b18d401e0f06dde792d6f6c2be2466151`. Forward apply check against 21d7653 and reverse check in W1 passed with whitespace errors disallowed. Includes the new `tests/persistence/strigoi-tail-repair.test.ts`. Worktree also includes this handoff. Leave reviewer scratch fixtures and untracked briefs/review out of the host commit. Scratch probes assert pre-fix behavior.
+- Final targeted run **248 passed, 0 failed across 25 files** (113.45 s), including the unchanged external-edit suite, 1,024 captures with exactly 1,024 parsed links, large coordination journal, ownership, stores, and session compatibility. No socket EPERM failures in the targeted runs. Full host suite and live broker measurements remain outside this worker run. No staging, commit or push.
+
+```sh
+cd /Users/brandon/code/personal/cd-perf-w1-journal-reads
+export PATH="/Users/brandon/.local/share/mise/installs/node/24.18.0/bin:$PATH"
+/Users/brandon/code/personal/cyberdeck/node_modules/.bin/tsc -p tsconfig.json --noEmit
+/Users/brandon/code/personal/cyberdeck/node_modules/.bin/vitest run --configLoader native --no-cache --testTimeout=60000 --maxWorkers=2 tests/persistence/{validated-journal,validated-journal-fold,journal-store-selections,worker-coordination-*,session-store,strigoi-*,instruction-store,instruction-target-index,fleet-preference-store,orchestrator-store}.test.ts tests/broker/{worker-coordination,worker-budget-coordination,observed-worker-coordination,worker-event-channel}.test.ts
+/Users/brandon/code/personal/cyberdeck/node_modules/.bin/vitest run --configLoader native --no-cache --testTimeout=60000 --maxWorkers=2 tests/architecture/file-size.test.ts tests/architecture/dependency-rule.test.ts
+```
+
+### Fix round 1 git evidence
+
+```text
+$ git status --short
+ M handoffs/perf-20261212/w1-journal-reads.md
+ M src/broker/worker-coordination.ts
+ M src/persistence/atomic-private-file.ts
+ M src/persistence/strigoi-source-archive.ts
+ M src/persistence/strigoi-source-journal.ts
+ M src/persistence/strigoi-sources.ts
+ M src/persistence/strigoi-store.ts
+ M src/persistence/validated-journal.ts
+ M tests/persistence/strigoi-source-journal.test.ts
+ M tests/persistence/strigoi-sources-relevance.test.ts
+ M tests/persistence/validated-journal-fold.test.ts
+?? handoffs/perf-20261212/BRIEF.md
+?? handoffs/perf-20261212/FIX-BRIEF.md
+?? handoffs/perf-20261212/REVIEW-BRIEF.md
+?? handoffs/perf-20261212/review-w1-journal-reads.md
+?? tests/persistence/strigoi-tail-repair.test.ts
+?? tests/review-scratch/
+
+$ git log --oneline -5
+21d7653 perf(persistence): fold own journal appends and stop per-event coordination replays
+188968a WIP: journal read reductions and Strigoi evidence reads (operator's uncommitted work)
+46d3953 Derive worker wall-clock usage and persist only deadline transitions
+e8159df Offer Cursor orchestrator models from the installed agent listing.
+6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
 ```
