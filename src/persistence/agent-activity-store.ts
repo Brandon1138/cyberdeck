@@ -1,88 +1,204 @@
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
-import { ActivityDiskIndex } from "./activity-disk-index.js";
-import { recoverActivityJournal, readActivityLocation, readActivityLocations, copyActivitySuffix } from "./activity-journal.js";
-import { writeAtomicPrivateFile } from "./atomic-private-file.js";
-import { open, readFile, rename } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { ActivityDiskIndex, gapRecord, RETIRED_BYTES } from "./activity-disk-index.js";
+import { ActivityJournal, FRAME_LIMIT, type Retirement } from "./activity-journal.js";
+import { writeAtomicPrivateFile } from "./atomic-private-file.js";
 import { AgentActivitySchema, type ActivityInput, type AgentActivity } from "../domain/agent-activity.js";
 import type { AgentActivityPort } from "../orchestration/agent-activity-port.js";
-import { ensurePrivateDirectory, openPrivateAppendFile } from "./private-files.js";
+import type { ActivityWrite, ProjectionRecorder } from "../orchestration/activity-sink.js";
+import { ensurePrivateDirectory } from "./private-files.js";
 
 export interface ActivityRetention { maxBytes: number; maxAgeMs: number; now?: () => number }
-/** Host-only journal. Serialized writes and source dedup survive restart; no sink is involved. */
-export class AgentActivityStore implements AgentActivityPort {
-  private readonly index: ActivityDiskIndex;
+const projection = z.object({ prefix: z.string(), count: z.number().int().nonnegative(), hash: z.string() });
+
+/** Host-only recorder. All journal, index and projection operations share one serialization queue. */
+export class AgentActivityStore implements ProjectionRecorder {
+  private index!: ActivityDiskIndex;
+  private journal!: ActivityJournal;
   private readonly pins = new Set<string>();
-  private sequence = 0;
-  private bytes = 0;
   private dropped = 0;
-  private degraded = false;
+  private retained = 0;
   private poisoned = false;
   private tail: Promise<void> = Promise.resolve();
-  private constructor(private readonly directory: string, private readonly retention: ActivityRetention) { this.index = new ActivityDiskIndex(join(directory, "activity-index.sqlite")); }
+  private captureHash = createHash("sha256");
+  private captures = 0;
+  private prefix: string | undefined;
+  private get projectionPath(): string { return join(this.directory, "activity-projection.json"); }
+  private constructor(private readonly directory: string, private readonly retention: ActivityRetention) {}
   static async open(directory: string, retention: ActivityRetention = { maxBytes: 2 * 1024 ** 3, maxAgeMs: 30 * 86400000 }): Promise<AgentActivityStore> {
-    if (!Number.isSafeInteger(retention.maxBytes) || retention.maxBytes < 1024 || !Number.isFinite(retention.maxAgeMs) || retention.maxAgeMs < 1) throw new Error("ACTIVITY_RETENTION_INVALID");
+    if (!Number.isSafeInteger(retention.maxBytes) || retention.maxBytes < 1024 || !Number.isFinite(retention.maxAgeMs) || retention.maxAgeMs < 1) {
+      throw new Error("ACTIVITY_RETENTION_INVALID");
+    }
     await ensurePrivateDirectory(directory);
     const store = new AgentActivityStore(directory, retention);
-    await store.load().catch((error) => { store.index.close(); throw error; });
-    try {
-      const checkpoint = z.object({ sequence: z.number().int().nonnegative(), dropped: z.number().int().nonnegative() }).parse(JSON.parse(await readFile(join(directory, "activity-health.json"), "utf8")));
-      store.sequence = Math.max(store.sequence, Number(checkpoint.sequence) || 0);
-      store.dropped += Number(checkpoint.dropped) || 0;
-      store.degraded ||= store.dropped > 0;
-    } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-    try {
-      const pins = z.array(z.uuid()).max(1024).parse(JSON.parse(await readFile(join(directory, "activity-pins.json"), "utf8")));
-      for (const run of pins) store.pins.add(run);
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") { store.index.close(); throw error; } }
-    if (store.degraded) await writeAtomicPrivateFile(join(directory, "activity-health.json"), JSON.stringify({ sequence: store.sequence, dropped: store.dropped }));
+    await store.load();
     return store;
   }
-  private get path(): string { return join(this.directory, "activity.jsonl"); }
-  /** Rebuild every in-memory and index fact from the journal alone; a torn tail is preserved and counted. */
   private async load(): Promise<void> {
-    this.index.reset(); this.sequence = 0;
-    // One transaction for the whole replay: per-row commits make startup grow to minutes on a
-    // journal this machine already has, and the broker is not listening until this returns.
-    const recovered = await this.index.bulk(() => recoverActivityJournal(this.directory, (event, offset, bytes) => {
-      if (event.sequence <= this.sequence) throw new Error("ACTIVITY_JOURNAL_CONFLICT");
-      this.index.add(event, offset, bytes); this.sequence = event.sequence;
-    }));
-    this.bytes = recovered.bytes;
-    if (recovered.torn) { this.degraded = true; this.dropped++; }
+    const index = new ActivityDiskIndex(join(this.directory, "activity-index.sqlite"));
+    const journal = new ActivityJournal(this.directory, this.retention.maxBytes);
+    try {
+      const pins = await readFile(join(this.directory, "activity-pins.json"), "utf8")
+        .catch((e: NodeJS.ErrnoException) => { if (e.code !== "ENOENT") throw e; return "[]"; });
+      const parsed = z.array(z.uuid()).max(1024).parse(JSON.parse(pins));
+      // The watermark is a hint. Recompute the capture chain through its boundary from retired
+      // proofs followed by retained frames. A replaced journal or stale hint forces reconciliation.
+      const saved = await readFile(this.projectionPath, "utf8")
+        .then(body => projection.parse(JSON.parse(body))).catch(() => undefined);
+      const digest = createHash("sha256");
+      let count = 0, prefix: string | undefined;
+      const validate = () => {
+        if (saved && count === saved.count && digest.copy().digest("hex") === saved.hash) prefix = saved.prefix;
+      };
+      validate();
+      index.begin();
+      await journal.load(index, record => { digest.update(record); count++; validate(); });
+      index.commit();
+      this.index?.close();
+      this.index = index; this.journal = journal; this.retained = index.count();
+      this.pins.clear();
+      for (const run of parsed) this.pins.add(run);
+      this.captureHash = digest; this.captures = count; this.prefix = prefix;
+      this.dropped = Math.max(this.dropped, journal.dropped);
+    } catch (error) {
+      index.rollback(); index.close(); throw error;
+    }
   }
-  /** After a failed write nothing about the file is trusted until the journal has been re-read.
-   * A recovered store carries the loss forward; one that cannot recover stays visibly unavailable. */
   private async recover(): Promise<void> {
-    const sequence = this.sequence, dropped = this.dropped;
-    await this.load();
-    this.sequence = Math.max(this.sequence, sequence); this.dropped = Math.max(this.dropped, dropped + 1); this.degraded = true;
-    await writeAtomicPrivateFile(join(this.directory, "activity-health.json"), JSON.stringify({ sequence: this.sequence, dropped: this.dropped }));
-    this.poisoned = false;
-  }
-  append(input: ActivityInput): Promise<AgentActivity> {
-    const operation = this.tail.then(async () => {
-      if (this.poisoned) await this.recover().catch(() => { throw new Error("ACTIVITY_STORE_UNCERTAIN"); });
-      const location = this.index.source(input.sourceKey);
-      const existing = location ? await readActivityLocation(this.path, location) : undefined;
-      if (existing !== undefined) {
-        if (existing.sourceKey !== input.sourceKey || existing.sessionId !== input.sessionId || existing.instructionId !== input.instructionId || existing.kind !== input.kind || existing.sourceHash !== input.sourceHash) throw new Error("ACTIVITY_ATTRIBUTION_CONFLICT");
-        return structuredClone(existing);
+    if (!this.poisoned) return;
+    try {
+      await this.load();
+      if (this.dropped > this.journal.dropped) {
+        await this.journal.publish(this.journal.through, this.dropped, false, []);
       }
-      const event = AgentActivitySchema.parse({ ...input, sequence: this.sequence + 1 });
-      const line = `${JSON.stringify(event)}\n`;
-      if (Buffer.byteLength(line) > 256 * 1024) throw new Error("ACTIVITY_FRAME_LIMIT");
-      await this.prune(Buffer.byteLength(line));
-      const handle = await openPrivateAppendFile(this.path);
-      try { await handle.writeFile(line); await handle.sync(); } catch (error) { this.poisoned = true; throw error; } finally { await handle.close(); }
-      try { this.index.add(event, this.bytes, Buffer.byteLength(line)); } catch (error) { this.poisoned = true; throw error; }
-      this.sequence = event.sequence; this.bytes += Buffer.byteLength(line);
-      return structuredClone(event);
-    });
-    this.tail = operation.then(() => {}, () => { this.degraded = true; this.dropped += 1; });
+      this.poisoned = false;
+    } catch { throw new Error("ACTIVITY_STORE_UNCERTAIN"); }
+  }
+  private serialize<T>(work: () => Promise<T>): Promise<T> {
+    const operation = this.tail.then(async () => { await this.recover(); return work(); });
+    this.tail = operation.then(() => {}, () => {});
     return operation;
   }
+  restoreProjection(): Promise<string | undefined> {
+    return this.serialize(async () => {
+      try { await this.journal.verify(); }
+      catch { this.poisoned = true; await this.recover(); }
+      return this.prefix;
+    });
+  }
+  saveProjection(prefix: string): Promise<void> {
+    return this.serialize(async () => {
+      if (prefix === this.prefix) return;
+      await this.journal.verify();
+      await writeAtomicPrivateFile(this.projectionPath, JSON.stringify({
+        prefix, count: this.captures, hash: this.captureHash.copy().digest("hex"),
+      }));
+      this.prefix = prefix;
+    });
+  }
+  async append(input: ActivityInput): Promise<AgentActivity> {
+    return (await this.capture(input, false)).event!;
+  }
+  capture(input: ActivityInput, skipExisting: boolean): Promise<ActivityWrite> {
+    return this.serialize(async () => {
+      try {
+        const location = this.index.source(input);
+        if (location) {
+          if (skipExisting && input.sourceKey.startsWith("coordination:")) return { inserted: false };
+          if (location === "retired") throw new Error("ACTIVITY_SOURCE_RETIRED");
+          const existing = (await this.journal.read([location]))[0]!;
+          if (existing.sourceKey !== input.sourceKey || existing.sessionId !== input.sessionId ||
+              existing.instructionId !== input.instructionId || existing.kind !== input.kind || existing.sourceHash !== input.sourceHash) {
+            throw new Error("ACTIVITY_ATTRIBUTION_CONFLICT");
+          }
+          return { inserted: false, event: existing };
+        }
+        const event = AgentActivitySchema.parse({ ...input, sequence: this.journal.sequence + 1 });
+        const line = Buffer.from(`${JSON.stringify(event)}\n`);
+        if (line.length > FRAME_LIMIT) throw new Error("ACTIVITY_FRAME_LIMIT");
+        await this.insert(event, line);
+        return { inserted: true, event };
+      } catch (error) {
+        this.dropped = Math.max(this.dropped, this.journal.dropped) + 1;
+        throw error;
+      }
+    });
+  }
+
+  /** Probe the actual page count in the same transaction that will install this location.
+   * Roll back and plan more space on a page split, before committing any prefix removal. */
+  private async insert(event: AgentActivity, line: Buffer): Promise<void> {
+    const journal = this.journal, index = this.index;
+    let reserve = index.bytes();
+    for (;;) {
+      const plan = this.plan(line.length, reserve);
+      let writing = false;
+      index.begin();
+      try {
+        if (plan.remove) index.prepareRetirement(plan.through);
+        const record = index.add(event, plan.rotate ? event.sequence : journal.active,
+          plan.rotate ? 0 : journal.length, line.length);
+        const size = index.bytes();
+        if (size + plan.bytes + line.length > this.retention.maxBytes) {
+          index.rollback();
+          reserve = size;
+          continue;
+        }
+        writing = true;
+        if (plan.remove || plan.rotate) {
+          await journal.publish(plan.through, this.dropped + plan.remove, plan.rotate, plan.remove ? index.records(plan.through) : []);
+          if (plan.remove) index.removePrefix(plan.through);
+          this.dropped = journal.dropped;
+        }
+        await journal.append(line);
+        index.commit();
+        this.retained += 1 - plan.remove;
+        if (record) { this.captureHash.update(record); this.captures++; }
+        return;
+      } catch (error) {
+        this.poisoned = writing;
+        index.rollback();
+        throw error;
+      }
+    }
+  }
+
+  /** Age expires an exact logical prefix. Physical space is returned only at a segment boundary.
+   * Do not pass a pin, or expire part of a live segment merely to obtain byte headroom. */
+  private plan(incoming: number, indexBytes: number): Retirement {
+    if (incoming > this.retention.maxBytes) throw new Error("ACTIVITY_EVENT_TOO_LARGE");
+    const journal = this.journal;
+    const cutoff = (this.retention.now?.() ?? Date.now()) - this.retention.maxAgeMs;
+    const cap = this.retention.maxBytes - incoming - indexBytes;
+    const plan = { through: journal.through, remove: 0, rotate: journal.needsRotation(incoming), bytes: journal.bytes };
+    if (plan.bytes <= cap && this.index.oldestObserved() >= cutoff) return plan;
+    let segment = 0;
+    for (;;) {
+      const page = this.index.oldest(plan.through, plan.remove ? 1000 : 2);
+      if (!page.length) break;
+      for (const location of page) {
+        if (this.pins.has(location.run) || (location.observed >= cutoff && plan.bytes <= cap)) {
+          if (plan.bytes > cap) throw new Error("ACTIVITY_PINNED_CAPACITY");
+          return plan;
+        }
+        plan.remove++; plan.through = location.sequence;
+        if (location.coordination) plan.bytes += RETIRED_BYTES;
+        const sealed = journal.sealed[segment];
+        if (sealed && sealed.last === location.sequence) {
+          plan.bytes -= sealed.bytes;
+          segment++;
+        } else if (location.sequence === journal.sequence) {
+          plan.bytes -= journal.length;
+          plan.rotate = true;
+        }
+      }
+    }
+    if (plan.bytes > cap) throw new Error("ACTIVITY_PINNED_CAPACITY");
+    return plan;
+  }
+
   async read(runId: string, afterSequence = 0, limit = 100): Promise<AgentActivity[]> {
     return this.readPage(() => this.index.page(runId, afterSequence, limit), afterSequence, limit);
   }
@@ -92,54 +208,35 @@ export class AgentActivityStore implements AgentActivityPort {
   private readPage(locations: () => ReturnType<ActivityDiskIndex["page"]>, afterSequence: number, limit: number): Promise<AgentActivity[]> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error("ACTIVITY_READ_LIMIT");
     if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) throw new Error("ACTIVITY_READ_CURSOR");
-    const operation = this.tail.then(() => readActivityLocations(this.path, locations()));
-    this.tail = operation.then(() => {}, () => {});
-    return operation;
+    return this.serialize(() => this.journal.read(locations()));
   }
-  health(): { degraded: boolean; dropped: number; retained: number; journalBytes: number; indexBytes: number; capBytes: number; pinned: number; uncertain: boolean } {
-    return { degraded: this.degraded, dropped: this.dropped, retained: this.index.count(), journalBytes: this.bytes, indexBytes: this.index.bytes(),
-      capBytes: this.retention.maxBytes, pinned: this.pins.size, uncertain: this.poisoned };
+  health() {
+    return { degraded: this.dropped > 0, dropped: this.dropped, retained: this.retained,
+      journalBytes: this.journal.bytes, indexBytes: this.index.bytes(), capBytes: this.retention.maxBytes,
+      pinned: this.pins.size, uncertain: this.poisoned };
   }
-  noteGap(): Promise<void> {
-    const operation = this.tail.then(async () => {
-      this.degraded = true; this.dropped++;
-      await writeAtomicPrivateFile(join(this.directory, "activity-health.json"), JSON.stringify({ sequence: this.sequence, dropped: this.dropped }));
+  noteGap(source?: string): Promise<void> {
+    return this.serialize(async () => {
+      const gap = source ? gapRecord(source) : undefined;
+      if (gap && this.index.hasGap(gap)) return;
+      let writing = false;
+      this.index.begin();
+      try {
+        if (gap) {
+          this.index.remember(gap);
+          if (this.index.bytes() + this.journal.bytes + gap.length > this.retention.maxBytes) {
+            throw new Error("ACTIVITY_PINNED_CAPACITY");
+          }
+        }
+        writing = true;
+        await this.journal.publish(this.journal.through, this.dropped + 1, false, gap ? [gap] : []);
+        this.index.commit();
+        this.dropped = this.journal.dropped;
+      } catch (error) { this.poisoned = writing; this.index.rollback(); throw error; }
     });
-    this.tail = operation.then(() => {}, () => {}); return operation;
-  }
-  private async prune(incoming: number): Promise<void> {
-    if (incoming > this.retention.maxBytes) throw new Error("ACTIVITY_EVENT_TOO_LARGE");
-    const cutoff = (this.retention.now?.() ?? Date.now()) - this.retention.maxAgeMs;
-    // The cap is disk under this directory: journal plus its index. Once over it, free a batch
-    // rather than one frame, so the index vacuum that follows runs per batch, not per append.
-    // The row this append adds can grow the index by up to a page per b-tree; reserve for it.
-    const indexBytes = this.index.bytes() + 2048, cap = this.retention.maxBytes - indexBytes;
-    const target = this.bytes + incoming > cap ? cap - Math.max(incoming, Math.floor(this.retention.maxBytes / 64)) : cap;
-    if (this.bytes + incoming <= cap && (this.index.oldestObserved() ?? Infinity) >= cutoff) return;
-    let remove = 0, removedBytes = 0, through = 0;
-    outer: for (;;) {
-      const page = this.index.oldest(through);
-      if (!page.length) break;
-      for (const location of page) {
-        if (this.pins.has(location.run)) break outer;
-        if (location.observed >= cutoff && this.bytes - removedBytes + incoming <= target) break outer;
-        removedBytes = location.offset + location.bytes; through = location.sequence; remove++;
-      }
-    }
-    if (this.bytes - removedBytes + incoming > cap) throw new Error("ACTIVITY_PINNED_CAPACITY");
-    if (!remove) return;
-    // Loss is durable before replacement. A crash may overreport it, never erase it.
-    await writeAtomicPrivateFile(join(this.directory, "activity-health.json"), JSON.stringify({ sequence: this.sequence, dropped: this.dropped + remove }));
-    const temporary = `${this.path}.${randomUUID()}.compact`;
-    await copyActivitySuffix(this.path, temporary, removedBytes);
-    this.poisoned = true;
-    await rename(temporary, this.path);
-    const parent = await open(this.directory, "r"); try { await parent.sync(); } finally { await parent.close(); }
-    try { this.index.removePrefix(through, removedBytes); } catch (error) { this.poisoned = true; throw error; }
-    this.bytes -= removedBytes; this.dropped += remove; this.degraded = true; this.poisoned = false;
   }
   pin(runId: string, pinned: boolean): Promise<void> {
-    const operation = this.tail.then(async () => {
+    return this.serialize(async () => {
       z.uuid().parse(runId);
       const next = new Set(this.pins);
       if (pinned) next.add(runId); else next.delete(runId);
@@ -147,7 +244,6 @@ export class AgentActivityStore implements AgentActivityPort {
       await writeAtomicPrivateFile(join(this.directory, "activity-pins.json"), JSON.stringify([...next]));
       this.pins.clear(); for (const run of next) this.pins.add(run);
     });
-    this.tail = operation.then(() => {}, () => {}); return operation;
   }
   async close(): Promise<void> { await this.tail; this.index.close(); }
 }
