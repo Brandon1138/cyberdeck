@@ -1,10 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { open, rename, rm, stat, statfs } from "node:fs/promises";
+import { open, rename, rm, stat, statfs, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { SessionRecordSchema, type SessionRecord } from "../domain/session.js";
-import { syncPrivateFile } from "./atomic-private-file.js";
 import { ensurePrivateDirectory, openPrivateAppendFile } from "./private-files.js";
 import { ValidatedJournal } from "./validated-journal.js";
 
@@ -51,24 +50,60 @@ function resolveField<T>(field: T | z.infer<typeof Reference>, previous?: Field<
   return previous;
 }
 
+// A chain checkpoint lets us verify the suffix beginning at a session's
+// latest row. Checking just that row would miss a later id edited to this id.
+function checkpoint(start: number, seed: string, body: string) {
+  return { start, seed, end: start + Buffer.byteLength(body),
+    hash: createHash("sha256").update(seed).update(body).digest("hex") };
+}
+type Checkpoint = ReturnType<typeof checkpoint>;
+interface Evidence { row: Checkpoint; instructions: Checkpoint; launch: Checkpoint }
+
+async function matches(file: FileHandle, from: Checkpoint, through = from): Promise<boolean> {
+  let position = Math.max(0, from.start - 1), seed = from.seed;
+  const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, through.end - position));
+  let hash = createHash("sha256").update(seed);
+  while (position < through.end) {
+    const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, through.end - position), position);
+    if (!bytesRead) return false;
+    let start = position < from.start ? 1 : 0;
+    if (start && buffer[0] !== 10) return false;
+    const bytes = buffer.subarray(0, bytesRead);
+    if (position + bytesRead === through.end && bytes[bytesRead - 1] !== 10) return false;
+    let newline: number;
+    while ((newline = bytes.indexOf(10, start)) !== -1) {
+      seed = hash.update(bytes.subarray(start, newline + 1)).digest("hex");
+      hash = createHash("sha256").update(seed);
+      start = newline + 1;
+    }
+    hash.update(bytes.subarray(start));
+    position += bytesRead;
+  }
+  return seed === through.hash;
+}
+
 interface Latest {
   record: RecordData;
+  evidence: Evidence;
   instructions: Field<RecordData["providerInstructions"]>;
   launch: Field<RecordData["launchRecord"]>;
 }
 
 interface Projection {
   records: RecordData[];
+  evidence: Map<string, Evidence>;
+  tail: Checkpoint | undefined;
   lines: number;
-  committedBytes: number;
 }
 
 async function projectCatalog(lines: AsyncIterable<string>): Promise<Projection> {
   const latest = new Map<string, Latest>();
-  let lineNumber = 0, committedBytes = 0;
+  let lineNumber = 0;
+  let tail: Checkpoint | undefined;
   for await (const line of lines) {
     lineNumber++;
-    committedBytes += Buffer.byteLength(line) + 1;
+    const point: Checkpoint = checkpoint(tail?.end ?? 0, tail?.hash ?? "", line + "\n");
+    tail = point;
     if (line.trim() === "") continue;
     try {
       const row = JSON.parse(line);
@@ -82,10 +117,15 @@ async function projectCatalog(lines: AsyncIterable<string>): Promise<Projection>
         const record: RecordData = { ...snapshot, providerInstructions: instructions.value, launchRecord: launch.value };
         if (record.providerInstructions === undefined) delete record.providerInstructions;
         if (record.launchRecord === undefined) delete record.launchRecord;
-        latest.set(snapshot.id, { record, instructions, launch });
+        latest.set(snapshot.id, { record, instructions, launch, evidence: {
+          row: point,
+          instructions: isReference(snapshot.providerInstructions) ? previous!.evidence.instructions : point,
+          launch: isReference(snapshot.launchRecord) ? previous!.evidence.launch : point,
+        } });
       } else {
         const { record } = Legacy.parse(row);
         latest.set(record.id, { record,
+          evidence: { row: point, instructions: point, launch: point },
           instructions: { value: record.providerInstructions }, launch: { value: record.launchRecord },
         });
       }
@@ -94,7 +134,8 @@ async function projectCatalog(lines: AsyncIterable<string>): Promise<Projection>
     }
   }
   const records = [...latest.values()].map(({ record }) => record);
-  return { records, lines: lineNumber, committedBytes };
+  const evidence = new Map([...latest].map(([id, value]) => [id, value.evidence]));
+  return { records, lines: lineNumber, evidence, tail };
 }
 
 type HeaderData = z.infer<typeof Header>;
@@ -119,6 +160,7 @@ function fingerprint(record: RecordData, hash = digest(record)) {
   };
 }
 type Fingerprint = ReturnType<typeof fingerprint>;
+type Mutation = { id: string; put?: { data: RecordData; entry: Fingerprint } };
 
 const version = (file: BigIntStats | undefined) => file &&
   `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
@@ -128,19 +170,20 @@ const inspect = (path: string) => stat(path, { bigint: true }).catch((error: Nod
 });
 
 class WriteIndex {
-  readonly entries = new Map<string, Fingerprint>();
+  readonly entries = new Map<string, Fingerprint & { evidence: Evidence; checkedAt?: number }>();
   liveBytes = 0;
   validated = true;
 
-  constructor(public file: BigIntStats | undefined, public committedBytes: number) {}
+  constructor(public file: BigIntStats | undefined, public tail: Checkpoint | undefined) {}
 
-  update(id: string, entry?: Fingerprint): void {
+  update(id: string, entry?: Fingerprint & { evidence: Evidence }): void {
     this.liveBytes += (entry?.bytes ?? 0) - (this.entries.get(id)?.bytes ?? 0);
     if (entry) this.entries.set(id, entry);
     else this.entries.delete(id);
   }
 
   get bytes(): number { return Number(this.file?.size ?? 0); }
+  get committedBytes(): number { return this.tail?.end ?? 0; }
 }
 
 export interface SessionStoreOptions {
@@ -155,6 +198,8 @@ export class SessionStore {
   private writeTail = Promise.resolve();
   private index: WriteIndex | undefined;
   private needsSync = false;
+  private syncedVersion: string | undefined;
+  private retryCompactionAt = 0;
 
   constructor(stateDirectory: string, private readonly options: SessionStoreOptions = {}) {
     this.path = join(stateDirectory, "sessions", "catalog.jsonl");
@@ -165,19 +210,22 @@ export class SessionStore {
     // Capture and normalize mutable caller input before waiting behind another write.
     const data = SessionRecordSchema.parse(record);
     await this.enqueue(async () => {
-      const index = await this.currentIndex();
+      const index = await this.indexForPut(data.id);
       const previous = index.entries.get(data.id);
       const hash = digest(data);
-      if (previous?.hash === hash) return;
+      if (previous?.hash === hash) {
+        if (this.syncedVersion !== version(index.file)) await this.syncExisting(index.file, data.id, hash);
+        return;
+      }
       const next = fingerprint(data, hash);
-      await this.append(index, encode(this.header(), data, previous, next), data.id, next);
+      await this.append(index, encode(this.header(), data, previous, next), { id: data.id, put: { data, entry: next } });
     });
   }
 
   async delete(sessionId: string): Promise<void> {
     const row = Deleted.parse({ schemaVersion: 2, recordType: "session.deleted", ...this.header(), sessionId });
     await this.enqueue(async () => {
-      await this.append(await this.currentIndex(), JSON.stringify(row) + "\n", sessionId);
+      await this.append(await this.currentIndex(), JSON.stringify(row) + "\n", { id: sessionId });
     });
   }
 
@@ -197,8 +245,11 @@ export class SessionStore {
   /** Startup can reclaim a high ratio even below the steady-state write floor. */
   compactIfNeeded(): Promise<void> {
     return this.enqueue(async () => {
-      const index = await this.currentIndex();
-      if (index.bytes > 4 * index.liveBytes) await this.compactCurrent();
+      const index = this.index ?? (await this.read()).index;
+      await this.assertVersion(index.file);
+      if (index.bytes > 4 * index.liveBytes && performance.now() >= this.retryCompactionAt) {
+        await this.tryCompact(index);
+      }
     });
   }
 
@@ -228,8 +279,10 @@ export class SessionStore {
     // A post-append stat cannot vouch for a concurrently edited prefix.
     // Always replace a writer-derived index after a validated replay.
     if (!this.index?.validated || version(this.index.file) !== version(file)) {
-      const index = new WriteIndex(file, projection.committedBytes);
-      for (const record of projection.records) index.update(record.id, fingerprint(record));
+      const index = new WriteIndex(file, projection.tail);
+      for (const record of projection.records) {
+        index.update(record.id, { ...fingerprint(record), evidence: projection.evidence.get(record.id)! });
+      }
       this.index = index;
     }
     return { ...projection, index: this.index };
@@ -239,16 +292,88 @@ export class SessionStore {
     if (version(expected) !== version(await inspect(this.path))) throw new Error("Session catalog changed");
   }
 
+  // Replay proves readability only. A complete row or a replacement inode can
+  // survive a failed sync in the page cache across a broker restart.
+  private async syncExisting(file: BigIntStats | undefined, id?: string, hash?: string): Promise<void> {
+    if (!file) throw new Error("Session catalog changed");
+    await ensurePrivateDirectory(dirname(this.path));
+    const handle = await open(this.path, "r");
+    try {
+      if (version(await handle.stat({ bigint: true })) !== version(file)) throw new Error("Session catalog changed");
+      if ((file.mode & 0o7777n) !== 0o600n) {
+        await handle.chmod(0o600);
+        file = await handle.stat({ bigint: true });
+        // chmod changes ctime. Revalidate before acknowledging the repaired version.
+        if (id && (await this.read()).index.entries.get(id)?.hash !== hash) throw new Error("Session catalog changed");
+      }
+      await handle.sync();
+      await this.syncDirectory();
+      await this.assertVersion(file);
+    } finally { await handle.close(); }
+    this.syncedVersion = version(file);
+  }
+
   private async currentIndex(): Promise<WriteIndex> {
     if (this.index && version(this.index.file) === version(await inspect(this.path))) return this.index;
     return (await this.read()).index;
   }
 
-  private async append(index: WriteIndex, body: string, id: string, entry?: Fingerprint): Promise<void> {
+  private async indexForPut(id: string): Promise<WriteIndex> {
+    const index = await this.currentIndex();
+    const entry = index.entries.get(id);
+    if (!entry || index.validated || entry.checkedAt === index.bytes) return index;
+    const file = await open(this.path, "r");
+    try {
+      if (version(await file.stat({ bigint: true })) !== version(index.file)) throw new Error("Session catalog changed");
+      const { row, instructions, launch } = entry.evidence;
+      const valid = await matches(file, row, index.tail) &&
+        (instructions === row || await matches(file, instructions)) &&
+        (launch === row || launch === instructions || await matches(file, launch));
+      await this.assertVersion(index.file);
+      if (valid) {
+        entry.checkedAt = index.bytes;
+        return index;
+      }
+    } finally { await file.close(); }
+    return (await this.read()).index;
+  }
+
+  // Publish a threshold-crossing mutation in the replacement itself. A failed
+  // pre-publication rewrite must never reject a mutation already on disk.
+  private async tryCompact(previous: WriteIndex, mutation?: Mutation): Promise<boolean> {
+    const { records, index } = await this.read();
+    if (version(previous.file) !== version(index.file)) throw new Error("Session catalog changed");
+    const live = new Map(records.map(record => [record.id, record]));
+    if (mutation?.put) live.set(mutation.id, mutation.put.data);
+    else if (mutation) live.delete(mutation.id);
+    try {
+      await this.rewrite([...live.values()], index);
+      return true;
+    } catch (error) {
+      const { code, syscall } = error as NodeJS.ErrnoException;
+      if ((code !== "ENOSPC" && code !== "EDQUOT") || syscall === "fsync" || this.needsSync) throw error;
+      // Only a resource failure with the original validated file still in place
+      // may defer maintenance. Offline and retention rewrites stay mandatory.
+      await this.assertVersion(index.file);
+      this.retryCompactionAt = performance.now() + 60_000;
+      console.warn(`Session catalog compaction deferred for 60s: ${String(error)}`);
+      return false;
+    }
+  }
+
+  private async append(index: WriteIndex, body: string, mutation: Mutation): Promise<void> {
+    const { id, put } = mutation;
+    const entry = put?.entry;
     const basedOn = index.entries.get(id)?.hash;
     // Never splice a new row onto an uncommitted crash tail.
     if (index.bytes !== index.committedBytes) {
       await this.compactCurrent();
+      index = await this.currentIndex();
+    }
+    const liveBytes = index.liveBytes - (index.entries.get(id)?.bytes ?? 0) + (entry?.bytes ?? 0);
+    if (index.bytes + Buffer.byteLength(body) > Math.max(4 * liveBytes, 64 * 1024 * 1024) &&
+        performance.now() >= this.retryCompactionAt) {
+      if (await this.tryCompact(index, mutation)) return;
       index = await this.currentIndex();
     }
     const handle = await openPrivateAppendFile(this.path);
@@ -265,18 +390,26 @@ export class SessionStore {
       }
       this.needsSync = true;
       await handle.writeFile(body, "utf8");
+      const written = await handle.stat({ bigint: true });
       await handle.sync();
       const after = await handle.stat({ bigint: true });
       if (after.size !== before.size + BigInt(Buffer.byteLength(body))) throw new Error("Session catalog changed during append");
+      if (!index.file || this.syncedVersion !== version(index.file)) await this.syncDirectory();
       await this.assertVersion(after);
-      if (!index.file) await this.syncDirectory();
+      this.syncedVersion = version(written);
+      if (version(written) !== version(after)) this.index = undefined;
       index.validated = false;
       index.file = after;
-      index.committedBytes = index.bytes;
-      index.update(id, entry);
+      const row = checkpoint(index.committedBytes, index.tail?.hash ?? "", body);
+      index.tail = row;
+      const prior = index.entries.get(id);
+      index.update(id, entry && { ...entry, evidence: {
+        row,
+        instructions: prior?.instructions && prior.instructions === entry.instructions ? prior.evidence.instructions : row,
+        launch: prior?.launch && prior.launch === entry.launch ? prior.evidence.launch : row,
+      } });
     } finally { await handle.close(); }
     this.needsSync = false;
-    if (index.bytes > Math.max(4 * index.liveBytes, 64 * 1024 * 1024)) await this.compactCurrent();
   }
 
   private async rewrite(records: readonly RecordData[], previous: WriteIndex) {
@@ -290,26 +423,33 @@ export class SessionStore {
       return header;
     });
     const { bavail, bsize } = await statfs(dirname(this.path), { bigint: true });
-    if (bavail * bsize < BigInt(bytes)) throw new Error(`Insufficient disk space for session catalog (${bytes} bytes required)`);
+    if (bavail * bsize < BigInt(bytes)) {
+      throw Object.assign(new Error(`Insufficient disk space for session catalog (${bytes} bytes required)`), { code: "ENOSPC" });
+    }
     const temporary = `${this.path}.compact-${randomUUID()}`;
     const handle = await open(temporary, "wx", 0o600);
     try {
-      try {
-        for (const [i, record] of records.entries()) {
-          await handle.writeFile(encode(headers[i]!, record), "utf8");
-        }
-        await handle.sync();
-      } finally { await handle.close(); }
+      for (const [i, record] of records.entries()) {
+        await handle.writeFile(encode(headers[i]!, record), "utf8");
+      }
+      const written = await handle.stat({ bigint: true });
+      await handle.sync();
       await this.assertVersion(previous.file);
       await rename(temporary, this.path);
       this.needsSync = true;
       await this.syncDirectory();
+      const published = await handle.stat({ bigint: true });
+      if (published.size !== written.size || published.mtimeNs !== written.mtimeNs) throw new Error("Session catalog changed");
+      await this.assertVersion(published);
+      this.syncedVersion = version(published);
       this.needsSync = false;
       // Never associate a cached digest with a path stat taken after rename.
       // Re-seed from the replacement inode on the next read or write.
       this.index = undefined;
       return { lines: records.length, bytes };
-    } finally { await rm(temporary, { force: true }); }
+    } finally {
+      try { await handle.close(); } finally { await rm(temporary, { force: true }); }
+    }
   }
 
   private async syncDirectory(): Promise<void> {
@@ -321,7 +461,7 @@ export class SessionStore {
     const operation = this.writeTail.then(async () => {
       // A failed sync can still leave visible bytes. Never acknowledge them via a dedup hit.
       if (this.needsSync) {
-        await syncPrivateFile(this.path);
+        await this.syncExisting(await inspect(this.path));
         this.needsSync = false;
       }
       return work();
