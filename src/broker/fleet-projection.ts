@@ -32,6 +32,44 @@ interface Stamps {
 }
 
 const VALIDATE_MS = 2_000;
+// One active validation plus a later action fence must fit inside the feed's 5 s RPC.
+const REFRESH_MS = 2_000;
+const MAX_READERS = 64;
+const MAX_SOURCE_RUNS = 2;
+
+// Keep unfinished siblings charged to the same run even when another read fails.
+function settledValue<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === "rejected") throw result.reason;
+  return result.value;
+}
+
+function projectionTimeout() {
+  return Object.assign(new Error("Fleet projection timed out"), { code: "CONTROL_PLANE_TIMEOUT" });
+}
+
+/** One publication permit per refresh. Expiry fences both late I/O and delayed timers. */
+class Refresh {
+  private readonly deadline = performance.now() + REFRESH_MS;
+  private expired = false;
+  started = false;
+  constructor(public resync: boolean) {}
+
+  check(): void {
+    if (this.expired || performance.now() >= this.deadline) throw projectionTimeout();
+  }
+
+  async wait(source: Promise<void>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([source, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(projectionTimeout()), Math.max(0, this.deadline - performance.now()));
+      })]);
+    } finally {
+      this.expired = true;
+      clearTimeout(timer);
+    }
+  }
+}
 
 // The production sources expose journal paths, but list-only ports need not. Stamps
 // are dirty hints only. Capture BEFORE reading so an intervening append cannot mark
@@ -79,7 +117,10 @@ export class FleetProjection {
   private readonly dirty = new Set<string>();
   private readonly subjects = new Set<string>();
   private validateAt = 0;
-  private pending: Promise<void> | undefined;
+  private pending: { run: Refresh; done: Promise<void> } | undefined;
+  private followUp: Promise<void> | undefined;
+  private readers = 0;
+  private sourceRuns = 0;
   private readonly observable: boolean;
   private stamps: Stamps | undefined;
   private observing = false;
@@ -114,53 +155,85 @@ export class FleetProjection {
   async read(baseVersion?: string, previous?: RetainedFleetProjection): Promise<{
     reply: FleetProjectionReply; retained: RetainedFleetProjection;
   }> {
-    // Include a validation on an explicit action resync, even when the previous generation
-    // was recent. Rename, reorder, retention and project edits need not emit a session event.
-    while (this.pending) await this.pending;
+    if (this.readers >= MAX_READERS) throw new Error("Too many pending Fleet readers");
     if (this.observable && !this.observing) this.observe();
-    this.pending = this.refresh(baseVersion === undefined || previous?.version !== baseVersion);
-    try { await this.pending; }
-    catch (error) {
-      // Staged metadata may have been read before a later source failed. Rebuild on retry.
-      this.validateAt = 0;
-      throw error;
-    } finally {
-      this.pending = undefined;
-    }
+    this.readers++;
+    try { await this.schedule(baseVersion === undefined || previous?.version !== baseVersion); }
+    finally { this.readers--; }
 
     const retained = this.current!;
     const { version, snapshot } = retained;
+    const validateInMs = Math.max(0, Math.ceil(this.validateAt - this.now()));
     if (previous !== undefined && previous.version === baseVersion) {
-      if (version === baseVersion) return { reply: { kind: "unchanged", version }, retained };
-      if (this.delta?.baseVersion === baseVersion) return { reply: this.delta, retained };
+      if (version === baseVersion) return { reply: { kind: "unchanged", version, validateInMs }, retained };
+      if (this.delta?.baseVersion === baseVersion) return { reply: { ...this.delta, validateInMs }, retained };
     }
-    return { reply: { kind: "full", version, snapshot }, retained };
+    return { reply: { kind: "full", version, snapshot, validateInMs }, retained };
   }
 
-  private async refresh(resync: boolean): Promise<void> {
-    if (!this.observable) return this.validate();
+  private schedule(resync: boolean): Promise<void> {
+    if (this.followUp) return this.followUp;
+    if (this.pending) {
+      const { run, done } = this.pending;
+      // Stamps are hints only. Until the first source read, a resync can promote this
+      // batch. Actions after that point need one new observation even on failure.
+      if (!resync || !run.started) {
+        run.resync ||= resync;
+        return done;
+      }
+      const start = () => {
+        this.followUp = undefined;
+        return this.schedule(true);
+      };
+      return this.followUp = done.then(start, start);
+    }
+    // Non-cancellable ports retain a slot until they actually settle. One spare
+    // allows a new observation to succeed past a single stalled source.
+    if (this.sourceRuns >= MAX_SOURCE_RUNS) return Promise.reject(new Error("Fleet projection sources busy"));
+    const run = new Refresh(resync);
+    this.sourceRuns++;
+    const source = this.refresh(run).finally(() => { this.sourceRuns--; });
+    const done = run.wait(source).catch(error => {
+      this.validateAt = 0;
+      throw error;
+    }).finally(() => { this.pending = undefined; });
+    this.pending = { run, done };
+    return done;
+  }
+
+  private async refresh(run: Refresh): Promise<void> {
+    if (!this.observable) {
+      run.started = true;
+      return this.validate(run);
+    }
     const { orchestratorBindings: bindings, fleetPreferences, fleetProjects, strigoi } = this.options;
-    const [bindingStamp, residentStamp, projectStamp] = await Promise.all([stamp(bindings),
-      stamp(bindings && "strigoi" in bindings ? bindings.strigoi : undefined), stamp(fleetPreferences)]);
-    if (resync || !this.current || !this.stamps || this.now() >= this.validateAt) {
-      await this.validate();
+    const [bindingStamp, residentStamp, projectStamp] = (await Promise.allSettled([stamp(bindings),
+      stamp(bindings && "strigoi" in bindings ? bindings.strigoi : undefined), stamp(fleetPreferences)])).map(settledValue);
+    run.check();
+    run.started = true;
+    if (run.resync || !this.current || !this.stamps || this.now() >= this.validateAt) {
+      await this.validate(run);
     } else {
       // Binding enumeration includes the active resident. Rebinding may remove one
       // owner's sigil and add another even when neither session record changed.
-      const residentChanged = residentStamp !== this.stamps.resident;
-      if (bindings && (residentChanged || bindingStamp !== this.stamps.bindings)) {
-        const owners = ownerViews(await bindings.list(), id => this.entries.has(id));
-        this.markChanges(this.metadata.owners, owners);
-        this.metadata.owners = owners;
+      // The resident store also checks ordinary bindings for session collisions.
+      const bindingsChanged = residentStamp !== this.stamps.resident || bindingStamp !== this.stamps.bindings;
+      const metadata = { ...this.metadata };
+      if (bindings && bindingsChanged) {
+        const rows = await bindings.list();
+        run.check();
+        metadata.owners = ownerViews(rows, id => this.entries.has(id));
       }
-      if (strigoi && (residentChanged || [...this.dirty].some(id => this.metadata.residents.get(id)?.canonical))) {
-        const residents = residentViews(await strigoi.inspect().catch(() => undefined));
-        this.markChanges(this.metadata.residents, residents);
-        this.metadata.residents = residents;
+      if (strigoi && (bindingsChanged || [...this.dirty].some(id => this.metadata.residents.get(id)?.canonical))) {
+        const resident = await strigoi.inspect().catch(() => undefined);
+        run.check();
+        metadata.residents = residentViews(resident);
       }
       const projects = fleetProjects && projectStamp !== this.stamps.projects
         ? await fleetProjects.list() : this.current.snapshot.projects;
-      if (!this.updateDirty(projects)) await this.validate();
+      run.check();
+      // A metadata await may have crossed the point where observers stop accumulating ids.
+      if (this.now() >= this.validateAt || !this.updateDirty(run, metadata, projects)) await this.validate(run);
     }
     this.stamps = { bindings: bindingStamp, resident: residentStamp, projects: projectStamp };
   }
@@ -169,6 +242,12 @@ export class FleetProjection {
     for (const id of new Set([...before.keys(), ...after.keys()])) {
       if (this.entries.has(id) && !isDeepStrictEqual(before.get(id), after.get(id))) this.dirty.add(id);
     }
+  }
+
+  private custody(includes: (id: string) => boolean): Metadata["coordination"] {
+    const subjects = (this.options.workerCoordination?.listSubjects() ?? [])
+      .filter(subject => includes(subject.resources.sessionId ?? ""));
+    return new Map(fleetWorkerCoordinationView(subjects).map(view => [view.sessionId, view]));
   }
 
   /** No async boundary between lifecycle, generation, runtime presence and provider truth. */
@@ -201,9 +280,11 @@ export class FleetProjection {
   }
 
   /** Return false when a structural change needs fresh membership, native edges or ownership. */
-  private updateDirty(projects: readonly string[] | undefined): boolean {
+  private updateDirty(run: Refresh, metadata: Metadata, projects: readonly string[] | undefined): boolean {
     const snapshot = this.current!.snapshot;
     const projectsChanged = !isDeepStrictEqual(projects, snapshot.projects);
+    if (metadata.owners !== this.metadata.owners) this.markChanges(this.metadata.owners, metadata.owners);
+    if (metadata.residents !== this.metadata.residents) this.markChanges(this.metadata.residents, metadata.residents);
     if (!this.dirty.size && !this.subjects.size && !projectsChanged) return true;
     const { registry, workerCoordination } = this.options;
     for (const id of this.subjects) {
@@ -214,8 +295,12 @@ export class FleetProjection {
       const old = this.metadata.coordination.get(id);
       if (!view || old && old.subjectId !== id) return false;
       if (isDeepStrictEqual(old, view)) continue;
-      this.metadata.coordination.set(id, view);
-      this.dirty.add(id);
+      // An entire handoff can be installed before its observer runs. A single-id read
+      // can prove a no-op, but never supply a row for a partial ownership update.
+      const coordination = this.custody(key => this.entries.has(key) && !this.entries.get(key)?.thread.nativeAgent);
+      this.markChanges(this.metadata.coordination, coordination);
+      metadata.coordination = coordination;
+      break;
     }
     const updates: Entry[] = [];
     for (const id of this.dirty) {
@@ -228,9 +313,11 @@ export class FleetProjection {
         throw error;
       }
       if (!record || record.generation !== old.thread.record.generation) return false;
-      const entry = this.entry(this.managed(record, this.metadata), old.index);
+      const entry = this.entry(this.managed(record, metadata), old.index);
       if (entry !== old) updates.push(entry);
     }
+    run.check();
+    this.metadata = metadata;
     this.dirty.clear();
     this.subjects.clear();
     if (!updates.length && !projectsChanged) return true;
@@ -250,17 +337,22 @@ export class FleetProjection {
    * are checked independently of session activity. Collect asynchronous data first, then take
    * a coherent registry observation and reject native edges whose root generation moved.
    */
-  private async validate(): Promise<void> {
-    const { registry, orchestratorBindings, fleetProjects, nativeAgents, strigoi, workerCoordination } = this.options;
-    const [bindings, projects] = await Promise.all([orchestratorBindings?.list() ?? [], fleetProjects?.list()]);
+  private async validate(run: Refresh): Promise<void> {
+    const { registry, orchestratorBindings, fleetProjects, nativeAgents, strigoi } = this.options;
+    const [bindingRead, projectRead] = await Promise.allSettled([orchestratorBindings?.list() ?? [], fleetProjects?.list()]);
+    run.check();
+    const bindings = settledValue(bindingRead), projects = settledValue(projectRead);
     const native = await nativeAgents?.list(registry.list()) ?? [];
+    run.check();
+    const notice = nativeAgents?.notice;
     const resident = await strigoi?.inspect().catch(() => undefined);
+    run.check();
     const sessions = registry.list();
     const records = new Map(sessions.map(record => [record.id, record]));
-    const subjects = (workerCoordination?.listSubjects() ?? []).filter(subject => records.has(subject.resources.sessionId ?? ""));
+    const checkedAt = this.now();
     const metadata: Metadata = {
       owners: ownerViews(bindings, id => records.has(id)),
-      coordination: new Map(fleetWorkerCoordinationView(subjects).map(view => [view.sessionId, view])),
+      coordination: this.custody(id => records.has(id)),
       residents: residentViews(resident),
     };
     const entries = new Map<string, Entry>();
@@ -282,7 +374,7 @@ export class FleetProjection {
       add(thread);
     }
     const remove = [...this.entries.keys()].filter(id => !entries.has(id));
-    const notice = nativeAgents?.notice;
+    run.check();
     const previous = this.current?.snapshot;
     if (!previous || upsert.length || remove.length || reordered || notice !== previous.nativeAgentNotice
       || !isDeepStrictEqual(projects, previous.projects)) {
@@ -295,7 +387,7 @@ export class FleetProjection {
     this.metadata = metadata;
     this.dirty.clear();
     this.subjects.clear();
-    this.validateAt = this.now() + VALIDATE_MS;
+    this.validateAt = checkedAt + VALIDATE_MS;
   }
 
   private publish(snapshot: FleetProjectionSnapshot, upsert: Thread[], remove: string[], reordered = false): void {

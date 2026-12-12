@@ -18,14 +18,26 @@ interface NativeRow {
 export class CodexNativeAgentInventory {
   notice: string | undefined;
   private previous = new Map<string, Thread>();
-  private readonly activity = new NativeAgentActivity();
+  private activity = new NativeAgentActivity();
+  private reading = false;
   constructor(private readonly home: string, private readonly bindings: CodexConversationBindingStore) {}
 
   async list(sessions: readonly SessionRecord[]): Promise<Thread[]> {
+    // A replacement validation may start while an expired read is still in the OS.
+    // Never share its mutable rollout cursors or let it publish a late notice/history.
+    if (this.reading) this.activity = new NativeAgentActivity();
+    const activity = this.activity;
+    this.reading = true;
+    try { return await this.discover(sessions, activity); }
+    finally { if (activity === this.activity) this.reading = false; }
+  }
+
+  private async discover(sessions: readonly SessionRecord[], activity: NativeAgentActivity): Promise<Thread[]> {
     const owners = new Map<string, SessionRecord>();
     const represented = new Set<string>();
     for (const session of sessions.filter(record => record.provider === "codex")) {
       const binding = await this.bindings.read(session.id).catch(() => undefined);
+      if (activity !== this.activity) return [];
       if (binding === undefined) continue;
       represented.add(binding.nativeSessionId);
       owners.set(binding.nativeSessionId, session);
@@ -43,6 +55,8 @@ export class CodexNativeAgentInventory {
       ) SELECT f.root,f.parent_thread_id,f.child_thread_id,f.status,t.source,t.agent_path,t.rollout_path,t.cwd,
         t.created_at,t.updated_at,t.model,t.reasoning_effort,t.archived FROM family f
         JOIN threads t ON t.id=f.child_thread_id ORDER BY t.archived,(f.status='closed'),t.updated_at DESC LIMIT 2001`).all(...roots) as unknown as NativeRow[];
+      db.close();
+      db = undefined;
       const incomplete = owners.size > roots.length || rows.length > 2000;
       const next = new Map<string, Thread>();
       for (const row of rows.slice(0, 2000)) {
@@ -53,7 +67,8 @@ export class CodexNativeAgentInventory {
         if (spawn?.parent_thread_id !== row.parent_thread_id || !row.agent_path || spawn.agent_path !== row.agent_path) continue;
         const parent = owners.get(row.root)!;
         const ended = row.status === "closed" || row.archived === 1;
-        const observed = await this.activity.read(row.rollout_path, row.child_thread_id);
+        const observed = await activity.read(row.rollout_path, row.child_thread_id);
+        if (activity !== this.activity) return [];
         const truth = projectWorkerTruth({ executionState: ended ? "exited" : "active", exitCode: ended ? 0 : null,
           activity: observed.activity, composer: { occupied: false, modalOpen: false }, completedTurns: observed.turns,
           canonicalTurns: observed.turns, pendingInstructions: 0 });
@@ -84,7 +99,7 @@ export class CodexNativeAgentInventory {
       this.notice = incomplete ? "Native worker discovery incomplete (bounded inventory); last discovered workers retained" : undefined;
       return [...next.values()];
     } catch {
-      return this.unavailable(sessions);
+      return activity === this.activity ? this.unavailable(sessions) : [];
     } finally { db?.close(); }
   }
   private unavailable(sessions: readonly SessionRecord[]): Thread[] {

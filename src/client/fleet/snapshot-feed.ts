@@ -17,6 +17,7 @@ export class FleetSnapshotFeed {
   private disconnected = false;
   private started = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private validateAt: number | undefined;
   private coalesce: ReturnType<typeof setTimeout> | undefined;
   private unsubscribe: (() => void)[] = [];
   private lastSuccess: number | undefined;
@@ -46,13 +47,16 @@ export class FleetSnapshotFeed {
     this.scheduleValidation();
   }
 
-  // A single fallback timer, reset after each refresh. Keep legacy polling at 100 ms.
+  // Warm replies count down to the same authoritative check. Older brokers validate
+  // every snapshot themselves. A pending 100 ms coalesce must not delay a due poll.
   private scheduleValidation(): void {
     if (!this.started || this.disposed) return;
     if (this.timer !== undefined) clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      if (this.coalesce === undefined) void this.refresh().catch(() => {});
-    }, this.compact ? 2_000 : 100);
+    // A discarded version also discards its deadline. Resync via the 100 ms coalesce.
+    const remaining = this.version === undefined || this.validateAt === undefined
+      ? 2_000 : Math.ceil(this.validateAt - performance.now());
+    this.timer = setTimeout(() => void this.refresh().catch(() => {}),
+      this.compact ? Math.max(1, Math.min(2_000, remaining)) : 100);
   }
 
   invalidate(): void {
@@ -74,6 +78,7 @@ export class FleetSnapshotFeed {
   refresh(): Promise<void> {
     if (this.inFlight !== undefined) { this.pending = true; return this.inFlight; }
     if (this.timer !== undefined) clearTimeout(this.timer);
+    if (this.coalesce !== undefined) { clearTimeout(this.coalesce); this.coalesce = undefined; }
     this.pending = false;
     this.observation = new AbortController();
     const generation = this.generation;
@@ -91,6 +96,7 @@ export class FleetSnapshotFeed {
     }).catch((error: unknown) => {
       // A late reply must not overwrite a later refresh or an action snapshot.
       this.generation++;
+      this.validateAt = undefined;
       if (isDisconnected(error)) this.disconnect();
       this.error = `Fleet refresh failed; showing cached data: ${error instanceof Error ? error.message : String(error)}`;
       if (!this.disposed) this.notify();
@@ -100,7 +106,7 @@ export class FleetSnapshotFeed {
       if (this.staleTimer !== undefined) clearTimeout(this.staleTimer);
       this.inFlight = undefined;
       if (this.pending) this.invalidate();
-      else this.scheduleValidation();
+      this.scheduleValidation();
     });
     return this.inFlight;
   }
@@ -117,6 +123,8 @@ export class FleetSnapshotFeed {
       await this.collectLegacy(generation, deadline);
       return;
     }
+    const pendingCheck = this.version !== undefined && this.validateAt !== undefined && performance.now() < this.validateAt
+      ? this.validateAt : Infinity;
     let reply: FleetProjectionReply;
     try { reply = await (this.client.requestWithDeadline === undefined
       ? this.client.request<FleetProjectionReply>("fleet.snapshot", { version: this.version })
@@ -144,6 +152,9 @@ export class FleetSnapshotFeed {
         ...(reply.projects === undefined ? {} : { projects: reply.projects }) };
     } else if (reply.version !== this.version) { this.version = undefined; this.pending = true; return; }
     this.version = reply.version;
+    // Transit time on an intervening reply cannot push an already scheduled check later.
+    this.validateAt = reply.validateInMs === undefined ? undefined
+      : Math.min(pendingCheck, performance.now() + reply.validateInMs);
   }
 
   private applyRows(reply: Extract<FleetProjectionReply, { kind: "delta" }>): FleetSnapshot["threads"] | undefined {
