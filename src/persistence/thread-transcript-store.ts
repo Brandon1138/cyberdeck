@@ -32,7 +32,7 @@ import type {
   NativeSourceStatus,
 } from "../orchestration/session/worker-turn-ports.js";
 import { ClaudeConversationBindingStore } from "./claude-conversation-bindings.js";
-import { CodexConversationBindingStore } from "./codex-conversation-bindings.js";
+import { CodexConversationBindingStore, type CodexConversationBinding } from "./codex-conversation-bindings.js";
 import { CodexConversationDiscovery } from "./codex-conversation-discovery.js";
 import { NativeSourceError, nativeSourceFailure, validateNativeFrame } from "./native-source-observation.js";
 import { observedModelParser, type ObservedModel } from "../runtime/observed-model.js";
@@ -157,7 +157,6 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   private readonly providerBudgetTelemetryCursors = new Map<string, ProviderBudgetTelemetryCursor>();
   private readonly claimedClaudePaths = new Map<string, string>();
   private readonly claudeStatuses = new Map<string, ClaudeTranscriptStatus>();
-  private readonly codexStatuses = new Map<string, { status: NativeSourceStatus; reason?: string }>();
   private readonly claudeConversations: ClaudeConversationBindingStore;
   private readonly codexConversations: CodexConversationBindingStore;
   private readonly codexDiscovery: CodexConversationDiscovery;
@@ -363,13 +362,14 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   /** Capture every original native message, independently of the preview window. */
   async captureOriginalContext(input: CaptureProviderTurns, _session?: import("../domain/session.js").SessionRecord): Promise<void> {
     if (!this.options.continuity || !["codex", "claude"].includes(input.provider)) return;
-    const path = input.provider === "claude" ? await this.resolveClaudeTranscript(input) : await this.findCodexTranscript(input);
-    if (path !== undefined && await stat(path).catch(ignoreMissing)) await this.nativeProjection(input, path, "continuity");
-    else if (input.provider === "claude" && await this.claudeConversations.revision(input.sessionId) !== undefined) {
+    const codex = input.provider === "codex" ? await this.findCodexTranscript(input) : undefined;
+    const path = input.provider === "claude" ? await this.resolveClaudeTranscript(input) : codex?.path;
+    if (path !== undefined && await stat(path).catch(ignoreMissing)) {
+      await this.nativeProjection(input, path, "continuity", codex?.binding);
+    } else if (input.provider === "claude" && await this.claudeConversations.revision(input.sessionId) !== undefined) {
       throw new NativeSourceError(path === undefined ? "source-error" : "missing", "STRIGOI_NATIVE_SOURCE_UNAVAILABLE");
     } else if (input.provider === "codex" && await this.codexConversations.exists(input.sessionId)) {
-      const status = this.codexStatuses.get(input.sessionId)?.status;
-      throw new NativeSourceError(status === "missing" ? "missing" : "source-error", "STRIGOI_NATIVE_SOURCE_UNAVAILABLE");
+      throw new NativeSourceError(codex?.status === "missing" ? "missing" : "source-error", "STRIGOI_NATIVE_SOURCE_UNAVAILABLE");
     }
   }
 
@@ -390,11 +390,10 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
         ? parseCodexRolloutLine
         : undefined;
     if (parse === undefined) return [];
-    const path = input.provider === "claude"
-      ? await this.resolveClaudeTranscript(input)
-      : await this.findCodexTranscript(input);
+    const codex = input.provider === "codex" ? await this.findCodexTranscript(input) : undefined;
+    const path = input.provider === "claude" ? await this.resolveClaudeTranscript(input) : codex?.path;
     if (path === undefined) return [];
-    const projection = await this.nativeProjection(input, path, "preview");
+    const projection = await this.nativeProjection(input, path, "preview", codex?.binding);
     return projection.cleared ? [] : [...projection.messages];
   }
 
@@ -419,7 +418,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     if (parse === undefined) return undefined;
     const path = input.provider === "claude"
       ? await this.resolveClaudeTranscript(input)
-      : await this.findCodexTranscript(input);
+      : (await this.findCodexTranscript(input)).path;
     if (path === undefined) return undefined;
 
     const cached = this.observedModelCursors.get(input.sessionId);
@@ -462,7 +461,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   ): Promise<ParsedProviderBudgetTelemetry> {
     await this.init();
     if (input.provider !== "codex") return {};
-    const path = await this.findCodexTranscript(input);
+    const { path } = await this.findCodexTranscript(input);
     if (path === undefined) return {};
     const key = `${input.sessionId}\0${window}`;
     const cached = this.providerBudgetTelemetryCursors.get(key);
@@ -802,7 +801,6 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   async dropCodexBinding(sessionId: string): Promise<void> {
     await this.options.continuity?.beforeDelete(sessionId);
     await this.codexConversations.remove(sessionId);
-    this.codexStatuses.delete(sessionId);
     this.nativeProjections.delete(`turns:${sessionId}`);
     this.nativeProjections.delete(`preview:${sessionId}`); this.nativeProjections.delete(`continuity:${sessionId}`);
     this.observedModelCursors.delete(sessionId);
@@ -819,7 +817,8 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     return undefined;
   }
 
-  private async nativeProjection(input: CaptureProviderTurns, path: string, purpose: "turns" | "preview" | "continuity"): Promise<NativeProjection> {
+  private async nativeProjection(input: CaptureProviderTurns, path: string, purpose: "turns" | "preview" | "continuity",
+    binding?: CodexConversationBinding): Promise<NativeProjection> {
     const key = `${purpose}:${input.sessionId}`;
     let projection = this.nativeProjections.get(key);
     if (projection === undefined) {
@@ -832,7 +831,6 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     // Eviction only forgets an acceleration; semantic receipt dedup remains authoritative.
     while (this.nativeProjections.size > 256) this.nativeProjections.delete(this.nativeProjections.keys().next().value!);
     const value = projection;
-    const codexIdentity = input.provider === "codex" ? (await this.codexConversations.read(input.sessionId))?.nativeSessionId : undefined;
     if (input.provider === "codex" && purpose === "turns") {
       const committedId = this.codexCommittedTurnId(input.sessionId);
       if (committedId !== value.codexClosedThroughId) {
@@ -848,7 +846,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     }
     await value.reader.scan(path, async (line, offset, bytes) => {
       if (line.trim() === "") return;
-      validateNativeFrame(input.provider, line, codexIdentity, input.cwd);
+      validateNativeFrame(input.provider, line, binding?.nativeSessionId, input.cwd);
       if (this.options.continuity) {
         const message = parseNativeContinuityMessage(input.provider, line);
         if (message) await this.options.continuity.native(input.sessionId, `${path}:${offset}`, message);
@@ -886,6 +884,9 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
         }
       }
     });
+    if (binding && !await this.codexConversations.current(binding)) {
+      throw new NativeSourceError("conflict", "NATIVE_BINDING_CONFLICT");
+    }
     if (input.provider === "claude") {
       if (value.cleared) this.refuseClaudeTranscript(input.sessionId, "cleared-unbound");
       else { this.claimedClaudePaths.set(path, input.sessionId); this.claudeStatuses.set(input.sessionId, "bound"); }
@@ -917,10 +918,10 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   }
 
   private async readCodexTurns(input: CaptureProviderTurns): Promise<NativeTurnRead> {
-    const path = await this.findCodexTranscript(input);
-    if (path === undefined) return { turns: [], available: false, ...this.codexStatuses.get(input.sessionId) };
-    const projection = await this.nativeProjection(input, path, "turns");
-    const binding = await this.codexConversations.read(input.sessionId);
+    const resolved = await this.findCodexTranscript(input);
+    if (resolved.path === undefined) return { turns: [], available: false, status: resolved.status, reason: resolved.reason };
+    const projection = await this.nativeProjection(input, resolved.path, "turns", resolved.binding);
+    const { nativeSessionId } = resolved.binding;
     // Recover by the last durable native receipt's exact frame boundary. Timestamp ties and clock
     // skew cannot make an old receipt new, or discard a later receipt with the same timestamp.
     const turns = projection.codexClosedThroughId !== undefined && projection.codexClosedThroughOffset === undefined
@@ -928,12 +929,12 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
         turn.sourceOffset! > (projection.codexClosedThroughOffset ?? 0))
         .sort((left, right) => left.sourceOffset! - right.sourceOffset!);
     return { turns, available: true, status: "available",
-      activityVersion: `${binding?.nativeSessionId}:${projection.reader.offset}:${projection.activityEvidence?.id ?? "unknown"}`,
-      ...(binding === undefined ? {} : { nativeSessionId: binding.nativeSessionId }),
+      activityVersion: `${nativeSessionId}:${projection.reader.offset}:${projection.activityEvidence?.id ?? "unknown"}`,
+      nativeSessionId,
       nativeActivity: projection.activity,
       ...(projection.activityEvidence === undefined ? {} : { nativeActivityEvidence: {
         ...projection.activityEvidence,
-        ...(binding === undefined ? {} : { nativeSessionId: binding.nativeSessionId, receiptData: { nativeSessionId: binding.nativeSessionId } }),
+        nativeSessionId, receiptData: { nativeSessionId },
       } }) };
   }
 
@@ -955,12 +956,10 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
       ? stored : { id: input.initialInstructionId };
   }
 
-  private async findCodexTranscript(input: CaptureProviderTurns): Promise<string | undefined> {
+  private findCodexTranscript(input: CaptureProviderTurns) {
     const root = this.options.codexSessionsDirectory
       ?? join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "sessions");
-    const resolved = await this.codexDiscovery.resolve(input, this.launchIdentity(input), root);
-    this.codexStatuses.set(input.sessionId, resolved);
-    return resolved.path;
+    return this.codexDiscovery.resolve(input, this.launchIdentity(input), root);
   }
 }
 
