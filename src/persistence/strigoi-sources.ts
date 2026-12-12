@@ -18,7 +18,8 @@ export interface StrigoiSourcesOptions {
 }
 
 interface OwnershipRelevance {
-  hasEvidenceOwnership(sessionIds: readonly string[], controllerId: string): Promise<boolean>;
+  /** Undefined when publication failed and only the validated journal can answer. */
+  hasEvidenceOwnership(sessionIds: readonly string[], controllerId: string): Promise<boolean | undefined>;
 }
 
 /** Reads existing ownership/evidence interfaces; never creates a second mailbox or authority. */
@@ -38,8 +39,8 @@ export class StrigoiSources implements StrigoiSourcePort {
     const state = await this.options.repository.read();
     if (!state.activeBinding) return false;
     const controller = orchestratorController(state.activeBinding).controllerId;
-    if (mode === "live" && this.relevance) return this.relevance.hasEvidenceOwnership(ids, controller);
-    return this.options.coordination.hasEvidenceOwnership(ids, controller);
+    const live = mode === "live" ? await this.relevance?.hasEvidenceOwnership(ids, controller) : undefined;
+    return live ?? this.options.coordination.hasEvidenceOwnership(ids, controller);
   }
   async event(event: ThreadEvent): Promise<void> {
     if (await this.relevant([event.sessionId])) await this.options.archive.capture(event.kind === "instruction" ? "instruction" : "turn", `thread:${event.id}`, event, [event.sessionId]);

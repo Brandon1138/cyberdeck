@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { WorkerCoordinationService, type RegisterSubjectInput } from "../../src/broker/worker-coordination.js";
 import { orchestratorController } from "../../src/domain/orchestrator.js";
 import { StoredWorkerEventSchema } from "../../src/domain/worker-coordination.js";
+import * as privateFiles from "../../src/persistence/private-files.js";
 import { composeStrigoiEvidence } from "../../src/persistence/strigoi-evidence-runtime.js";
 import { WorkerCoordinationStore } from "../../src/persistence/worker-coordination-store.js";
 import { actor, at, deferred, fixture, target } from "../orchestration/strigoi-admission-fixture.js";
@@ -81,13 +82,55 @@ it.each([0, 32])("checks live events without any coordination reads after recove
   expect((await evidence.archive.list()).map(ref => ref.id)).toEqual([`thread:${relevant.id}`]);
 });
 
-it("indexes committed subjects by resource session, including shared sessions, creators and transfers", async () => {
+it("does not publish an unwritten registration", async () => {
   const { evidence, store, service } = await setup();
   evidence.sources.attachRelevance(service);
   const subject = registration(target);
   vi.spyOn(store, "append").mockRejectedValueOnce(new Error("sync failed"));
   await expect(service.registerSubject(subject)).rejects.toThrow("sync failed");
   expect(await evidence.sources.relevant([target])).toBe(false);
+  expect(service.getSubject(subject.subjectId)).toBeUndefined();
+});
+
+it.each(["waiting", "later"])("captures a %s turn after coordination close rejects a synced registration", async timing => {
+  const { evidence, store, service } = await setup();
+  evidence.sources.attachRelevance(service);
+  const subject = registration(target), event = threadEvent(target);
+  const closed = deferred(), release = deferred(), checking = deferred();
+  const openAppend = privateFiles.openPrivateAppendFile;
+  vi.spyOn(privateFiles, "openPrivateAppendFile").mockImplementationOnce(async path => {
+    expect(path).toBe(store.path);
+    const handle = await openAppend(path), close = handle.close.bind(handle);
+    vi.spyOn(handle, "close").mockImplementationOnce(async () => {
+      await close();
+      closed.resolve();
+      await release.promise;
+      throw new Error("close EIO");
+    });
+    return handle;
+  });
+  const registrationFailure = expect(service.registerSubject(subject)).rejects.toThrow("close EIO");
+  await closed.promise;
+  const check = service.hasEvidenceOwnership.bind(service);
+  vi.spyOn(service, "hasEvidenceOwnership").mockImplementationOnce((...args) => {
+    const result = check(...args);
+    checking.resolve();
+    return result;
+  });
+  const waiting = timing === "waiting" ? evidence.transcriptContinuity.event(event) : undefined;
+  if (waiting) await checking.promise;
+  release.resolve();
+  await registrationFailure;
+  await (waiting ?? evidence.transcriptContinuity.event(event));
+  expect(service.getSubject(subject.subjectId)).toBeUndefined();
+  expect(await store.hasEvidenceOwnership([target], resident.controllerId)).toBe(true);
+  expect((await evidence.archive.list()).map(ref => ref.id)).toEqual([`thread:${event.id}`]);
+});
+
+it("indexes committed subjects by resource session, including shared sessions, creators and transfers", async () => {
+  const { evidence, service } = await setup();
+  evidence.sources.attachRelevance(service);
+  const subject = registration(target);
   const result = await service.registerSubject(subject);
   await service.registerSubject({ ...registration(target), controller: other });
   expect(await evidence.sources.relevant([subject.subjectId])).toBe(false);

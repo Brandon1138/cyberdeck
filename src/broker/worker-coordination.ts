@@ -234,6 +234,7 @@ const BROKER_ACTOR: ControllerIdentity = {
 export class WorkerCoordinationService {
   private readonly subjects = new Map<string, OwnershipSubject>();
   private readonly subjectsBySession = new Map<string, Set<string>>();
+  private evidenceUncertain = false;
   private publishing: { subjects: readonly OwnershipSubject[]; settled: Promise<void> } | undefined;
   private readonly events: WorkerEventIndex;
   private readonly checkpoints = new Map<string, CheckpointRequest>();
@@ -285,15 +286,14 @@ export class WorkerCoordinationService {
     return subject === undefined ? undefined : this.expiredCopy(subject, this.now());
   }
 
-  /** Evidence includes the creator and stored controller regardless of lease expiry. */
-  async hasEvidenceOwnership(sessionIds: readonly string[], controllerId: string): Promise<boolean> {
+  /** Includes expired leases. An ambiguous write requires durable lookup until service recovery. */
+  async hasEvidenceOwnership(sessionIds: readonly string[], controllerId: string): Promise<boolean | undefined> {
     this.assertReady();
-    // Activity projection can still be running after the journal lock has been released.
-    // Wait only on the affected write. Waiting on the service queue would deadlock
-    // callers already inside withInstructionAuthority.
+    // Wait only for affected publications. The service queue would deadlock withInstructionAuthority.
     const pending = this.publishing;
     if (pending?.subjects.some(s => sessionIds.includes(s.resources.sessionId ?? "")
       || sessionIds.includes(this.subjects.get(s.subjectId)?.resources.sessionId ?? ""))) await pending.settled;
+    if (this.evidenceUncertain) return undefined;
     for (const id of sessionIds) {
       for (const subjectId of this.subjectsBySession.get(id) ?? []) {
         const subject = this.requireSubject(subjectId);
@@ -2366,7 +2366,9 @@ export class WorkerCoordinationService {
 
   private async commit(transaction: CoordinationTransaction): Promise<void> {
     const write = this.publish(transaction);
-    if (transaction.subjects?.length) this.publishing = { subjects: transaction.subjects, settled: write.catch(() => {}) };
+    if (transaction.subjects?.length) this.publishing = {
+      subjects: transaction.subjects, settled: write.catch(() => { this.evidenceUncertain = true; }),
+    };
     try { await write; } finally { this.publishing = undefined; }
   }
 
@@ -2378,9 +2380,7 @@ export class WorkerCoordinationService {
       this.checkpoints.set(checkpointKey(checkpoint.workerId, checkpoint.correlationId), checkpoint);
     }
     for (const audit of transaction.audits ?? []) this.audits.push(audit);
-    for (const entry of transaction.liveness ?? []) {
-      this.liveness.set(entry.controller.controllerId, entry);
-    }
+    for (const entry of transaction.liveness ?? []) this.liveness.set(entry.controller.controllerId, entry);
     for (const handoff of transaction.handoffs ?? []) {
       this.handoffs.set(handoff.handoffId, handoff);
     }

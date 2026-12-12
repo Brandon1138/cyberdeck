@@ -25,7 +25,10 @@ it("verifies all journal bytes but parses only new links across 64/256/1024 capt
   const parse = vi.spyOn(JSON, "parse");
   let bytesRead = 0, linksParsed = 0;
   const writes: Array<{ path: string; bytes: number }> = [];
-  vi.spyOn(atomic, "writeAtomicPrivateFile").mockImplementation(async (path, body) => { writes.push({ path, bytes: Buffer.byteLength(body) }); await write(path, body); });
+  vi.spyOn(atomic, "writeAtomicPrivateFile").mockImplementation(async (path, body, beforeRename) => {
+    writes.push({ path, bytes: Buffer.byteLength(body) });
+    await write(path, body, beforeRename);
+  });
   vi.spyOn(fs, "open").mockImplementation(async (path, flags, mode) => {
     const handle = await open(path, flags, mode);
     if (path === f.journal && flags === "r") {
@@ -92,8 +95,8 @@ it.each(["append-sync", "append-close", "head-sync"])("propagates %s ambiguity a
     }
     return file;
   });
-  const headSpy = vi.spyOn(atomic, "writeAtomicPrivateFile").mockImplementation(async (path, body) => {
-    await write(path, body); if (failure === "head-sync" && path === `${f.journal}.head`) throw new Error("index fsync uncertain");
+  const headSpy = vi.spyOn(atomic, "writeAtomicPrivateFile").mockImplementation(async (path, body, beforeRename) => {
+    await write(path, body, beforeRename); if (failure === "head-sync" && path === `${f.journal}.head`) throw new Error("index fsync uncertain");
   });
   await expect(f.capture("second")).rejects.toThrow("index fsync uncertain");
   if (failure !== "head-sync") expect(await readFile(`${f.journal}.head`, "utf8")).toBe(oldHead);
@@ -187,4 +190,72 @@ it("refuses to acknowledge a lost append even if the previous chain is still val
   await expect(f.capture("second")).rejects.toThrow("STRIGOI_CORRUPT_PINS");
   expect(await readFile(`${f.journal}.head`)).toEqual(head);
   expect(await f.archive.list()).toHaveLength(1);
+});
+
+it("detects an initialized empty journal disappearing at open", async () => {
+  const f = await fixture(), append = privateFiles.openPrivateAppendFile;
+  vi.spyOn(privateFiles, "openPrivateAppendFile").mockImplementation(async path => {
+    if (path === f.journal) throw new Error("first append failed");
+    return append(path);
+  });
+  await expect(f.capture()).rejects.toThrow("first append failed");
+  expect(await readFile(f.journal, "utf8")).toBe("");
+  const open = fs.open;
+  vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+    if (args[0] === f.journal && args[1] === "r") await rm(f.journal);
+    return open(...args);
+  });
+  await expect(f.archive.list()).rejects.toThrow("STRIGOI_MISSING_PIN_INDEX");
+});
+
+it("revalidates a restored source journal after append open repairs its permissions", async () => {
+  const f = await fixture();
+  await f.capture("first");
+  await fs.chmod(f.journal, 0o644);
+  await f.capture("second");
+  expect((await fs.stat(f.journal)).mode & 0o777).toBe(0o600);
+  expect((await f.archive.list()).map(ref => ref.id)).toEqual(["first", "second"]);
+});
+
+it("does not append a stale source link after a competing link lands during open", async () => {
+  const f = await fixture();
+  await f.capture("first");
+  const first = await readFile(f.journal), head = await readFile(`${f.journal}.head`);
+  await f.capture("competing");
+  const competing = await readFile(f.journal);
+  await writeFile(f.journal, first);
+  await writeFile(`${f.journal}.head`, head);
+  const append = privateFiles.openPrivateAppendFile;
+  vi.spyOn(privateFiles, "openPrivateAppendFile").mockImplementation(async path => {
+    const handle = await append(path);
+    if (path === f.journal) await fs.appendFile(path, competing.subarray(first.length), { flush: true });
+    return handle;
+  });
+  await expect(f.capture("ours")).rejects.toThrow("Journal changed before append");
+  expect(await readFile(f.journal)).toEqual(competing);
+  expect((await f.archive.list()).map(ref => ref.id)).toEqual(["first", "competing"]);
+});
+
+it("refuses to publish a source head if the journal changes during head sync", async () => {
+  const f = await fixture();
+  await f.capture("first");
+  const first = await readFile(f.journal), head = await readFile(`${f.journal}.head`);
+  const open = fs.open;
+  let injected = false;
+  vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+    const file = await open(...args);
+    if (String(args[0]).startsWith(`${f.journal}.head.`) && args[1] === "wx") {
+      const sync = file.sync.bind(file);
+      vi.spyOn(file, "sync").mockImplementationOnce(async () => {
+        await sync();
+        await writeFile(f.journal, first, { flush: true });
+        injected = true;
+      });
+    }
+    return file;
+  });
+  await expect(f.capture("ours")).rejects.toThrow("Journal changed before publication");
+  expect(injected).toBe(true);
+  expect(await readFile(`${f.journal}.head`)).toEqual(head);
+  expect((await f.archive.list()).map(ref => ref.id)).toEqual(["first"]);
 });
