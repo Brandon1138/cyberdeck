@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { StrigoiIdentity, StrigoiState, StrigoiTransition } from "../domain/strigoi.js";
 import type { AgentActivityPort } from "./agent-activity-port.js";
 import type { StrigoiContinuity } from "./strigoi-continuity.js";
 import { strigoiLaunchFailureIsPermanent, type StrigoiLifecycle, type StrigoiLifecycleOptions } from "./strigoi-lifecycle.js";
 import type { StrigoiInspection, StrigoiPacketPort, StrigoiSourcePort, StrigoiReconciliationParticipant, StrigoiSuccessionTurns } from "./strigoi-ports.js";
 import { loadStrigoiPrompt } from "./strigoi-prompt.js";
+import { resumeRequired, storageFailure } from "./strigoi-succession-retry.js";
 
 export interface StrigoiSuccessionOptions extends StrigoiLifecycleOptions {
   lifecycle: StrigoiLifecycle;
@@ -32,11 +34,12 @@ const delays = [1000, 5000, 30000];
 
 /** One serialized driver per resident. Every effect is preceded by durable intent and fresh authority. */
 export class StrigoiSuccession {
-  private activityRevision: number | undefined;
+  // An explicit-resume hold still needs one phase confirmation after restart or lost fsync.
+  private confirmedRevision: number | undefined;
   private tail: Promise<unknown> = Promise.resolve();
   private reconciliation: { id: string; work: Promise<import("../domain/strigoi.js").StrigoiHold[]> } | undefined;
   private drain?: { id: string; done: boolean; wait: Promise<boolean> };
-  constructor(private readonly o: StrigoiSuccessionOptions) { o.lifecycle.attachSuccession(this); }
+  constructor(private readonly o: StrigoiSuccessionOptions) { o.lifecycle.attachSuccession(this, o.now); }
   private now() { return this.o.now?.() ?? Date.now(); }
   private at() { return new Date(this.now()).toISOString(); }
   private serial<T>(work: () => Promise<T>): Promise<T> {
@@ -76,7 +79,7 @@ export class StrigoiSuccession {
     });
   }
   async recover(state: StrigoiState): Promise<void> {
-    if (state.desired !== "enabled") return;
+    if (state.desired !== "enabled" || (resumeRequired(state) && this.confirmedRevision === state.revision)) return;
     if (terminal(state.transition)) {
       const id = state.activeBinding?.sessionId;
       if (!id) return;
@@ -91,56 +94,55 @@ export class StrigoiSuccession {
     await this.advance((await this.o.repository.read()).transition!.id);
   }
   advance(transitionId: string): Promise<StrigoiInspection> {
-    return this.serial(async () => {
-      const epoch = this.o.lifecycle.successionEpoch();
-      // A bounded phase loop; waiting turns/unknown effects yield instead of blocking broker boot.
-      for (let step = 0; step < 20; step++) {
-        const state = await this.o.repository.read(), t = state.transition;
-        if (!t) throw fault("STRIGOI_STALE_TRANSITION");
-        // Internal recovery callers may retain a prior link's ID after a lost response.
-        // Follow only explicit durable supersession edges, never an unrelated renewal.
-        const visited = new Set<string>();
-        while (transitionId !== t.id && !visited.has(transitionId)) {
-          visited.add(transitionId);
-          const next = state.successionHistory?.find(prior => prior.id === transitionId)?.supersededBy;
-          if (!next) throw fault("STRIGOI_STALE_TRANSITION");
-          transitionId = next;
-        }
-        if (transitionId !== t.id) throw fault("STRIGOI_STALE_TRANSITION");
-        if (state.desired !== "enabled" || !this.o.lifecycle.permitsSuccession(epoch)) break;
-        if (state.hold?.code === "continuity-evidence-unavailable") break;
-        if (t.predecessor && !["requested", "checkpointing", "aborted"].includes(t.phase)) await this.o.admission.freeze(t.predecessor);
-        if (t.successor) await this.o.admission.freeze(t.successor);
-        // Re-sync the latest phase record when visible after a failed append. Other writers
-        // (desired state/continuity) use their own receipt confirmation, so phase confirmation
-        // uses the recorded per-phase revision marker below, not the current state revision.
-        const marker = t.lastMutationId;
-        if (marker) await this.o.repository.confirmMutation(marker);
-        if (this.activityRevision !== state.revision) {
-          this.activityRevision = state.revision;
-          await this.event(state).catch(error => this.o.onError?.(error));
-        }
-        if (t.phase === "complete" || t.phase === "aborted") {
-          if (t.phase === "aborted" && !await this.startDrain(t).wait && !this.drain!.done) {
-            this.o.lifecycle.wakeSuccession(this.now() + 1000); break;
-          }
-          const actor = t.phase === "complete" ? t.successor! : t.predecessor!;
-          if (!this.o.registry.ownsProcess(actor.sessionId) || this.o.registry.get(actor.sessionId).exitCode !== null) {
-            await this.hold(t, epoch, "successor-unavailable", "Completed transition has no owned active runtime; lifecycle recovery must reconcile it."); break;
-          }
-          if (!state.hold && this.o.lifecycle.permitsSuccession(epoch)) {
-            await this.o.manager.observeResident(state.activeBinding!, this.o.registry.get(actor.sessionId));
-          }
-          await this.o.lifecycle.reconcileActive(epoch);
-          await this.o.delivery?.flush?.();
-          break;
-        }
-        if (!await this.step(state, epoch)) {
-          this.o.lifecycle.wakeSuccession(this.now() + 1000); break;
-        }
+    return this.serial(() => this.o.lifecycle.driveSuccession(epoch => this.drive(transitionId, epoch)));
+  }
+  private async drive(transitionId: string, epoch: number): Promise<"waiting" | "idle"> {
+    // A bounded phase loop; waiting turns/unknown effects yield instead of blocking broker boot.
+    for (let step = 0; step < 20; step++) {
+      const state = await this.o.repository.read(), t = state.transition;
+      if (!t) throw fault("STRIGOI_STALE_TRANSITION");
+      // Internal recovery callers may retain a prior link's ID after a lost response.
+      // Follow only explicit durable supersession edges, never an unrelated renewal.
+      const visited = new Set<string>();
+      while (transitionId !== t.id && !visited.has(transitionId)) {
+        visited.add(transitionId);
+        const next = state.successionHistory?.find(prior => prior.id === transitionId)?.supersededBy;
+        if (!next) throw fault("STRIGOI_STALE_TRANSITION");
+        transitionId = next;
       }
-      return this.o.lifecycle.inspect();
-    }).catch((error: unknown) => { this.o.lifecycle.wakeSuccession(this.now() + 1000); throw error; });
+      if (transitionId !== t.id) throw fault("STRIGOI_STALE_TRANSITION");
+      if (state.desired !== "enabled" || !this.o.lifecycle.permitsSuccession(epoch)) return "idle";
+      if (resumeRequired(state) && this.confirmedRevision === state.revision) return "idle";
+      if (t.predecessor && !["requested", "checkpointing", "aborted"].includes(t.phase)) await this.o.admission.freeze(t.predecessor);
+      if (t.successor) await this.o.admission.freeze(t.successor);
+      // Re-sync the latest phase record when visible after a failed append. Other writers
+      // (desired state/continuity) use their own receipt confirmation, so phase confirmation
+      // uses the recorded per-phase revision marker below, not the current state revision.
+      const marker = t.lastMutationId;
+      if (marker) await this.o.repository.confirmMutation(marker);
+      if (this.confirmedRevision !== state.revision) {
+        this.confirmedRevision = state.revision;
+        await this.event(state).catch(error => this.o.onError?.(error));
+      }
+      if (resumeRequired(state)) return "idle";
+      if (t.phase === "complete" || t.phase === "aborted") {
+        if (t.phase === "aborted" && !await this.startDrain(t).wait && !this.drain!.done) {
+          return "waiting";
+        }
+        const actor = t.phase === "complete" ? t.successor! : t.predecessor!;
+        if (!this.o.registry.ownsProcess(actor.sessionId) || this.o.registry.get(actor.sessionId).exitCode !== null) {
+          await this.hold(t, epoch, "successor-unavailable", "Completed transition has no owned active runtime; lifecycle recovery must reconcile it."); return "idle";
+        }
+        if (!state.hold && this.o.lifecycle.permitsSuccession(epoch)) {
+          await this.o.manager.observeResident(state.activeBinding!, this.o.registry.get(actor.sessionId));
+        }
+        await this.o.lifecycle.reconcileActive(epoch);
+        await this.o.delivery?.flush?.();
+        return "idle";
+      }
+      if (!await this.step(state, epoch)) return "waiting";
+    }
+    return "waiting";
   }
   abort(transitionId: string, mutationId: string): Promise<void> {
     return this.serial(async () => {
@@ -161,7 +163,7 @@ export class StrigoiSuccession {
       const drain = this.startDrain(s.transition!);
       await Promise.resolve();
       if (drain.done) await this.o.lifecycle.reconcileActive(epoch);
-      else { void drain.wait.catch(() => {}); this.o.lifecycle.wakeSuccession(this.now() + 1000); }
+      else { void drain.wait.catch(() => {}); this.o.lifecycle.retry.wait(s, epoch); }
     });
   }
   private async change(id: string, epoch: number, patch: (s: StrigoiState, t: StrigoiTransition) => Partial<StrigoiState>): Promise<boolean> {
@@ -253,7 +255,10 @@ export class StrigoiSuccession {
         this.reconciliation = undefined;
         const continuationHolds = reconciled.value.filter(h => h.code === "STRIGOI_WORKFLOW_CONTINUATION_REQUIRED");
         const holds = reconciled.value.filter(h => h.code !== "STRIGOI_WORKFLOW_CONTINUATION_REQUIRED");
-        if (holds.length) return this.change(t.id, epoch, () => ({ hold: holds[0] })).then(() => false);
+        if (holds.length) {
+          if (!isDeepStrictEqual(s.hold, holds[0])) await this.change(t.id, epoch, () => ({ hold: holds[0] }));
+          return false;
+        }
         if (!this.o.registry.ownsProcess(t.successor!.sessionId) || this.o.registry.get(t.successor!.sessionId).exitCode !== null)
           return this.hold(t, epoch, "successor-unavailable", "The committed successor is unavailable; do not create another adoption chain.");
         return this.change(t.id, epoch, (_s, current) => ({ transition: this.phase(current, "complete"), continuationHolds, hold: undefined }));
@@ -263,13 +268,13 @@ export class StrigoiSuccession {
   }
   private async replaceUnavailable(s: StrigoiState, epoch: number): Promise<boolean> {
     const t = s.transition!, successor = t.successor!;
+    if (t.nextAttemptAt && Date.parse(t.nextAttemptAt) > this.now()) return false;
     if (await this.o.lifecycle.retirement(successor.sessionId, successor.generation) !== "confirmed")
       return this.hold(t, epoch, "successor-unavailable", "Lost ownership is not an observed exit. Verify the exact host process and process group are absent (legacy identities need operator reconciliation); recovery will recheck without launching or sending adoption.");
     const attempts = t.recoveryAttempts ?? 0;
     if (attempts >= 3) return this.hold(t, epoch, "recovery-retries-exhausted", "Three replacements before usable recovery; inspect provider/auth evidence and explicitly resume to retry.");
     const due = t.nextAttemptAt ?? new Date(this.now() + delays[attempts]!).toISOString();
     if (!t.nextAttemptAt) { await this.change(t.id, epoch, (_s, current) => ({ transition: { ...current, nextAttemptAt: due } })); return false; }
-    if (Date.parse(due) > this.now()) return false;
     // Archive the interrupted phase and its attempt IDs before starting the next link. Packets and
     // obligations remain retained; no receipt is inferred from a launch or a lost turn.
     const nextId = randomUUID();
@@ -293,15 +298,21 @@ export class StrigoiSuccession {
       || !["requested", "checkpointing"].includes(s.transition.phase)) return false;
     let prepared: Awaited<ReturnType<StrigoiSuccession["preparePacket"]>>;
     try { prepared = await this.preparePacket(s); }
-    catch (error) { return this.hold(t, epoch, "continuity-evidence-unavailable", `Cannot seal original continuity evidence: ${String(error)}`); }
+    catch (error) {
+      if (storageFailure(error)) throw error;
+      return this.hold(t, epoch, "continuity-evidence-unavailable", `Cannot seal original continuity evidence: ${String(error)}`);
+    }
     return this.change(t.id, epoch, (_s, current) => ({ transition: this.phase(current, "sealed", prepared), hold: undefined }));
   }
   private startDrain(t: StrigoiTransition) {
     if (this.drain?.id === t.id) return this.drain;
+    const epoch = this.o.lifecycle.successionEpoch();
     const drain = { id: t.id, done: false, wait: Promise.resolve(false) };
     const work = this.o.admission.freeze(t.predecessor!).then(() => {
       drain.done = true;
-      this.o.lifecycle.wakeSuccession(this.now() + 1);
+      if (this.drain !== drain || !this.o.lifecycle.permitsSuccession(epoch)) return;
+      this.o.lifecycle.retry.signal();
+      this.o.lifecycle.wakeSuccession(this.now());
     });
     drain.wait = this.bounded(work).then((result) => result.done);
     this.drain = drain;
@@ -343,6 +354,7 @@ export class StrigoiSuccession {
             throw error;
           }
         } else if (!result.checkpoint?.trim()) return this.hold(t, epoch, "checkpoint-invalid", "Checkpoint turn completed without checkpoint prose.");
+        if (attempt.outcome === "completed") return true;
         const completed = { ...attempt, outcome: "completed" as const, endedAt: this.at(), usage: result.usage };
         await this.change(t.id, epoch, (_s, current) => ({ transition: { ...current, [field]: completed,
           turnHistory: [...current.turnHistory?.filter((a) => a.id !== attempt.id) ?? [], { ...completed, kind }] }, hold: undefined }));
@@ -399,7 +411,6 @@ export class StrigoiSuccession {
   }
   private async launch(s: StrigoiState, epoch: number): Promise<boolean> {
     let t = s.transition!;
-    if (s.hold?.code === "launch-configuration-failed" || s.hold?.code === "launch-retries-exhausted") return false;
     if (t.nextAttemptAt && Date.parse(t.nextAttemptAt) > this.now()) return false;
     if (!t.successor) {
       if (t.attempts >= 3) return this.hold(t, epoch, "launch-retries-exhausted", "Three passive launch attempts exhausted.");

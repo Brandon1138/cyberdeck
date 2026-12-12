@@ -27,6 +27,7 @@ export async function successionFixture(native = false) {
   const sessions = new SessionStore(root), transcripts = new ThreadTranscriptStore(root, { continuity: evidence.transcriptContinuity });
   await evidence.startup(transcripts, sessions);
   const trace: string[] = [], states: StrigoiState[] = [], handles = new Map<string, () => void>();
+  const onError: Mock<(error: unknown) => void> = vi.fn();
   let autoExit = true, boundary: Awaited<ReturnType<StrigoiSuccessionTurns["boundary"]>> = "safe", now = Date.now();
   const cas = bindings.strigoi.compareAndSwap.bind(bindings.strigoi);
   vi.spyOn(bindings.strigoi, "compareAndSwap").mockImplementation(async (...args) => {
@@ -92,7 +93,7 @@ export async function successionFixture(native = false) {
     vi.spyOn(admission, "reopen").mockImplementation(async (id) => { await reopen(id); trace.push("release"); });
     const continuity = new StrigoiContinuity({ repository: bindings.strigoi, bindings, admission, packets: evidence.packets, sources: evidence.sources });
     const manager = new OrchestratorManager(registry, bindings, undefined, { list: async () => ({ codex: "automatic" }) }, async () => [], (binding, session) => bindingObserver?.(binding, session) ?? Promise.resolve());
-    const composition = await composeStrigoiRuntime({ repository: bindings.strigoi, bindings, admission, registry, manager, continuity, alfredSkillPath,
+    const composition = await composeStrigoiRuntime({ repository: bindings.strigoi, bindings, admission, registry, manager, continuity, alfredSkillPath, onError,
       beforeDelete: evidence.beforeDelete, withDeletion: evidence.withDeletion, verifyContinuity: evidence.verify,
       succession: { packets: evidence.packets, sources: evidence.sources, turns, workers, delivery, activity, now: () => now } });
     // Tests drive deterministic phase ticks, never the production timer.
@@ -109,7 +110,8 @@ export async function successionFixture(native = false) {
     for (let i = 0; i < count; i++) { await runtime.succession!.advance(id); await Promise.resolve(); }
     return bindings.strigoi.read();
   };
-  return { alfredSkillPath, skillContent, root, evidence, bindings, sessions, transcripts, activity, observations, nativeResults, turns, workers, delivery, submitted, results, trace, states, spawn, initialize, writes, inference, original,
+  return { alfredSkillPath, skillContent, root, evidence, bindings, sessions, transcripts, activity, observations, nativeResults, turns, workers, delivery, submitted, results, trace, states, spawn, initialize, writes, inference, original, onError,
+    now: () => now,
     get activeHighWater() { return activeHighWater; }, activeSamples,
     get registry() { return registry; }, get runtime() { return runtime; },
     setBindingObserver: (observer: NonNullable<typeof bindingObserver>) => { bindingObserver = observer; },
