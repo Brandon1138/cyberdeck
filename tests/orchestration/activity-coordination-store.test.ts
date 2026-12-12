@@ -7,6 +7,7 @@ import { activityCoordinationStore } from "../../src/orchestration/activity-coor
 import { AgentActivityStore } from "../../src/persistence/agent-activity-store.js";
 import { WorkerCoordinationStore } from "../../src/persistence/worker-coordination-store.js";
 import { OwnershipSubjectSchema, StoredWorkerEventSchema } from "../../src/domain/worker-coordination.js";
+import { createWorkerBudgetRecord, WorkerBudgetDeclarationSchema } from "../../src/domain/worker-budget.js";
 import { WorkerHandoffSchema } from "../../src/domain/worker-handoff.js";
 import type { CoordinationTransaction } from "../../src/domain/worker-coordination-state.js";
 import { correlationIds, projectActivity } from "../../src/observability/activity-projection.js";
@@ -86,5 +87,27 @@ it("records a durable coverage gap instead of inventing a missing session mappin
     await projected.append({ ...f.transaction, subjects: [{ ...f.subject, resources: { eventStreamId: f.workerId } }] });
     expect(await activity.read(f.workerId, 0, 100)).toEqual([]);
     expect(activity.health()).toMatchObject({ degraded: true, dropped: 3 });
+  } finally { await activity.close(); }
+});
+
+it("keeps historical audits but skips only clock samples during activity recovery", async () => {
+  const { activity, durable, projected } = await setup();
+  try {
+    for (const unit of ["wall-clock-ms", "tokens"] as const) {
+      const f = fixture();
+      const budget = createWorkerBudgetRecord(WorkerBudgetDeclarationSchema.parse({
+        resource: "session", allocation: { unit, amount: 1_000 },
+      }), f.now);
+      await durable.append({ subjects: [{ ...f.subject, budget }], audits: [
+        { ...f.audit, operation: "budget-observe", outcome: "OBSERVED" },
+        { ...f.audit, auditId: randomUUID(), operation: "budget-enforce", outcome: "SOFT-NOTIFIED" },
+      ] });
+      const state = await projected.load();
+      expect(state.audits.filter(a => a.subjectId === f.workerId)).toHaveLength(2);
+      const events = await activity.readSession(f.sessionId, 0, 100);
+      expect(events.map(e => e.coordination?.operation)).toEqual(
+        unit === "wall-clock-ms" ? ["budget-enforce"] : ["budget-observe", "budget-enforce"],
+      );
+    }
   } finally { await activity.close(); }
 });

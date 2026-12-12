@@ -29,6 +29,10 @@ export function activityCoordinationStore(store: WorkerCoordinationRepository, a
       }).catch(() => undefined);
     };
     for (const audit of transaction.audits ?? []) {
+      // Old brokers audited every clock tick. Keep those audits in the authority log, but
+      // do not repopulate the expiring activity feed with them on every recovery.
+      if (audit.operation === "budget-observe"
+        && subjects.get(audit.subjectId)?.budget?.declaration.allocation.unit === "wall-clock-ms") continue;
       const key = `coordination:audit:${audit.auditId}`;
       await emit(audit.subjectId, key, { kind: audit.operation === "lifecycle" ? "worker.lifecycle" : "worker.control",
         operation: audit.operation === "lifecycle" ? "lifecycle" : "control", provenance: "broker", occurredAt: audit.occurredAt,

@@ -226,10 +226,151 @@ describe("WorkerBudgetEnforcer", () => {
     } finally { subject.close(); }
   });
 
+  it("writes only four enforcement transitions over 90 minutes and never samples wall time", async () => {
+    const context = await harness();
+    const enqueueBroker = vi.fn(async () => undefined);
+    const telemetry = vi.fn(async () => ({}));
+    const subject = enforcer({ ...context, enqueueBroker, telemetry });
+    await registerBudget(subject, context.registry.worker, declaration("wall-clock-ms", 5_400_000));
+    const append = vi.spyOn(context.store, "append").mockResolvedValue(undefined);
+    const observe = vi.spyOn(context.coordination, "observeBudget");
+    const check = vi.spyOn(context.coordination, "checkWallClockDeadline");
+    vi.useFakeTimers();
+    try {
+      await subject.start();
+      for (let second = 1; second <= 5_400; second++) {
+        context.advance(1_000);
+        if (second === 5_400) expect(() => subject.assertMayConsume(WORKER_ID)).toThrow(/hard budget/);
+        await vi.advanceTimersByTimeAsync(1_000);
+        if (second === 4_319) expect(append).not.toHaveBeenCalled();
+        if (second === 4_320) expect(enqueueBroker).toHaveBeenCalledOnce();
+        if (second === 5_399) expect(context.registry.stop).not.toHaveBeenCalled();
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(enqueueBroker).toHaveBeenCalledOnce();
+      expect(context.registry.stop).toHaveBeenCalledOnce();
+      expect(telemetry).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
+      expect(check).toHaveBeenCalledTimes(3); // startup, soft, hard
+      expect(append.mock.calls.map(([tx]) => tx.audits?.[0]?.operation)).toEqual(Array(4).fill("budget-enforce"));
+    } finally { subject.close(); }
+  });
+
+  it("catches up after sleep without waiting out the original timeout or sending a late warning", async () => {
+    const context = await harness();
+    const enqueueBroker = vi.fn(async () => undefined);
+    const subject = enforcer({ ...context, enqueueBroker });
+    await registerBudget(subject, context.registry.worker, declaration("wall-clock-ms", 60_000));
+    vi.spyOn(context.store, "append").mockResolvedValue(undefined);
+    vi.useFakeTimers();
+    try {
+      await subject.start();
+      context.advance(90_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(context.registry.stop).toHaveBeenCalledOnce();
+      expect(enqueueBroker).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(context.registry.stop).toHaveBeenCalledOnce();
+    } finally { subject.close(); }
+  });
+
+  it("does not postpone the hard deadline while retrying a failed warning", async () => {
+    const context = await harness();
+    const enqueueBroker = vi.fn(async () => { throw new Error("offline"); });
+    const subject = enforcer({ ...context, enqueueBroker });
+    await registerBudget(subject, context.registry.worker);
+    vi.spyOn(context.store, "append").mockResolvedValue(undefined);
+    vi.useFakeTimers();
+    try {
+      await subject.start();
+      context.advance(800);
+      await vi.advanceTimersByTimeAsync(800);
+      expect(enqueueBroker).toHaveBeenCalledOnce();
+      expect(context.registry.stop).not.toHaveBeenCalled();
+      context.advance(200);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(context.registry.stop).toHaveBeenCalledOnce();
+      expect(enqueueBroker).toHaveBeenCalledOnce();
+    } finally { subject.close(); }
+  });
+
+  it("refuses new durable clock samples even when submitted directly", async () => {
+    const context = await harness();
+    await registerBudget(enforcer(context), context.registry.worker);
+    const append = vi.spyOn(context.store, "append");
+    await expect(context.coordination.observeBudget({
+      mutationId: "legacy-tick", subjectId: WORKER_ID, reason: "poll",
+      measurement: { status: "known", amount: 100, source: "wall-clock", unit: "wall-clock-ms",
+        quality: "approximate", observedAt: new Date(BASE_MS + 100).toISOString(), staleAfterMs: 10_000 },
+    })).rejects.toThrow(/derived from worker start/);
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it("reschedules extensions and applies reductions against elapsed time without observations", async () => {
+    const context = await harness();
+    const enqueueBroker = vi.fn(async () => undefined);
+    const subject = enforcer({ ...context, enqueueBroker });
+    await registerBudget(subject, context.registry.worker);
+    vi.spyOn(context.store, "append").mockResolvedValue(undefined);
+    vi.useFakeTimers();
+    try {
+      await subject.start();
+      context.advance(700);
+      await vi.advanceTimersByTimeAsync(700);
+      await context.coordination.adjustBudget({ subjectId: WORKER_ID, mutationId: "extend", expectedRevision: 1,
+        direction: "extend", amount: 1_000, reason: "more time" });
+      context.advance(500);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(enqueueBroker).not.toHaveBeenCalled();
+      expect(context.registry.stop).not.toHaveBeenCalled();
+      const reduced = await context.coordination.adjustBudget({ subjectId: WORKER_ID, mutationId: "reduce",
+        expectedRevision: 2, direction: "reduce", amount: 900, reason: "less time" });
+      expect(reduced.budget).toMatchObject({ measurement: { amount: 1_200 }, enforcement: { state: "hard-reached" } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(context.registry.stop).toHaveBeenCalledOnce();
+    } finally { subject.close(); }
+  });
+
+  it("enforces a silent worker registered before the runtime becomes visible", async () => {
+    const context = await harness();
+    const subject = enforcer(context);
+    const get = vi.spyOn(context.registry, "get").mockImplementation(() => { throw new Error("starting"); });
+    vi.spyOn(context.store, "append").mockResolvedValue(undefined);
+    vi.useFakeTimers();
+    try {
+      await subject.start();
+      await registerBudget(subject, context.registry.worker, declaration("wall-clock-ms", 6_000));
+      get.mockRestore();
+      context.advance(5_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      context.advance(1_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(context.registry.stop).toHaveBeenCalledOnce();
+    } finally { subject.close(); }
+  });
+
+  it("skips a pending warning if recovery happens after the hard deadline", async () => {
+    const context = await harness();
+    const enqueueBroker = vi.fn(async () => undefined);
+    await registerBudget(enforcer(context), context.registry.worker);
+    context.advance(800);
+    await context.coordination.checkWallClockDeadline(WORKER_ID);
+    context.advance(500);
+    const coordination = await context.restartCoordination();
+    const subject = enforcer({ ...context, coordination, enqueueBroker });
+    try {
+      await subject.start();
+      expect(enqueueBroker).not.toHaveBeenCalled();
+      expect(context.registry.stop).toHaveBeenCalledOnce();
+      expect(coordination.getBudget(WORKER_ID)?.enforcement.state).toBe("hard-stop-requested");
+    } finally { subject.close(); }
+  });
+
   it("coalesces periodic checks and observation callbacks into one check per interval", async () => {
     const context = await harness();
     const subject = enforcer(context);
-    await registerBudget(subject, context.registry.worker, declaration("wall-clock-ms", 1_000_000));
+    await registerBudget(subject, context.registry.worker, declaration("tokens", 1_000_000));
+    context.registry.observation.tokenCount = 100;
     // Preserve real service notifications while making the timer test independent of disk latency.
     vi.spyOn(context.store, "append").mockResolvedValue(undefined);
     const observe = vi.spyOn(context.coordination, "observeBudget");
@@ -254,7 +395,7 @@ describe("WorkerBudgetEnforcer", () => {
       return {};
     });
     const subject = enforcer({ ...context, telemetry });
-    await registerBudget(subject, context.registry.worker, declaration("wall-clock-ms", 1_000_000));
+    await registerBudget(subject, context.registry.worker, declaration("tokens", 1_000_000));
     vi.spyOn(context.store, "append").mockResolvedValue(undefined);
     vi.useFakeTimers();
     try {

@@ -37,6 +37,9 @@ import {
   WorkerBudgetRecordSchema,
   WorkerProviderRemainingSchema,
   createWorkerBudgetRecord,
+  monotonicBudgetMeasurement,
+  monotonicProviderRemaining,
+  wallClockBudgetAt,
   workerBudgetEnforcementTransitionAllowed,
   workerBudgetThresholdEnforcement,
   type WorkerBudgetAdjustmentDirection,
@@ -429,6 +432,37 @@ export class WorkerCoordinationService {
     });
   }
 
+  /** A delayed timer must evaluate the current revision inside the same lock as adjustments.
+   * Only a threshold transition earns a durable receipt, before any external side effect. */
+  async checkWallClockDeadline(subjectId: string): Promise<WorkerBudgetRecord> {
+    return this.exclusive(async () => {
+      this.assertReady();
+      const subject = this.requireBudgetableSubject(subjectId);
+      const current = this.requireBudget(subject);
+      if (current.declaration.allocation.unit !== "wall-clock-ms") {
+        throw new WorkerCoordinationError("BUDGET_UNIT_MISMATCH", "Only wall-clock budgets have deadlines");
+      }
+      const now = this.now();
+      const snapshot = wallClockBudgetAt(current, subject.origin.createdAt, now);
+      const enforcement = observedBudgetEnforcement(snapshot, now);
+      if (enforcement.state === current.enforcement.state) return current;
+
+      const mutationId = `worker-budget:deadline:${subjectId}:r${current.revision}:${enforcement.state}`;
+      const input = { mutationId, reason: "worker wall-clock deadline" };
+      const requestHash = hashBudgetRequest(input);
+      if (this.replayBudget(mutationId, "budget-enforce", requestHash)) return current;
+      const budget = WorkerBudgetRecordSchema.parse({ ...snapshot, enforcement, updatedAt: now });
+      const updated = OwnershipSubjectSchema.parse({ ...subject, budget, updatedAt: now });
+      const result = this.budgetResult(mutationId, "budget-enforce", subjectId, budget, true);
+      await this.persistBudgetReceipt(result, requestHash, {
+        subjects: [updated],
+        audits: [this.budgetAudit(input, "budget-enforce", updated, enforcement.state.toUpperCase())],
+      });
+      this.notifyBudgetUpdate(subjectId, budget);
+      return budget;
+    });
+  }
+
   async observeBudget(input: ObserveBudgetInput): Promise<WorkerBudgetMutationResult> {
     return this.exclusive(async () => {
       this.assertReady();
@@ -456,6 +490,9 @@ export class WorkerCoordinationService {
         );
       }
 
+      if (current.declaration.allocation.unit === "wall-clock-ms") {
+        throw new WorkerCoordinationError("BUDGET_UNIT_MISMATCH", "Wall-clock usage is derived from worker start time");
+      }
       const nextMeasurement = monotonicBudgetMeasurement(current.measurement, measurement);
       const nextProviderRemaining = monotonicProviderRemaining(
         current.providerRemaining,
@@ -548,7 +585,7 @@ export class WorkerCoordinationService {
 
       const now = this.now();
       const candidate: WorkerBudgetRecord = {
-        ...current,
+        ...wallClockBudgetAt(current, subject.origin.createdAt, now),
         declaration: { ...current.declaration, allocation: allocation.data },
         revision: current.revision + 1,
         enforcement: { state: "active" },
@@ -2600,47 +2637,6 @@ function hashRegisterSubjectInput(input: RegisterSubjectInput): string {
 
 function hashBudgetRequest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
-}
-
-function monotonicBudgetMeasurement(
-  current: WorkerBudgetMeasurement,
-  observed: WorkerBudgetMeasurement,
-): WorkerBudgetMeasurement {
-  if (observed.status === "unknown") {
-    if (current.status === "known") return current;
-    if (
-      current.observedAt !== undefined
-      && observed.observedAt !== undefined
-      && Date.parse(observed.observedAt) < Date.parse(current.observedAt)
-    ) {
-      return current;
-    }
-    return observed;
-  }
-  if (current.status === "unknown") return observed;
-  if (
-    observed.unit !== current.unit
-    || Date.parse(observed.observedAt) < Date.parse(current.observedAt)
-    || observed.amount < current.amount
-  ) {
-    return current;
-  }
-  return observed;
-}
-
-function monotonicProviderRemaining(
-  current: WorkerProviderRemaining,
-  observed: WorkerProviderRemaining | undefined,
-): WorkerProviderRemaining {
-  if (observed === undefined) return current;
-  if (
-    current.status === "available"
-    && observed.status === "available"
-    && Date.parse(observed.observedAt) < Date.parse(current.observedAt)
-  ) {
-    return current;
-  }
-  return observed;
 }
 
 function observedBudgetEnforcement(
