@@ -303,25 +303,14 @@ export class CodexProviderAdapter implements ProviderAdapter {
   }
 
   private findNativeSessionId(session: SessionRecord): string {
-    const bindings = this.options.codexConversations;
-    const unavailable = () => new CodexResumeError(
-      `The exact Codex conversation binding for Cyberdeck thread ${session.id} is unavailable`,
-    );
-    const readBindings = <T>(read: (store: CodexConversationBindingStore) => T): T | undefined => {
-      if (!bindings) return undefined;
-      try { return read(bindings); }
-      catch (cause) { throw Object.assign(unavailable(), { cause }); }
-    };
-    const lookup = readBindings(store => store.lookupSync(session.id));
-    const binding = lookup?.binding;
-    if (binding || lookup?.invalid) {
-      const header = binding && !lookup?.conflict ? readSessionHeader(binding.transcriptPath) : undefined;
-      if (binding && binding.cwd === session.cwd && header?.metadata.id === binding.nativeSessionId
-        && header.metadata.cwd === session.cwd
-        && (header.claims.size === 0 || header.claims.size === 1 && header.claims.has(session.id))) {
+    const binding = this.options.codexConversations?.readSync(session.id);
+    if (binding !== undefined) {
+      const metadata = readSessionMetadata(binding.transcriptPath);
+      if (binding.cwd === session.cwd && metadata?.id === binding.nativeSessionId && metadata.cwd === session.cwd
+        && !this.options.codexConversations!.claimantsSync(binding.nativeSessionId).some((id) => id !== session.id)) {
         return binding.nativeSessionId;
       }
-      throw unavailable();
+      throw new CodexResumeError(`The exact Codex conversation binding for Cyberdeck thread ${session.id} is unavailable`);
     }
     const sessionsDirectory = this.options.sessionsDirectory
       ?? join(
@@ -353,8 +342,7 @@ export class CodexProviderAdapter implements ProviderAdapter {
       }
     }
 
-    if (candidates.length !== 1 || owners.get(candidates[0]!)?.size !== 1
-      || readBindings(store => store.canClaimSync(session.id, candidates[0]!)) === false) {
+    if (candidates.length !== 1 || owners.get(candidates[0]!)?.size !== 1) {
       throw new CodexResumeError(
         `Could not identify one exact provider-native Codex conversation for Cyberdeck thread ${session.id}`,
       );
@@ -394,6 +382,10 @@ function candidateDayDirectories(root: string, timestamp: number): string[] {
 interface CodexSessionHeader {
   metadata: { id: string; timestamp: string; cwd: string };
   claims: Set<string>;
+}
+
+function readSessionMetadata(path: string): CodexSessionHeader["metadata"] | undefined {
+  return readSessionHeader(path)?.metadata;
 }
 
 /** Synchronous resume never scans a growing rollout. Late markers require a durable binding. */
