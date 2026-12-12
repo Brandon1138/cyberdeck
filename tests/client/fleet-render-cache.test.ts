@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { FleetRenderGate } from "../../src/client/fleet/render-gate.js";
 import { renderTreeThread } from "../../src/client/fleet/render-tree.js";
-import { renderCursorlessPickerFrame } from "../../src/client/fleet/picker-orchestrator.js";
+import { renderCursorlessPickerFrame } from "../../src/client/fleet/picker-frame.js";
 import { normalizeState } from "../../src/client/fleet/normalize.js";
 import { assistantPreview } from "../../src/client/fleet/visit-state.js";
 import { createVisitPreferenceSaver } from "../../src/client/fleet/visit-preferences.js";

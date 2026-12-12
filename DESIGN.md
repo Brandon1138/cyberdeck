@@ -242,10 +242,56 @@ is never called live or silently treated as historical. It does not clutter the 
 
 ### Footer and Detail
 
-The footer keeps navigation, fold, open/start, new Orc, and help controls short. It adds event actions
-in Attention and the delete action during the explicit stop/delete ladder. `?` exposes the full
-keyboard help; `/project` and `/ack` are also discoverable in the slash palette. Metadata and event
-explanations appear in selected detail, not duplicate rows beneath every branch.
+```text
+  ▾ ~/code/personal/cyberdeck
+▌ • Task title                 Codex Sol · high  Working      Beginning of latest reply…         2m
+  ▸ ~/code/other · 3 threads
+```
+
+The row order is fixed at both full and multiplexed widths:
+
+- Every navigable row opens with a two-cell gutter: `▌ ` when focused, two spaces otherwise. Thread titles therefore sit two cells inside their project heading.
+- The left rule is the only selection signal that depends on rendering rather than content, and it is a plain glyph, so focus survives `--no-color`. The focused title also goes bold and brighter; unselected titles are Cool Ash.
+- `·` marks every thread except a live one, which takes the filled `•`. The marker takes Completion Green for `Done`, Attention Amber for `Needs input`, Failure Red for `Failed`, Live Ice for `Working`, and Cool Ash otherwise. Both glyphs are one cell wide, so the shape change never shifts a column. The status label follows the same color rule, without the glyph.
+- Wide rows allocate roughly 36 percent to the task name, up to `20ch` to model/effort, `14ch` to literal status and `5ch` to age. Preview uses remaining space. Literal state and owner sigils retain priority; custody conflicts are budgeted ahead of supplementary PR/worktree columns.
+- In the ownership tree, the title carries a role word only where a row departs from a managed worker: `Orc` for an orchestrator, `native` for an observed native worker. A managed worker has none, so the Orcs are the labelled rows.
+- A row a terminal currently holds adds `open` after its status; a terminal that only views it adds `watching`. This is the broker's attachment state, not a guess from tmux panes. A headless session adds nothing, so the marker appears only on the few rows that have one.
+- Provider, worker role, sandbox, and raw session ID are not permanent columns. Show provider only as part of an unambiguous friendly model label. Put deeper metadata in thread detail or diagnostics.
+- Age is right-aligned and based on the latest meaningful prompt, assistant completion, or lifecycle transition. Selection, attachment, and Fleet refresh do not reset it.
+- A renamed title overrides the normalized initial task title and persists across restarts.
+
+At `80` to `99` columns, the same single-line structure is retained with narrower title, identity, and preview columns.
+
+```text
+▌ · Create iPhoneDoctor…  Opus · high  Idle       Shader background is ready…  2m
+```
+
+Below `80` columns, preview, PR and worktree columns yield to the task name. Model becomes a readable model name without effort and retains the `~` uncertainty marker. In `50`–`79` column panes, a concrete custody conflict takes that row's model slot, preserving model names on its healthy siblings; age yields below `60` if needed. Model can disappear in still narrower panes; below `45`, age also yields. Literal status and ownership remain legible. Full canonical model/effort and available metadata appear in selected detail; no new provider abbreviations are introduced. Every row stays single-line and is measured in terminal display cells, including non-ASCII paths and graphemes.
+
+Lease custody is not a permanent column either. `legacy`, `unowned`, and `adoptable` describe a lease an operator has no move to make about, and nearly every worker carries one, so no unowned state prints on a row; a group that shares one still states it once on its section heading, and the full five-field breakdown stays behind `ctrl+l`. The only tag left on a row is `conflict` or `anomaly`, which says the broker is contradicting itself.
+
+### Owner Sigils
+
+Provenance is a shape, not a hue. Every orchestrator wears a deterministic one-cell sigil drawn from `◆ ◇ ▲ △ ■ □ ● ○`, and the same sigil closes every worker row that orchestrator's lease currently holds. The glyph is a pure function of the durable controller identity, so it is the same across redraws, across `--no-color`, and across broker restarts, with no ledger to allocate or reconcile. A ninth concurrent orchestrator falls back to letters rather than to a shape nobody can tell apart at a glance; a collision moves the junior party, never the orchestrator the operator has been reading all session.
+
+```text
+  ▾ ~/code/personal/cyberdeck
+▌ • Orc alpha                  Opus · high    Working      Dispatching wave two…              2m  ◆
+  · Worker one                 Sol · high     Working      Rewriting the projection…          1m  ◆
+  · Worker two                 Sol · high     Idle          Tests pass…                       4m  ▲
+  · Worker three               Sol · high     Idle          Branch pushed…                    9m  ⊘
+  · Worker four                Opus · high    Idle          Scratch run…                     22m
+```
+
+Three states, not two:
+
+- A sigil means the lease substrate says that orchestrator holds this worker right now. Ownership is read from the current lease controller, never from the creator recorded at dispatch and never from the folder a row is grouped under — grouping is navigation, not authority. An adopted worker wears its new owner's sigil the moment the lease moves.
+- `⊘` means the worker was dispatched by an orchestrator and no controller holds it now. It is not the dead orchestrator's sigil, because nothing owns it, and it is not blank, because blank means something else.
+- No sigil at all means no controller ever held it: the operator started this one themselves. Absence is the mark, and there is no sigil for "you".
+
+Selection is also the ownership lens. While the selected row is an orchestrator, every worker row that orchestrator does not own drops to low intensity, and moving the selection off the row restores them. There is no mode, no keybinding, and no filtering of the navigation model — only intensity changes, so nothing the operator can act on is ever hidden. Roster rows never dim: the roster is what the sigil is being compared against. Under `--no-color` the lens is a deliberate no-op, since the sigils themselves are legible without it.
+
+Six broker-side custody hues shipped here first and were retired by this design. A hue can say "these rows go together" but never *which* orchestrator, because the only thing it could be matched against was the same hue again; and spending six palette slots on provenance broke the rule that color in this list carries state alone.
 
 ### Attention States
 
