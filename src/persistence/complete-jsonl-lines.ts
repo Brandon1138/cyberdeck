@@ -12,14 +12,21 @@ export async function* completeJsonlLines(path: string): AsyncGenerator<string> 
 }
 
 /** The caller retains the descriptor so it can verify file identity after replay. */
-export async function* committedFileLines(file: FileHandle | undefined): AsyncGenerator<string> {
+export async function* committedFileLines(file: FileHandle | undefined, options: {
+  offset?: number;
+  chunk?: (bytes: Buffer) => void;
+  tail?: (bytes: Buffer) => void;
+} = {}): AsyncGenerator<string> {
   if (!file) return;
+  let offset = options.offset ?? 0;
   let fragments: Buffer[] = [];
   for (;;) {
     const chunk = Buffer.allocUnsafe(64 * 1024);
-    const { bytesRead } = await file.read(chunk);
+    const { bytesRead } = await file.read(chunk, 0, chunk.length, offset);
     if (!bytesRead) break;
+    offset += bytesRead;
     const buffer = chunk.subarray(0, bytesRead);
+    options.chunk?.(buffer);
     let start = 0;
     let newline: number;
     while ((newline = buffer.indexOf(10, start)) !== -1) {
@@ -30,4 +37,5 @@ export async function* committedFileLines(file: FileHandle | undefined): AsyncGe
     }
     if (start < buffer.length) fragments.push(buffer.subarray(start));
   }
+  if (fragments.length) options.tail?.(Buffer.concat(fragments));
 }
