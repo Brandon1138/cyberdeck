@@ -627,6 +627,7 @@ describe("OrchestratorManager", () => {
         cwd: "/repo/two",
         scope: "fleet",
         name: "codex successor",
+        projectRoot: "/repo/project",
         createdBy,
         capabilities: [...capabilities],
       });
@@ -643,6 +644,7 @@ describe("OrchestratorManager", () => {
         orchestratorScope: "fleet",
         cwd: "/repo/two",
         name: "codex successor",
+        projectRoot: "/repo/project",
         providerInstructions: expect.stringContaining("Before every cyberdeck_orchestrator_create, ask the operator in your current conversation and wait for an express yes."),
       }), undefined, expect.any(Function), undefined, undefined);
       const prompt = (start.mock.calls[0]![0] as { providerInstructions: string }).providerInstructions;

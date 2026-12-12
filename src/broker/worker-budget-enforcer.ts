@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { SessionRecord } from "../domain/session.js";
 import type { ControllerIdentity, OwnershipMutationResult } from "../domain/worker-coordination.js";
 import {
+  nextWallClockCheck,
   type WorkerBudgetDeclaration,
   type WorkerBudgetMeasurement,
   type WorkerBudgetRecord,
@@ -37,6 +38,7 @@ type BudgetRegistry = Pick<
 type BudgetCoordination = Pick<
   WorkerCoordinationService,
   | "advanceBudgetEnforcement"
+  | "checkWallClockDeadline"
   | "getBudget"
   | "listSubjects"
   | "observeBudget"
@@ -102,8 +104,9 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
   private readonly providerTelemetryStaleAfterMs: number;
   private readonly unsubscribes: Array<() => void> = [];
   private readonly scheduled = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly deadlines = new Map<string, number>();
+  private readonly launching = new Set<string>();
   private readonly tails = new Map<string, Promise<void>>();
-  private readonly lastCheckedAt = new Map<string, number>();
   private interval: ReturnType<typeof setInterval> | undefined;
   private started = false;
 
@@ -121,7 +124,7 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
     this.started = true;
     this.unsubscribes.push(
       this.options.registry.onSessionUpdate((workerId) => this.schedule(workerId)),
-      this.options.coordination.onBudgetUpdate((workerId) => this.schedule(workerId)),
+      this.options.coordination.onBudgetUpdate((workerId) => this.schedule(workerId, "changed")),
     );
     try {
       await this.refreshAll();
@@ -130,11 +133,9 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
       throw error;
     }
     this.interval = setInterval(() => {
-      // Use the same scheduler as registry/budget notifications; a second direct refreshAll
-      // used to race each observation's follow-up timer and persist duplicate measurements.
-      for (const subject of this.options.coordination.listSubjects()) {
-        if (subject.subjectKind === "worker" && subject.budget !== undefined) this.schedule(subject.subjectId);
-      }
+      // A wall-clock jump or laptop sleep can leave a monotonic timeout far in the future.
+      const now = this.now();
+      for (const [id, at] of this.deadlines) if (at <= now) this.runScheduled(id);
     }, this.intervalMs);
     this.interval.unref();
   }
@@ -146,12 +147,21 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
     this.interval = undefined;
     for (const timer of this.scheduled.values()) clearTimeout(timer);
     this.scheduled.clear();
+    this.deadlines.clear();
+    this.launching.clear();
     for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
   }
 
   assertMayConsume(sessionId: string): void {
-    const state = this.options.coordination.getBudget(sessionId)?.enforcement.state;
-    if (state !== "hard-reached" && state !== "hard-stop-requested") return;
+    const budget = this.options.coordination.getBudget(sessionId);
+    if (!budget) return;
+    const { unit, amount } = budget.declaration.allocation;
+    const state = budget.enforcement.state;
+    if (state !== "hard-reached" && state !== "hard-stop-requested") {
+      if (unit !== "wall-clock-ms") return;
+      const record = this.session(sessionId);
+      if (!record || this.now() - Date.parse(record.createdAt) < amount) return;
+    }
     throw Object.assign(
       new Error(`Worker ${sessionId} hard budget reached; further work refused`),
       { code: "WORKER_BUDGET_EXHAUSTED" as const },
@@ -187,10 +197,15 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
       reason: input.declaration ? `register broker-owned scoped budget for worker ${input.record.id}` : "register worker at launch",
     });
     this.captureCredential(input.controller, result);
-    if (this.started && input.declaration) this.schedule(input.record.id, true);
+    if (this.started && input.declaration) {
+      // Registration precedes registry visibility. Even a silent worker needs a deadline.
+      this.launching.add(input.record.id);
+      this.schedule(input.record.id, "changed");
+    }
   }
 
   async markLaunchFailed(input: { workerId: string; reason: string }): Promise<void> {
+    this.launching.delete(input.workerId);
     await this.options.coordination.reconcileLifecycle({
       mutationId: `worker-budget:launch-failed:${input.workerId}`,
       subjectId: input.workerId,
@@ -210,20 +225,31 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
     const previous = this.tails.get(workerId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(() => this.refreshWorker(workerId));
     this.tails.set(workerId, next);
+    let retry = true;
     try {
       await next;
+      retry = false;
     } finally {
-      if (this.tails.get(workerId) === next) this.tails.delete(workerId);
+      if (this.tails.get(workerId) === next) {
+        this.tails.delete(workerId);
+        this.schedule(workerId, retry ? "retry" : "checked");
+      }
     }
   }
 
   private async refreshWorker(workerId: string): Promise<void> {
-    this.lastCheckedAt.set(workerId, this.now());
     let budget = this.options.coordination.getBudget(workerId);
     if (budget === undefined) return;
     const record = this.session(workerId);
     if (record === undefined) return;
 
+    if (budget.declaration.allocation.unit === "wall-clock-ms") {
+      if (this.options.registry.workerTruth(workerId).terminal) return;
+      // If recovery missed both thresholds, stop directly instead of delivering a stale nudge.
+      const current = await this.options.coordination.checkWallClockDeadline(workerId);
+      await this.enforcePending(record, this.options.coordination.getBudget(workerId) ?? current);
+      return;
+    }
     await this.enforcePending(record, budget);
     budget = this.options.coordination.getBudget(workerId) ?? budget;
     if (this.options.registry.workerTruth(workerId).terminal) return;
@@ -251,7 +277,7 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
     const runtime = this.options.registry.workerBudgetObservation(record.id);
     const telemetry = await this.providerTelemetry(record, budget, runtime);
     const providerRemaining = this.providerRemaining(telemetry);
-    const measurement = this.measurement(record, budget, runtime, telemetry, observedAt);
+    const measurement = this.measurement(budget, runtime, telemetry, observedAt);
     if (measurement === undefined && providerRemaining === undefined) return undefined;
     const nextMeasurement = measurement ?? budget.measurement;
     const fingerprint = stableHash({
@@ -268,7 +294,6 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
   }
 
   private measurement(
-    record: SessionRecord,
     budget: WorkerBudgetRecord,
     runtime: WorkerBudgetObservation,
     telemetry: ParsedProviderBudgetTelemetry,
@@ -276,17 +301,6 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
   ): WorkerBudgetMeasurement | undefined {
     const unit = budget.declaration.allocation.unit;
     const staleAfterMs = Math.max(MIN_STALE_AFTER_MS, this.intervalMs * 3);
-    if (unit === "wall-clock-ms") {
-      return {
-        status: "known",
-        unit,
-        amount: Math.max(0, this.now() - Date.parse(record.createdAt)),
-        source: "wall-clock",
-        quality: "approximate",
-        observedAt,
-        staleAfterMs,
-      };
-    }
     if (unit === "tokens") {
       // Provider and terminal token counters are scoped to one process generation: a resume
       // restarts them at zero. The prior generation's accumulated total becomes the new
@@ -414,26 +428,38 @@ export class WorkerBudgetEnforcer implements WorkerBudgetGate {
     return this.options.coordination.advanceBudgetEnforcement(input);
   }
 
-  private schedule(workerId: string, immediate = false): void {
-    if (!this.started || this.options.coordination.getBudget(workerId) === undefined) return;
-    if (this.scheduled.has(workerId)) return;
-    const elapsed = this.now() - (this.lastCheckedAt.get(workerId) ?? 0);
-    const delay = this.tails.has(workerId) ? this.intervalMs
-      : immediate ? 0 : Math.max(0, this.intervalMs - elapsed);
-    const timer = setTimeout(() => {
-      this.scheduled.delete(workerId);
-      // A slow in-flight read or another trigger may have refreshed since this timer was armed.
-      if (this.tails.has(workerId) || (!immediate
-        && this.now() - (this.lastCheckedAt.get(workerId) ?? 0) < this.intervalMs)) {
-        this.schedule(workerId);
-        return;
+  private schedule(workerId: string, trigger: "update" | "changed" | "retry" | "checked" = "update"): void {
+    if (!this.started || this.tails.has(workerId)) return;
+    const budget = this.options.coordination.getBudget(workerId);
+    if (!budget || (trigger === "update" && this.scheduled.has(workerId) && !this.launching.has(workerId))) return;
+    clearTimeout(this.scheduled.get(workerId));
+    this.scheduled.delete(workerId);
+    this.deadlines.delete(workerId);
+    const record = this.session(workerId);
+    let delay = trigger === "checked" || trigger === "retry" ? this.intervalMs : 0;
+    if (!record) {
+      if (!this.launching.has(workerId)) return;
+      delay = this.intervalMs;
+    } else {
+      this.launching.delete(workerId);
+      if (budget.enforcement.state === "hard-stop-requested" || this.options.registry.workerTruth(workerId).terminal) return;
+      if (budget.declaration.allocation.unit === "wall-clock-ms") {
+        const now = this.now();
+        const at = nextWallClockCheck(budget, record.createdAt, now, trigger === "retry" ? this.intervalMs : 0);
+        delay = Math.min(2_147_483_647, Math.max(0, at - now));
+        this.deadlines.set(workerId, at);
       }
-      void this.refresh(workerId).catch((error) => {
-        this.options.onBackgroundError?.(workerId, error);
-      });
-    }, delay);
+    }
+    const timer = setTimeout(() => this.runScheduled(workerId), delay);
     timer.unref();
     this.scheduled.set(workerId, timer);
+  }
+
+  private runScheduled(workerId: string): void {
+    clearTimeout(this.scheduled.get(workerId));
+    this.scheduled.delete(workerId);
+    this.deadlines.delete(workerId);
+    void this.refresh(workerId).catch(error => this.options.onBackgroundError?.(workerId, error));
   }
 
   private session(workerId: string): SessionRecord | undefined {

@@ -9,6 +9,7 @@ import type { LaunchReservation, SessionLookupPort, SessionStartPort, SessionLau
 import type { StrigoiAdmissionPort, StrigoiInspection, StrigoiRepository } from "./strigoi-ports.js";
 import { loadStrigoiPrompt, type StrigoiPromptOptions } from "./strigoi-prompt.js";
 import { legacyRetirementMatches } from "../domain/strigoi-legacy-retirement.js";
+import { StrigoiSuccessionRetry, storageFailure, type SuccessionWait } from "./strigoi-succession-retry.js";
 
 const RETRY_DELAYS = [1000, 5000, 30000] as const;
 const errorCode = (error: unknown): string => typeof error === "object" && error !== null && "code" in error ? String(error.code) : "LAUNCH_FAILED";
@@ -47,11 +48,19 @@ export interface StrigoiLifecycleOptions extends StrigoiPromptOptions {
 export class StrigoiLifecycle {
   private disposed = false;
   private epoch = 0;
+  private wakeVersion = 0;
   private pending: Promise<void> | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private succession?: { recover(state: StrigoiState): Promise<void> };
-  constructor(private readonly options: StrigoiLifecycleOptions) {}
-  attachSuccession(succession: { recover(state: StrigoiState): Promise<void> }): void { this.succession = succession; }
+  private now = () => Date.now();
+  readonly retry: StrigoiSuccessionRetry;
+  constructor(private readonly options: StrigoiLifecycleOptions) {
+    this.retry = new StrigoiSuccessionRetry(options, () => this.now(), due => this.wakeSuccession(due));
+  }
+  attachSuccession(succession: { recover(state: StrigoiState): Promise<void> }, now?: () => number): void {
+    this.succession = succession;
+    if (now) this.now = now;
+  }
   successionEpoch(): number { return this.epoch; }
   permitsSuccession(epoch: number): boolean { return !this.disposed && epoch === this.epoch; }
   async retirement(sessionId: string, generation: number): Promise<"confirmed" | "unknown"> {
@@ -61,7 +70,38 @@ export class StrigoiLifecycle {
     return record.generation === generation && state.legacyRetirements?.some(receipt => legacyRetirementMatches(receipt, record))
       ? "confirmed" : "unknown";
   }
-  wakeSuccession(due: number): void { if (!this.disposed) this.schedule(due); }
+  wakeSuccession(due: number): void {
+    if (this.disposed) return;
+    if (due <= this.now()) {
+      if (!this.retry.signal()) return;
+      this.wakeVersion++;
+    }
+    this.schedule(due);
+  }
+
+  /** Schedule against the latest phase, including mutations published by a yielding step. */
+  async driveSuccession(drive: (epoch: number) => Promise<SuccessionWait | "idle">): Promise<StrigoiInspection> {
+    const epoch = this.epoch, wakeVersion = this.wakeVersion;
+    try {
+      const result = await drive(epoch);
+      const state = await this.options.repository.read();
+      if (this.permitsSuccession(epoch)) {
+        if (result === "idle") this.retry.reset();
+        else this.retry.wait(state, epoch, result, wakeVersion !== this.wakeVersion);
+      }
+      return this.inspection(state);
+    } catch (error) {
+      if (errorCode(error) === "STRIGOI_STALE_TRANSITION") throw error;
+      // The failed effect may have published a new phase. Preserve the original failure
+      // even if the journal itself is unreadable, and never acknowledge a failed write.
+      const state = await this.options.repository.read().catch(() => undefined);
+      if (this.permitsSuccession(epoch)) {
+        if (state) this.retry.observe(state, epoch);
+        if (wakeVersion === this.wakeVersion || storageFailure(error)) this.retry.failed(error, state);
+      }
+      throw error;
+    }
+  }
 
   /** Core boot calls this before exposing the socket; no provider work is performed here. */
   async quiesce(): Promise<void> { await this.freeze(await this.options.repository.read()); }
@@ -84,9 +124,10 @@ export class StrigoiLifecycle {
     // Synchronous fence catches preparation/initialization that resolves while freeze drains.
     this.epoch += 1;
     this.clearTimer();
+    this.retry.reset();
     const validateTarget = (state: StrigoiState) => {
       if (expectedSessionId && state.activeBinding?.sessionId !== expectedSessionId && state.transition?.successor?.sessionId !== expectedSessionId) {
-        this.wakeSuccession(Date.now()); throw failure("STRIGOI_STALE_INCARNATION");
+        this.wakeSuccession(this.now()); throw failure("STRIGOI_STALE_INCARNATION");
       }
     };
     const initial = await this.options.repository.read(); validateTarget(initial);
@@ -113,19 +154,32 @@ export class StrigoiLifecycle {
     const work = async () => {
       do {
         this.reconcileAgain = false;
-        await this.reconcileOnce();
+        if (this.retry.storageBlocked()) return;
+        const epoch = this.epoch;
+        try {
+          await this.reconcileOnce();
+          this.retry.reconciled();
+        }
+        catch (error) {
+          if (!this.succession || !storageFailure(error)) throw error;
+          if (this.permitsSuccession(epoch) && !this.retry.storageBlocked()) this.retry.failed(error);
+        }
       } while (this.reconcileAgain && !this.disposed);
     };
     this.pending = work().finally(() => {
       this.pending = undefined;
-      if (this.reconcileAgain && !this.disposed) this.wakeSuccession(Date.now());
+      if (this.reconcileAgain && !this.disposed && !this.timer) this.schedule(this.now());
     });
     return this.pending;
   }
   private reconcileAgain = false;
 
   async inspect(): Promise<StrigoiInspection> {
-    const state = await this.options.repository.read();
+    return this.inspection(await this.options.repository.read());
+  }
+
+  private inspection(snapshot: StrigoiState): StrigoiInspection {
+    const state = this.retry.inspect(snapshot);
     const id = state.activeBinding?.sessionId ?? state.transition?.successor?.sessionId;
     let runtime: SessionRecord | undefined;
     if (id) { try { runtime = this.options.registry.get(id); } catch { /* Missing is not proof of death. */ } }
@@ -199,7 +253,8 @@ export class StrigoiLifecycle {
     if (this.succession && (state.transition?.predecessor
       || state.activeBinding && (!this.owned(state.activeBinding.sessionId)
         || this.options.registry.get(state.activeBinding.sessionId).exitCode !== null))) {
-      await this.succession.recover(state); return;
+      if (!this.retry.blocked(state, epoch)) await this.succession.recover(state);
+      return;
     }
     if (!state.activeBinding && state.transition?.successor) {
       await this.resolveAssigned(state, epoch); return;
@@ -209,7 +264,7 @@ export class StrigoiLifecycle {
       await this.reconcileActive(epoch); return;
     }
     if (state.hold) return;
-    if (state.transition?.nextAttemptAt && Date.parse(state.transition.nextAttemptAt) > Date.now()) {
+    if (state.transition?.nextAttemptAt && Date.parse(state.transition.nextAttemptAt) > this.now()) {
       this.schedule(Date.parse(state.transition.nextAttemptAt)); return;
     }
     if ((state.transition?.attempts ?? 0) >= RETRY_DELAYS.length) {
@@ -308,7 +363,7 @@ export class StrigoiLifecycle {
       const current = await this.options.repository.read();
       if (current.activeBinding || current.transition?.id !== transition.id || current.transition.successor?.sessionId !== successor.sessionId) return;
       const code = launchFailureCode(error), detail = error instanceof Error ? error.message : String(error);
-      const due = Date.now() + RETRY_DELAYS[transition.attempts - 1]!;
+      const due = this.now() + RETRY_DELAYS[transition.attempts - 1]!;
       // Settle even while suspended/disposed: desired state is preserved, and resume may safely
       // reset this episode. Retention pins remain; a settled identity is never reused.
       await this.write(current, { transition: { ...current.transition, successor: undefined, phase: "requested",
@@ -348,7 +403,11 @@ export class StrigoiLifecycle {
   private schedule(due: number): void {
     this.clearTimer();
     if (this.disposed) return;
-    this.timer = setTimeout(() => { this.timer = undefined; void this.reconcile().catch((e: unknown) => this.options.onError?.(e)); }, Math.max(0, due - Date.now()));
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (this.now() < due) { this.schedule(due); return; }
+      void this.reconcile().catch((e: unknown) => this.options.onError?.(e));
+    }, Math.max(0, due - this.now()));
     this.timer.unref?.();
   }
 }

@@ -40,10 +40,13 @@ export interface FleetOrchestratorOwnershipView {
 }
 
 
+export const NATIVE_DISCOVERY_PENDING = "Native worker discovery pending";
+
 /** Display data only. Full launch details remain available through session.get. */
 export interface FleetProjectionSnapshot {
   currentLayout?: "sessions";
   nativeAgentNotice?: string;
+  projectionNotice?: string;
   threads: Array<{
     record: SessionRecord;
     strigoi?: import("./strigoi.js").StrigoiFleetView;
@@ -57,7 +60,9 @@ export interface FleetProjectionSnapshot {
   }>;
   projects?: readonly string[];
 }
-export type FleetProjectionReply =
+/** Remaining time to the broker's next authoritative check, independent of display version. */
+export type FleetProjectionReply = { validateInMs?: number } & (
   | { kind: "full"; version: string; snapshot: FleetProjectionSnapshot }
   | { kind: "delta"; version: string; baseVersion: string; upsert: FleetProjectionSnapshot["threads"]; remove: string[]; order?: string[]; projects?: readonly string[]; currentLayout?: "sessions"; nativeAgentNotice?: string | null }
-  | { kind: "unchanged"; version: string };
+  | { kind: "unchanged"; version: string }
+);

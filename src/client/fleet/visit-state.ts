@@ -16,10 +16,19 @@ export function restoreVisitPreferences(state: FleetState, snapshot: FleetSnapsh
   }, snapshot);
 }
 
+// Compact deltas preserve unchanged record identities. Check the source text too for
+// callers which update a legacy record in place. Never retain a discarded generation.
+const previews = new WeakMap<FleetThread["record"], { source: string | undefined; text: string | null }>();
+
 export function assistantPreview(thread: FleetThread): string | null {
   if (thread.record.latestPreviewKind === "prompt" || thread.record.latestPreviewKind === "none") return null;
-  const preview = conversationPreview({ storedPreview: thread.record.latestPreview });
-  return preview.kind === "assistant" ? preview.text : null;
+  const source = thread.record.latestPreview;
+  const cached = previews.get(thread.record);
+  if (cached && cached.source === source) return cached.text;
+  const preview = conversationPreview({ storedPreview: source });
+  const text = preview.kind === "assistant" ? preview.text : null;
+  previews.set(thread.record, { source, text });
+  return text;
 }
 
 /**
@@ -35,25 +44,26 @@ export function reconcileReplyWatermarks(state: FleetState, snapshot: FleetSnaps
     const previous = replies[id];
     const turns = thread.workerTruth?.canonicalTurns ?? 0;
     const generation = thread.record.generation;
-    const currentPreview = assistantPreview(thread);
-    const preview = turns > 0 && thread.record.latestPreviewKind === "assistant" ? currentPreview : null;
-    const staleGeneration = generation !== undefined && previous?.generation !== undefined && generation < previous.generation;
     let next: FleetReplyWatermark | undefined;
     if (previous === undefined) {
       // First sight is a baseline, never a claim that historical prose is new.
+      const currentPreview = assistantPreview(thread);
       next = { seen: currentPreview, latest: currentPreview, canonicalTurns: turns, seenCanonicalTurns: turns,
         ...(generation === undefined ? {} : { generation, seenGeneration: generation }) };
-    } else if (!staleGeneration && previous.canonicalTurns === 0 && previous.latest !== null
-      && previous.latest === previous.seen && preview !== null) {
-      // A cold index can precede native ledger restoration. Its first trusted capture is another
-      // baseline, not evidence that historical prose was sent after this operator arrived.
-      next = { seen: preview, latest: preview, canonicalTurns: turns, seenCanonicalTurns: turns,
-        ...(generation === undefined ? {} : { generation, seenGeneration: generation }) };
-    } else if (!staleGeneration
-      && (turns > previous.canonicalTurns
-      || generation !== undefined && previous.generation !== undefined && generation > previous.generation && turns > 0)
-      && preview !== null && preview !== previous.latest) {
-      next = {
+    } else {
+      // Check cheap evidence first. A refreshed historical record need not have its
+      // entire preview classified again just because another field was updated.
+      if (turns === 0 || thread.record.latestPreviewKind !== "assistant") continue;
+      const generationChange = generation === undefined || previous.generation === undefined
+        ? 0 : generation - previous.generation;
+      if (generationChange < 0 || generationChange === 0 && turns <= previous.canonicalTurns) continue;
+      const preview = assistantPreview(thread);
+      if (preview === null) continue;
+      // The first trusted capture after a cold native ledger restore is a baseline.
+      if (previous.canonicalTurns === 0 && previous.latest !== null && previous.latest === previous.seen) {
+        next = { seen: preview, latest: preview, canonicalTurns: turns, seenCanonicalTurns: turns,
+          ...(generation === undefined ? {} : { generation, seenGeneration: generation }) };
+      } else if (preview !== previous.latest) next = {
         ...previous,
         seenCanonicalTurns: previous.seenCanonicalTurns ?? previous.canonicalTurns,
         ...(previous.seenGeneration === undefined && previous.generation !== undefined ? { seenGeneration: previous.generation } : {}),

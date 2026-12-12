@@ -1,3 +1,4 @@
+import { ValidatedJournal } from "./validated-journal.js";
 import { randomUUID } from "node:crypto";
 import { link, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -81,13 +82,58 @@ export class WorkerCoordinationStore {
   readonly path: string;
   private writeTail = Promise.resolve();
   private checkpointAt: number;
+  private readonly evidence: ValidatedJournal<{
+    subjects: OwnershipSubject[]; events: StoredWorkerEvent[]; auditedSubjects: Map<string, Set<string>>;
+  }>;
 
   constructor(
     stateDirectory: string,
     private readonly options: WorkerCoordinationStoreOptions = {},
   ) {
     this.path = join(stateDirectory, "orchestration", "worker-coordination-v1.jsonl");
+    this.evidence = new ValidatedJournal(this.path, { lines: async (lines) => {
+      const subjects = new Map<string, OwnershipSubject>();
+      const events = new Map<string, StoredWorkerEvent>();
+      const auditedSubjects = new Map<string, Set<string>>();
+      for await (const envelope of validatedTransactions(lines, this.path)) {
+        for (const subject of envelope.subjects) subjects.set(subject.subjectId, subject);
+        for (const event of envelope.events) events.set(event.eventId, event);
+        for (const audit of envelope.audits) {
+          for (const actor of [audit.actor, audit.priorController, audit.newController]) {
+            if (!actor) continue;
+            const ids = auditedSubjects.get(actor.controllerId) ?? new Set<string>();
+            ids.add(audit.subjectId);
+            auditedSubjects.set(actor.controllerId, ids);
+          }
+        }
+      }
+      return { subjects: [...subjects.values()], events: [...events.values()].sort((a, b) => a.ordinal - b.ordinal), auditedSubjects };
+    } });
     this.checkpointAt = this.options.checkpointBytes ?? 64 * 1024 * 1024;
+  }
+
+  /** Evidence readers validate the full log but need neither mutation receipts nor checkpoint maintenance. */
+  readEvidence() {
+    return withJournalExclusivity(this.path, () => this.evidence.read());
+  }
+
+  /** Startup and deletion checks must still consult durable evidence. */
+  hasEvidenceOwnership(sessionIds: readonly string[], controller: string): Promise<boolean> {
+    return withJournalExclusivity(this.path, () => this.evidence.readSelected(({ subjects }) =>
+      subjects.some(s => sessionIds.includes(s.resources.sessionId ?? "")
+        && (s.lease.controller?.controllerId === controller || s.origin.creatorControllerId === controller))));
+  }
+
+  /** Select inside the validated projection. Preserve event order without cloning unrelated history. */
+  readEvidenceFor(ids: ReadonlySet<string>, residentIds: ReadonlySet<string>, controller: string | undefined) {
+    return withJournalExclusivity(this.path, () => this.evidence.readSelected(evidence => {
+      const audited = controller === undefined ? undefined : evidence.auditedSubjects.get(controller);
+      const subjects = evidence.subjects.filter(s => ids.has(s.resources.sessionId ?? "")
+        || residentIds.has(s.origin.creatorSessionId ?? "") || audited?.has(s.subjectId)
+        || (controller !== undefined && (s.origin.creatorControllerId === controller || s.lease.controller?.controllerId === controller)));
+      const selected = new Set(subjects.map(s => s.subjectId));
+      return { subjects, events: evidence.events.filter(event => selected.has(event.workerId)) };
+    }));
   }
 
   async append(transaction: CoordinationTransaction): Promise<void> {
@@ -137,9 +183,9 @@ export class WorkerCoordinationStore {
       return withJournalExclusivity(this.path, async () => {
         this.timing("lock", lockAt);
         const replayAt = performance.now();
-        const state = await this.replay();
+        const { state, retainedBytes } = await this.replay();
         this.timing("replay", replayAt);
-        await this.maybeCheckpoint();
+        await this.maybeCheckpoint(retainedBytes);
         return state;
       });
     };
@@ -148,7 +194,7 @@ export class WorkerCoordinationStore {
     return operation;
   }
 
-  private async replay(): Promise<WorkerCoordinationState> {
+  private async replay(): Promise<{ state: WorkerCoordinationState; retainedBytes: number }> {
     const subjects = new Map<string, OwnershipSubject>();
     const events = new Map<string, StoredWorkerEvent>();
     const checkpoints = new Map<string, CheckpointRequest>();
@@ -156,11 +202,8 @@ export class WorkerCoordinationStore {
     const handoffs = new Map<string, WorkerHandoff>();
     const receipts = new Map<string, MutationReceipt>();
     const audits: OwnershipAuditRecord[] = [];
-    const transactionIds = new Set<string>();
-    let index = -1;
-    for await (const line of completeJsonlLines(this.path)) {
-      index++;
-      const envelope = parseCoordinationLine(line, index, transactionIds, this.path);
+    let retainedBytes = 0;
+    for await (const envelope of validatedTransactions(completeJsonlLines(this.path), this.path)) {
       for (const subject of envelope.subjects) subjects.set(subject.subjectId, subject);
       for (const event of envelope.events) events.set(event.eventId, event);
       for (const checkpoint of envelope.checkpoints) {
@@ -170,11 +213,17 @@ export class WorkerCoordinationStore {
         liveness.set(entry.controller.controllerId, entry);
       }
       for (const handoff of envelope.handoffs) handoffs.set(handoff.handoffId, handoff);
-      for (const receipt of envelope.receipts) receipts.set(receipt.mutationId, receipt);
-      for (const audit of envelope.audits) audits.push(audit);
+      for (const receipt of envelope.receipts) {
+        receipts.set(receipt.mutationId, receipt);
+        retainedBytes += Buffer.byteLength(JSON.stringify(receipt));
+      }
+      for (const audit of envelope.audits) {
+        audits.push(audit);
+        retainedBytes += Buffer.byteLength(JSON.stringify(audit));
+      }
     }
 
-    return {
+    const state = {
       subjects: [...subjects.values()],
       events: [...events.values()].sort((left, right) => left.ordinal - right.ordinal),
       checkpoints: [...checkpoints.values()],
@@ -183,9 +232,10 @@ export class WorkerCoordinationStore {
       handoffs: [...handoffs.values()],
       receipts: [...receipts.values()],
     };
+    return { state, retainedBytes };
   }
 
-  private async maybeCheckpoint(): Promise<void> {
+  private async maybeCheckpoint(retainedBytes = 0): Promise<void> {
     try {
       const info = await stat(this.path).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return undefined;
@@ -195,6 +245,9 @@ export class WorkerCoordinationStore {
       // Retained audit/receipt history is never expired. Doubling the trigger avoids repeatedly
       // rewriting a journal whose irreducible history already exceeds the initial threshold.
       this.checkpointAt = Math.max(this.checkpointAt * 2, info.size * 2);
+      // Every audit and receipt survives checkpoint serialization. When these alone exceed
+      // the installation threshold, two extra full journal passes cannot produce a usable checkpoint.
+      if (retainedBytes >= info.size * 0.75) return;
       const checkpointAt = performance.now();
       try { await this.checkpoint(); }
       finally { this.timing("checkpoint", checkpointAt); }
@@ -298,6 +351,12 @@ export class WorkerCoordinationStore {
       });
     }
   }
+}
+
+async function* validatedTransactions(lines: AsyncIterable<string>, path: string) {
+  const ids = new Set<string>();
+  let index = 0;
+  for await (const line of lines) yield parseCoordinationLine(line, index++, ids, path);
 }
 
 function parseCoordinationLine(

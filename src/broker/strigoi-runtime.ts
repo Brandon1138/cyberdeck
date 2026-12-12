@@ -23,25 +23,27 @@ export async function composeStrigoiRuntime(options: StrigoiLifecycleOptions & {
   });
   let unsubscribe: (() => void) | undefined;
   let pending: Promise<void> | undefined, dirty = false, disposed = false;
-  const reconcile = (): void => {
-    if (disposed) return;
-    dirty = true;
-    if (pending) return;
+  const run = (): void => {
+    if (disposed || pending) return;
     // Coalesce the complete background pass. Sharing only lifecycle.reconcile() gives every
     // screen-update waiter its own delivery flush when that shared lifecycle promise settles.
     pending = Promise.resolve().then(async () => {
-      while (dirty && !disposed) {
+      do {
+        if (disposed) return;
+        // Timer recovery already reconciled. A new registry update still needs its own pass.
+        const refresh = dirty;
         dirty = false;
         try {
-          await lifecycle.reconcile();
-          if (!disposed) await options.succession?.delivery?.flush?.();
+          if (refresh) await lifecycle.reconcile();
+          if (!disposed && !lifecycle.retry.deferFlushIfBlocked(run)) await options.succession?.delivery?.flush?.();
         } catch (error) { report(error); }
-      }
+      } while (dirty);
     }).finally(() => {
       pending = undefined;
-      if (dirty && !disposed) reconcile();
+      if (dirty) run();
     });
   };
+  const reconcile = (): void => { dirty = true; run(); };
   return {
     lifecycle, continuity: options.continuity, succession, workers, delivery: options.succession?.delivery,
     // Partial composition remains available only to isolated lifecycle embeddings.

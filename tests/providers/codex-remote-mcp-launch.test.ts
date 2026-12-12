@@ -83,7 +83,7 @@ process.on('SIGTERM', () => process.exit(12));
     const [code] = await once(child, "exit");
     expect(code).toBe(7);
     const { request, args, address } = JSON.parse(await readFile(join(directory, "proof.json"), "utf8"));
-    expect(request.params.config).toEqual({ model_reasoning_effort: "xhigh",
+    expect(request.params.config).toEqual({ model_reasoning_effort: "xhigh", "features.hooks": false,
       "mcp_servers.cyberdeck": { command: "/node", args: ["/cyberdeck.js", "mcp", "--actor-session", "orc-terminal"] } });
     expect(request.params.developerInstructions).toBe("inherited launcher rules\n\n[cyberdeck-native-session:orc-terminal]");
     expect(args.slice(2)).toEqual(["--no-alt-screen", "--", "Preserve --remote in this prompt"]);

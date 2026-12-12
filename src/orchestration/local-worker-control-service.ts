@@ -10,6 +10,7 @@ import {
 } from "../domain/local-worker-control.js";
 import type { SessionRecord } from "../domain/session.js";
 import {
+  wallClockBudgetAt,
   workerBudgetReading,
   type WorkerBudgetMutationResult,
   type WorkerBudgetRecord,
@@ -179,8 +180,10 @@ export class LocalWorkerControlService {
   ): LocalWorkerTelemetry {
     const truth = this.options.registry.workerTruth(record.id);
     const budgetRecord = this.options.budgets.getBudget(record.id);
-    const budget = budgetRecord === undefined ? null : projectBudget(budgetRecord, generatedAt);
     const terminal = truth.terminal;
+    const budget = budgetRecord === undefined ? null : projectBudget(
+      wallClockBudgetAt(budgetRecord, record.createdAt, terminal ? record.updatedAt : generatedAt), generatedAt,
+    );
     return {
       schemaVersion: LOCAL_WORKER_CONTROL_SCHEMA_VERSION,
       sessionId: record.id,

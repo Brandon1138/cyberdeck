@@ -1,4 +1,4 @@
-import type { SessionRecord } from "../../domain/session.js";
+import { ProjectRootSchema, type SessionRecord } from "../../domain/session.js";
 import { selectExpiredThreads } from "../../domain/thread-retention.js";
 import { resolvedLaunchRecord } from "./launch-record.js";
 import { SessionCatalog } from "./session-catalog.js";
@@ -19,6 +19,11 @@ export interface SessionLifecycleControllerOptions {
   assembly: SessionRuntimeAssembly;
   observer: SessionRuntimeObserver;
   hostProcessGroupAbsent?: (pid: number, group: number) => boolean;
+}
+
+function retirementKey(record: SessionRecord): string {
+  return JSON.stringify([record.id, record.generation, record.executor, record.pid, record.recoveryProcessGroup,
+    record.executionState, record.exitCode, record.retirementObservation]);
 }
 
 /**
@@ -45,27 +50,43 @@ export class SessionLifecycleController {
     this.observer = options.observer;
   }
   private readonly hostProcessGroupAbsent: SessionLifecycleControllerOptions["hostProcessGroupAbsent"];
+  private readonly retirements = new WeakMap<RuntimeSession, { key: string; write: Promise<void> }>();
 
   /** Unknown-exit sentinel (-1), stop requests, and completed turns are NOT retirement. */
   async residentRetirement(sessionId: string, generation: number): Promise<"confirmed" | "unknown"> {
     const runtime = this.catalog.sessions.get(sessionId);
-    if (!runtime || runtime.record.generation !== generation || runtime.terminalFinalizing) return "unknown";
+    if (!runtime || runtime.record.generation !== generation || runtime.terminalFinalizing || runtime.resuming) return "unknown";
     const record = runtime.record;
-    if (record.exitCode !== null && record.exitCode >= 0 && !["active", "starting", "errored"].includes(record.executionState)) {
-      await this.catalog.persist(runtime); return "confirmed";
-    }
-    const prior = record.retirementObservation;
-    const confirmedAbsent = prior?.generation === generation && prior.pid === record.pid && prior.processGroup === record.recoveryProcessGroup;
-    if (!runtime.sessionRuntime && record.exitCode === -1 && record.executor !== "orbstack-container"
-      && record.recoveryProcessGroup === record.pid && record.pid > 1
-      && (confirmedAbsent || this.hostProcessGroupAbsent?.(record.pid, record.recoveryProcessGroup))) {
+    if (record.exitCode === -1) {
+      if (runtime.sessionRuntime || record.executor === "orbstack-container"
+        || record.recoveryProcessGroup !== record.pid || record.pid <= 1) return "unknown";
+      const prior = record.retirementObservation;
+      const confirmedAbsent = prior?.generation === generation && prior.pid === record.pid && prior.processGroup === record.recoveryProcessGroup;
       // Absence is separately recorded. Never turn a lost exit (-1) into a fabricated exit code.
-      record.retirementObservation = confirmedAbsent ? prior : { generation, pid: record.pid, processGroup: record.recoveryProcessGroup,
-        kind: "host-process-group-absent", observedAt: new Date().toISOString() };
-      // Also re-sync a prior receipt visible after a failed append/fsync.
-      await this.catalog.persist(runtime); return "confirmed";
+      if (!confirmedAbsent) {
+        if (!this.hostProcessGroupAbsent?.(record.pid, record.recoveryProcessGroup)) return "unknown";
+        record.retirementObservation = { generation, pid: record.pid, processGroup: record.recoveryProcessGroup,
+          kind: "host-process-group-absent", observedAt: new Date().toISOString() };
+      }
+    } else if (record.exitCode === null || record.exitCode < 0 || ["active", "starting", "errored"].includes(record.executionState)) {
+      return "unknown";
     }
-    return "unknown";
+
+    // Visible bytes can survive a failed sync across broker restart. Share one acknowledged
+    // persist per exact retirement, even for recovered rows. Only the store can safely dedupe.
+    const key = retirementKey(record);
+    let receipt = this.retirements.get(runtime);
+    if (receipt?.key !== key) {
+      receipt = { key, write: this.catalog.persist(runtime) };
+      this.retirements.set(runtime, receipt);
+    }
+    try { await receipt.write; }
+    catch (error) {
+      if (this.retirements.get(runtime) === receipt) this.retirements.delete(runtime);
+      throw error;
+    }
+    return this.catalog.sessions.get(sessionId) === runtime && !runtime.resuming && !runtime.terminalFinalizing
+      && retirementKey(runtime.record) === key ? "confirmed" : "unknown";
   }
 
   async stop(sessionId: string, origin: "operator" | "resident" = "operator"): Promise<void> {
@@ -314,6 +335,15 @@ export class SessionLifecycleController {
     await this.assembly.cleanupLaunchArtifacts(runtime.record, "session-deleted");
     await this.catalog.options.store?.delete(sessionId);
     this.catalog.sessions.delete(sessionId);
+  }
+
+  async assignProject(sessionId: string, projectRoot: string | null): Promise<SessionRecord> {
+    const runtime = this.catalog.requireRuntime(sessionId);
+    const previous = runtime.record;
+    runtime.record = { ...previous, projectRoot: ProjectRootSchema.parse(projectRoot), updatedAt: new Date().toISOString() };
+    try { await this.catalog.persist(runtime); }
+    catch (error) { runtime.record = previous; throw error; }
+    return cloneRecord(runtime.record);
   }
 
   async rename(sessionId: string, name: string): Promise<SessionRecord> {

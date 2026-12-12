@@ -1,3 +1,4 @@
+import { ProjectRootSchema } from "../../domain/session.js";
 import { z } from "zod";
 import { FleetDetachIdentitySchema } from "../../domain/fleet-preferences.js";
 import { CANONICAL_PROVIDER_IDS } from "../../domain/provider-registration.js";
@@ -12,6 +13,7 @@ import { StartSessionRequestSchema } from "../../domain/session.js";
 export const SessionIdParamsSchema = z.object({ sessionId: z.uuid() });
 export const SendParamsSchema = SessionIdParamsSchema.extend({ data: z.string() });
 export const SubmitParamsSchema = SessionIdParamsSchema.extend({ message: z.string().min(1) });
+export const AssignProjectParamsSchema = SessionIdParamsSchema.extend({ projectRoot: ProjectRootSchema });
 export const RenameSessionParamsSchema = SessionIdParamsSchema.extend({ name: z.string().trim().min(1).max(120) });
 export const ReorderSessionParamsSchema = SessionIdParamsSchema.extend({ direction: z.enum(["up", "down"]) });
 export const StartSessionWithPromptParamsSchema = StartSessionRequestSchema.extend({

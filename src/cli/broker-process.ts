@@ -44,7 +44,7 @@ export function cliEntrypoint(): string {
  * exist yet rather than the broker that was still working, which reads as a broken broker. The wait
  * ends early when the child dies, so a generous limit costs nothing on the failure path.
  */
-const BROKER_READY_TIMEOUT_MS = 90_000;
+const BROKER_READY_TIMEOUT_MS = 180_000;
 
 /**
  * Wait for the broker to answer. `abandoned` reports that the process being waited on is gone, so a
@@ -84,6 +84,15 @@ export async function waitForBrokerStop(timeoutMs = 5_000): Promise<void> {
 }
 
 export async function startDetachedBroker(announce = true): Promise<void> {
+  if (existsSync(brokerSocketPath)) {
+    try {
+      await withClient((client) => client.request("broker.status", {}));
+      if (announce) process.stdout.write(`Cyberdeck broker is running at ${brokerSocketPath}\n`);
+      return;
+    } catch (error) {
+      if (!isBrokerUnavailable(error)) throw error;
+    }
+  }
   const brokerEntry = resolve(projectRoot(), "dist", "src", "broker", "main.js");
   if (!existsSync(brokerEntry)) {
     throw new Error("Built broker is missing; run `pnpm build` first");
@@ -94,31 +103,33 @@ export async function startDetachedBroker(announce = true): Promise<void> {
   // Repair privacy before a child can write, including failures before broker startup.
   const logDescriptor = openSync(logPath, "a", 0o600);
   // Where this child's output begins, so a failure quotes what it wrote and not the whole history.
-  let exited = false;
+  let exitDescription: string | undefined;
   let logStart: number;
   try {
     fchmodSync(logDescriptor, 0o600);
     logStart = fstatSync(logDescriptor).size;
-    const child = spawn(process.execPath, [brokerEntry], {
+    // Keep transient replay allocations from growing the broker heap aggressively.
+    const child = spawn(process.execPath, ["--optimize-for-size", brokerEntry], {
       cwd: projectRoot(),
       detached: true,
       stdio: ["ignore", logDescriptor, logDescriptor],
     });
-    child.once("exit", () => { exited = true; });
+    child.once("exit", (code, signal) => {
+      exitDescription = signal ?? `exit code ${code}`;
+    });
     child.unref();
   } finally {
     closeSync(logDescriptor);
   }
   try {
-    await waitForBroker(BROKER_READY_TIMEOUT_MS, () => exited);
+    await waitForBroker(BROKER_READY_TIMEOUT_MS, () => exitDescription !== undefined);
   } catch (error) {
     // The child's own words, not just the socket that is missing because of them. Without this the
     // caller sees `connect ENOENT` and reads it as a connection problem, while the reason the
     // broker never listened is sitting unread in the log.
     const reported = brokerStartupOutput(logPath, logStart);
-    throw reported === undefined
-      ? error
-      : new Error(`${error instanceof Error ? error.message : String(error)}\n${reported}`);
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error([exitDescription ? `${message} (${exitDescription})` : message, reported].filter(Boolean).join("\n"));
   }
   if (announce) process.stdout.write(`Cyberdeck broker is running at ${brokerSocketPath}\n`);
 }

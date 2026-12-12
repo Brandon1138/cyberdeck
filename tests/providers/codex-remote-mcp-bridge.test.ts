@@ -70,6 +70,7 @@ describe("Codex remote MCP bridge", () => {
         params: {
           threadId: "native-thread", developerInstructions: "instructions", model: "gpt-6.1-sol",
           config: {
+            "features.hooks": true,
             model_reasoning_effort: "xhigh",
             "mcp_servers.codex_tui": { url: "http://localhost:9000" },
             "mcp_servers.cyberdeck": { command: "wrong", args: ["another-actor"] },
@@ -81,6 +82,7 @@ describe("Codex remote MCP bridge", () => {
         params: {
           threadId: "native-thread", developerInstructions: codexDeveloperInstructions("orc-one", "instructions"), model: "gpt-6.1-sol",
           config: {
+            "features.hooks": false,
             model_reasoning_effort: "xhigh",
             "mcp_servers.codex_tui": { url: "http://localhost:9000" },
             "mcp_servers.cyberdeck": {

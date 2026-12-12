@@ -200,6 +200,18 @@ function harness() {
 }
 
 describe("LocalWorkerControlService", () => {
+  it("derives wall time on read and freezes it at the terminal update", () => {
+    const { service, registry, budgets } = harness();
+    const budget = createWorkerBudgetRecord({
+      ...knownBudget().declaration, resource: "session", allocation: { unit: "wall-clock-ms", amount: 300_000 },
+    }, NOW);
+    budgets.records.set(WORKER_ID, budget);
+    expect(service.snapshot().workers[0]?.budget).toMatchObject({ consumedAmount: 120_000, remainingAmount: 180_000 });
+    registry.truths.set(WORKER_ID, truth({ state: "stopped", terminal: true }));
+    expect(service.snapshot().workers[0]?.budget).toMatchObject({ consumedAmount: 90_000, remainingAmount: 210_000 });
+    expect(budget.measurement.status).toBe("unknown");
+  });
+
   it("projects hierarchy, canonical truth, elapsed time, model provenance, and budget freshness", () => {
     const { service } = harness();
     const snapshot = service.snapshot();

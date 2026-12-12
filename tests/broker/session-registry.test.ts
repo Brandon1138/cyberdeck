@@ -1,3 +1,4 @@
+import { SessionStore } from "../../src/persistence/session-store.js";
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
@@ -488,6 +489,29 @@ describe("SessionRegistry", () => {
     })).toThrow(new TypeError("SessionRegistry requires workerTurnObservation"));
     expect(put).not.toHaveBeenCalled();
     expect(sessionRuntimeFactory).not.toHaveBeenCalled();
+  });
+
+  it("persists project reassignment across recovery without changing scope, cwd, or session identity", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "cyberdeck-project-"));
+    const store = new SessionStore(directory);
+    const registry = new SessionRegistry({ workerTurnObservation: new WorkerTurnObservationAdapter(), adapters,
+      sessionRuntimeFactory: () => new FakePty(1000), store, journal: { append: async () => undefined },
+      validateCwd: async () => undefined, config: BrokerRuntimeConfigSchema.parse({}) });
+    try {
+      const record = await registry.start(request({ kind: "orchestrator", orchestratorScope: "fleet", projectRoot: null }));
+      await registry.assignProject(record.id, "/repo/project");
+      expect(registry.get(record.id)).toMatchObject({ id: record.id, cwd: record.cwd, orchestratorScope: "fleet", projectRoot: "/repo/project" });
+      await registry.stop(record.id);
+      const recovered = new SessionRegistry({ workerTurnObservation: new WorkerTurnObservationAdapter(), adapters,
+        sessionRuntimeFactory: () => new FakePty(1001), recoveredSessions: await store.load(), store, journal: { append: async () => undefined }, config: BrokerRuntimeConfigSchema.parse({}) });
+      await recovered.ready();
+      expect(recovered.get(record.id).projectRoot).toBe("/repo/project");
+      await recovered.assignProject(record.id, null);
+      expect((await store.load())[0]!.projectRoot).toBeNull();
+      await expect(recovered.assignProject(record.id, "relative-path")).rejects.toThrow("absolute path");
+      await recovered.ready();
+      expect(recovered.get(record.id).projectRoot).toBeNull();
+    } finally { await registry.stopAll(); rmSync(directory, { recursive: true, force: true }); }
   });
 
   it("records provider, optional model, opaque role, and PID", async () => {

@@ -50,6 +50,7 @@ describe("CodexProviderAdapter", () => {
       "--no-alt-screen",
       "-C",
       "/tmp/repo",
+      "--disable", "hooks", "--no-daemon",
       "-s",
       "read-only",
       "-a",
@@ -82,6 +83,7 @@ describe("CodexProviderAdapter", () => {
       "--no-alt-screen",
       "-C",
       "/tmp/repo",
+      "--disable", "hooks", "--no-daemon",
       "-s",
       "workspace-write",
       "-a",
@@ -89,6 +91,25 @@ describe("CodexProviderAdapter", () => {
       "-c",
       `developer_instructions=${JSON.stringify(codexDeveloperInstructions(record.id))}`,
     ]);
+  });
+
+  it.each(["launch", "resume"] as const)("keeps Caveman in native worker instructions on %s without running hooks", async operation => {
+    const adapter = new CodexProviderAdapter({
+      sourceEnvironment: { CYBERDECK_CAVEMAN_SKILL: "/missing/fixture" },
+      nativeSessionId: "native-id",
+      resolveDeveloperInstructions: async () => "inherited guidance",
+    });
+    const worker = session({ kind: "worker", workerMode: "caveman" });
+    const spec = operation === "launch" ? adapter.buildLaunchSpec(worker, "task") : adapter.buildResumeSpec(worker);
+    await adapter.prepareLaunch(worker, spec);
+    const index = spec.args.indexOf("--disable");
+    expect(spec.args[index + 1]).toBe("hooks");
+    expect(spec.args).toContain("--no-daemon");
+    expect(spec.args.at(-1)).toBe(operation === "launch" ? "task" : "native-id");
+    const instructions = spec.args.find(value => value.startsWith("developer_instructions="))!;
+    expect(instructions).toContain("inherited guidance");
+    expect(instructions.match(/CAVEMAN MODE ACTIVE/gu)).toHaveLength(1);
+    expect(instructions).toContain(codexSessionMarker(worker.id));
   });
 
   it("marks worker mode after sanitizing the source environment", () => {
@@ -261,6 +282,8 @@ describe("CodexProviderAdapter", () => {
       "--actor-session", orchestrator.id, "--mcp-node", "/node", "--mcp-cli", "/cyberdeck.js", "--",
     ]);
     expect(spec.args.slice(launcherIndex + 8)).toEqual(nativeArgs);
+    expect(nativeArgs[nativeArgs.indexOf("--disable") + 1]).toBe("hooks");
+    expect(nativeArgs).not.toContain("--no-daemon");
     expect(spec.args).toContain("--approve-for-me");
     const worker = session({ kind: "worker" });
     const workerSpec = adapter.buildLaunchSpec(worker);
@@ -386,6 +409,7 @@ describe("CodexProviderAdapter", () => {
       "--no-alt-screen",
       "-C",
       "/tmp/repo",
+      "--disable", "hooks",
       "--remote",
       "unix://",
       "-c",

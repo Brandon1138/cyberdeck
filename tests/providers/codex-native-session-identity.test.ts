@@ -26,7 +26,7 @@ describe("Codex native identity launch contract", () => {
     const transformed = JSON.parse(bindCodexThreadMcp(Buffer.from(JSON.stringify(original)), options).toString());
     expect(transformed.params).toEqual({ ...original.params,
       developerInstructions: codexDeveloperInstructions(A, "keep these"),
-      config: { ...original.params.config, "mcp_servers.cyberdeck": {
+      config: { ...original.params.config, "features.hooks": false, "mcp_servers.cyberdeck": {
         command: "/node", args: ["/cli", "mcp", "--actor-session", A],
       } },
     });

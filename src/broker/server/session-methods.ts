@@ -24,6 +24,7 @@ import {
 import {
   AttachParamsSchema,
   RenameSessionParamsSchema,
+  AssignProjectParamsSchema,
   ReorderSessionParamsSchema,
   SendParamsSchema,
   SessionIdParamsSchema,
@@ -140,6 +141,10 @@ export const sessionMethods: Record<string, BrokerMethodHandler> = {
       throw error;
     });
     return { deleted: true };
+  },
+  "session.project.set": async (server, _context, frame) => {
+    const { sessionId, projectRoot } = AssignProjectParamsSchema.parse(frame.params);
+    return server.options.registry.assignProject(sessionId, projectRoot);
   },
   "session.rename": async (server, _context, frame) => {
     const { sessionId, name } = RenameSessionParamsSchema.parse(frame.params);

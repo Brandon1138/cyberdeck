@@ -278,3 +278,97 @@ it("renders keyboard and resize wakeups from cached data and periodically resync
   signals.emit("SIGTERM"); await running;
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("validates compact snapshots every two seconds without waking the display until data or health changes", async () => {
+  vi.useFakeTimers();
+  const client = transport(), feed = new FleetSnapshotFeed(client as never), notify = vi.fn();
+  await feed.refresh();
+  const snapshot = feed.snapshot;
+  const request = client.request.getMockImplementation()!;
+  client.request.mockImplementation(async method => method === "fleet.snapshot"
+    ? { kind: "unchanged", version: "epoch:1" } : request(method));
+  try {
+    feed.start(notify);
+    await vi.advanceTimersByTimeAsync(100);
+    client.request.mockClear();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(client.request).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.request).toHaveBeenCalledExactlyOnceWith("fleet.snapshot", { version: "epoch:1" });
+    expect(feed.snapshot).toBe(snapshot);
+    expect(notify).not.toHaveBeenCalled();
+    client.request.mockRejectedValueOnce(new Error("unavailable"));
+    await expect(feed.refresh()).rejects.toThrow("unavailable");
+    expect(notify).toHaveBeenCalledOnce();
+    await feed.refresh();
+    expect(feed.error).toBeUndefined();
+    expect(notify).toHaveBeenCalledTimes(2);
+  } finally { feed.dispose(); }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps the existing validation deadline when a warm reply spends time in transit", async () => {
+  vi.useFakeTimers();
+  const client = transport(), feed = new FleetSnapshotFeed(client as never);
+  client.request.mockResolvedValueOnce({ kind: "full", snapshot: { threads: [{ record }] }, version: "epoch:1", validateInMs: 2_000 });
+  try {
+    await feed.refresh();
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async method => {
+      if (method !== "fleet.snapshot") return request(method);
+      const remaining = 2_000 - performance.now();
+      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, 50));
+      return { kind: "unchanged", version: "epoch:1", validateInMs: remaining || 2_000 };
+    });
+    feed.start(vi.fn());
+    await vi.advanceTimersByTimeAsync(1_999);
+    client.request.mockClear();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.request).toHaveBeenCalledExactlyOnceWith("fleet.snapshot", { version: "epoch:1" });
+  } finally { feed.dispose(); }
+});
+
+it("coalesces version-gap retries even when the previous validation deadline has elapsed", async () => {
+  vi.useFakeTimers();
+  const client = transport(), feed = new FleetSnapshotFeed(client as never);
+  client.request.mockResolvedValueOnce({ kind: "full", snapshot: { threads: [{ record }] }, version: "epoch:1", validateInMs: 2_000 });
+  try {
+    await feed.refresh();
+    const request = client.request.getMockImplementation()!;
+    client.request.mockImplementation(async method => method !== "fleet.snapshot" ? request(method)
+      : performance.now() < 2_000 ? { kind: "unchanged", version: "epoch:1", validateInMs: 1_900 }
+      : { kind: "delta", baseVersion: "gap", version: "epoch:3", upsert: [], remove: [] });
+    feed.start(vi.fn());
+    await vi.advanceTimersByTimeAsync(2_000);
+    client.request.mockClear();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(client.request).toHaveBeenCalledExactlyOnceWith("fleet.snapshot", { version: undefined });
+  } finally { feed.dispose(); }
+});
+
+it("retains unchanged row identities, reindexes after reorder and rejects invalid order atomically", async () => {
+  const client = transport(), feed = new FleetSnapshotFeed(client as never);
+  const a = { record }, b = { record: { ...record, id: "b" } };
+  client.request.mockResolvedValueOnce({ kind: "full", snapshot: { threads: [a, b] }, version: "1" });
+  try {
+    await feed.refresh();
+    const update = async (version: number, order?: string[]) => {
+      client.request.mockResolvedValueOnce({ kind: "delta", baseVersion: String(version - 1), version: String(version),
+        upsert: [{ record: { ...b.record, name: String(version) } }], remove: [], order });
+      await feed.refresh();
+    };
+    const first = feed.snapshot;
+    await update(2);
+    expect(first.threads[1]).toBe(b);
+    expect(feed.snapshot.threads[0]).toBe(a);
+    await update(3, ["b", record.id]);
+    await update(4);
+    expect(feed.snapshot.threads[0]?.record.name).toBe("4");
+    expect(feed.snapshot.threads[1]).toBe(a);
+    const previous = feed.snapshot;
+    await update(5, ["b", "b"]);
+    expect(feed.snapshot).toBe(previous);
+    await feed.refresh();
+    expect(client.request).toHaveBeenLastCalledWith("fleet.snapshot", { version: undefined });
+  } finally { feed.dispose(); }
+});

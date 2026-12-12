@@ -254,7 +254,9 @@ export class SessionLaunchCoordinator {
           ? initialPrompt
           : (provisional.kind ?? "worker") === "worker"
           ? addWorkerReportingGuidance(
-              applyWorkerMode(initialPrompt, provisional.workerMode),
+              // Host Codex carries the policy in developer instructions, including on resume.
+              provisional.provider === "codex" && provisional.executor !== "orbstack-container"
+                ? initialPrompt : applyWorkerMode(initialPrompt, provisional.workerMode),
               provisional.id,
               provisional.executor === "orbstack-container",
             )

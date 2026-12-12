@@ -36,12 +36,13 @@ export function projectWaitInterventions(
   sessionIds: readonly string[],
 ): WaitInterventionSummary | undefined {
   const targetIds = new Set(sessionIds);
-  const subjectBySession = new Map(coordination.listSubjects()
-    .filter((subject) =>
-      subject.subjectKind === "worker"
-      && subject.resources.sessionId !== undefined
-      && targetIds.has(subject.resources.sessionId))
-    .map((subject) => [subject.resources.sessionId!, subject.subjectId] as const));
+  if (targetIds.size === 0) return undefined;
+  const subjectBySession = new Map<string, string>();
+  for (const subject of coordination.listSubjects()) {
+    if (subject.subjectKind !== "worker") continue;
+    const sessionId = subject.resources.sessionId;
+    if (sessionId !== undefined && targetIds.has(sessionId)) subjectBySession.set(sessionId, subject.subjectId);
+  }
   const workerIds = [...targetIds].map((sessionId) => subjectBySession.get(sessionId) ?? sessionId);
   const projection = coordination.projectEvents({
     limit: MAX_WAIT_INTERVENTION_EVENTS,

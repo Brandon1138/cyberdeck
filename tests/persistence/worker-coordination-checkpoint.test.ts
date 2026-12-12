@@ -66,6 +66,40 @@ it("checkpoints automatically without changing replay, audit history, receipts o
   await expect(new WorkerCoordinationStore(root).load()).rejects.toMatchObject({ code: "DUPLICATE_TRANSACTION_ID" });
 });
 
+it("skips checkpoint construction when retained receipts exceed the size target", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cyberdeck-retained-receipts-"));
+  roots.push(root);
+  const store = new WorkerCoordinationStore(root);
+  const receipt = { mutationId: "retained", operation: "register" as const,
+    recordedAt: new Date().toISOString(), result: { summary: "x".repeat(16384) } };
+  await store.append({ receipts: [receipt] });
+  const stages: string[] = [];
+  const reader = new WorkerCoordinationStore(root, { checkpointBytes: 1,
+    onTiming: ({ stage }) => stages.push(stage) });
+  expect((await reader.load()).receipts).toEqual([receipt]);
+  expect(stages).toContain("replay");
+  expect(stages).not.toContain("checkpoint");
+});
+
+it("projects current evidence and historical controller attribution without checkpointing", async () => {
+  const { root, store, subject } = await fixture();
+  const reader = new WorkerCoordinationStore(root, { checkpointBytes: 1 });
+  const full = await store.load();
+  const original = await readFile(store.path);
+  const controller = full.audits[0]!.actor;
+  const first = await reader.readEvidence();
+  expect(first.subjects).toEqual(full.subjects);
+  expect(first.events).toEqual(full.events);
+  expect(first.auditedSubjects.get(controller.controllerId)).toEqual(new Set([subject.subjectId]));
+  expect(await readFile(store.path)).toEqual(original);
+
+  const reassigned = { ...controller, controllerId: "successor" };
+  await store.append({ audits: [{ ...full.audits[0]!, auditId: randomUUID(), priorController: controller, newController: reassigned }] });
+  expect((await reader.readEvidence()).auditedSubjects.get("successor")).toEqual(new Set([subject.subjectId]));
+  await appendFile(store.path, "invalid\n");
+  await expect(reader.readEvidence()).rejects.toMatchObject({ code: "STORE_CORRUPT" });
+});
+
 it("serializes a checkpoint with appends so the next lease state cannot be lost", async () => {
   const { root, store, subject } = await fixture();
   const checkpointed = new WorkerCoordinationStore(root, { checkpointBytes: 1 });

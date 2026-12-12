@@ -1,3 +1,4 @@
+import { NATIVE_DISCOVERY_PENDING } from "../../domain/fleet-projection.js";
 import type { FleetSnapshot, FleetState } from "./state.js";
 import type { FleetListRow, FleetTreeRow } from "./list-rows.js";
 import { sessionTree, workerTreeKey, visibleInLive, activitySummary, type SessionNode } from "./session-tree.js";
@@ -14,7 +15,10 @@ export function currentSessionRows(snapshot: FleetSnapshot, state: FleetState): 
   const view = state.listView ?? "live";
   const filter = state.projectFilter?.replace(/\/$/u, "");
   if (filter) rows.push({ kind: "section", label: `Project: ${filter} · /filter all to clear` });
-  if (view !== "live" && snapshot.nativeAgentNotice) rows.push({ kind: "section", label: snapshot.nativeAgentNotice });
+  if (snapshot.projectionNotice) rows.push({ kind: "section", label: snapshot.projectionNotice });
+  if (snapshot.nativeAgentNotice && (view !== "live" || snapshot.nativeAgentNotice === NATIVE_DISCOVERY_PENDING)) {
+    rows.push({ kind: "section", label: snapshot.nativeAgentNotice });
+  }
   const inScope = (thread: FleetThread): boolean => !filter || thread.record.id === state.revealedHistorySessionId
     || [thread.record.cwd, sectionPath(thread)].some(path => path === filter || path.startsWith(`${filter}/`));
   // Ownership can cross projects. Keep only matching descendants and their structural ancestors.
@@ -85,17 +89,29 @@ export function currentSessionRows(snapshot: FleetSnapshot, state: FleetState): 
   return rows;
 }
 
+/** Follow membership directly, without laying out a second, fully expanded list. */
+export function sessionAncestors(snapshot: FleetSnapshot, id: string, liveOnly: boolean): string[] {
+  for (const group of sessionTree(snapshot, liveOnly)) {
+    const ancestors = [group.key];
+    let nodes = group.nodes;
+    while (nodes.length) {
+      const node = nodes.find(candidate => candidate.members.some(member => member.record.id === id));
+      if (!node) break;
+      if (node.thread.record.id === id) return ancestors;
+      ancestors.push(workerTreeKey(node.thread.record.id));
+      nodes = node.children;
+    }
+  }
+  return [];
+}
+
 /** Reveal exactly one target and its ancestors without expanding unrelated history. */
 export function revealCurrentSession(state: FleetState, snapshot: FleetSnapshot, id: string): FleetState {
   const target = snapshot.threads.find(t => t.record.id === id);
   if (!target) return state;
-  let next: FleetState = { ...state, listView: !visibleInLive(target) && (state.listView ?? "live") === "live" ? "history" : state.listView, revealedHistorySessionId: id };
-  // A fully opened projection gives the real path, including nested native parents.
-  const probe = { ...next, collapsedCwds: [],
-    openFolderCwds: sessionTree(snapshot).map(group => group.key) };
-  const row = currentSessionRows(snapshot, probe).find(row => row.kind === "thread" && row.thread.record.id === id);
-  if (row?.kind === "thread" && row.tree) next = { ...next,
-    collapsedCwds: state.collapsedCwds?.filter(key => !row.tree!.ancestors.includes(key)),
-    openFolderCwds: [...new Set([...(state.openFolderCwds ?? []), ...row.tree.ancestors])] };
-  return next;
+  const listView = !visibleInLive(target) && (state.listView ?? "live") === "live" ? "history" : state.listView;
+  const ancestors = sessionAncestors(snapshot, id, (listView ?? "live") === "live");
+  return { ...state, listView, revealedHistorySessionId: id,
+    collapsedCwds: state.collapsedCwds?.filter(key => !ancestors.includes(key)),
+    openFolderCwds: [...new Set([...(state.openFolderCwds ?? []), ...ancestors])] };
 }

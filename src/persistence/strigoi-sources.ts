@@ -16,22 +16,31 @@ export interface StrigoiSourcesOptions {
   repository: StrigoiRepository; archive: StrigoiSourceArchive; instructions: InstructionStore;
   workflows: WorkflowStore; attention: OrchestratorAttentionStore; coordination: WorkerCoordinationStore;
 }
+
+interface OwnershipRelevance {
+  /** Undefined when publication failed and only the validated journal can answer. */
+  hasEvidenceOwnership(sessionIds: readonly string[], controllerId: string): Promise<boolean | undefined>;
+}
+
 /** Reads existing ownership/evidence interfaces; never creates a second mailbox or authority. */
 export class StrigoiSources implements StrigoiSourcePort {
   private transcripts: ThreadTranscriptStore | undefined;
   private sessions: (() => Promise<SessionRecord[]>) | undefined;
+  private relevance: OwnershipRelevance | undefined;
   constructor(private readonly options: StrigoiSourcesOptions) {}
   attach(transcripts: ThreadTranscriptStore, sessions: () => Promise<SessionRecord[]>) { this.transcripts = transcripts; this.sessions = sessions; }
-  async relevant(ids: string[]): Promise<boolean> {
+  /** Attached after broker recovery. Startup, deletion and full captures still validate disk evidence. */
+  attachRelevance(relevance: OwnershipRelevance) { this.relevance = relevance; }
+  async relevant(ids: string[], mode: "live" | "durable" = "live"): Promise<boolean> {
     const pins = await this.options.repository.retentionPins();
     if (!pins.size) return false;
-    const captured = await this.options.archive.pins();
+    const captured = await this.options.archive.pins(ids);
     if (ids.some((id) => pins.has(id) || captured.has(id))) return true;
     const state = await this.options.repository.read();
     if (!state.activeBinding) return false;
     const controller = orchestratorController(state.activeBinding).controllerId;
-    return (await this.options.coordination.load()).subjects.some((s) => ids.includes(s.resources.sessionId ?? "")
-      && (s.lease.controller?.controllerId === controller || s.origin.creatorControllerId === controller));
+    const live = mode === "live" ? await this.relevance?.hasEvidenceOwnership(ids, controller) : undefined;
+    return live ?? this.options.coordination.hasEvidenceOwnership(ids, controller);
   }
   async event(event: ThreadEvent): Promise<void> {
     if (await this.relevant([event.sessionId])) await this.options.archive.capture(event.kind === "instruction" ? "instruction" : "turn", `thread:${event.id}`, event, [event.sessionId]);
@@ -45,13 +54,14 @@ export class StrigoiSources implements StrigoiSourcePort {
     if (residentIds.size === 0) return [];
     const ids = new Set([...residentIds, ...await archive.pins()]);
     const controller = state.activeBinding ? orchestratorController(state.activeBinding).controllerId : undefined;
-    const coordinated = await coordination.load();
-    const subjects = coordinated.subjects.filter((s) => ids.has(s.resources.sessionId ?? "")
-      || residentIds.has(s.origin.creatorSessionId ?? "") || (controller !== undefined && (s.origin.creatorControllerId === controller || s.lease.controller?.controllerId === controller))
-      || coordinated.audits.some((a) => a.subjectId === s.subjectId && controller !== undefined && [a.actor.controllerId, a.priorController?.controllerId, a.newController?.controllerId].includes(controller)));
+    const { subjects, events } = await coordination.readEvidenceFor(ids, residentIds, controller);
+    const sessionsBySubject = new Map<string, string[]>();
     for (const subject of subjects) {
-      if (subject.resources.sessionId) ids.add(subject.resources.sessionId);
-      await archive.capture("worker-event", `ownership:${subject.subjectId}`, subject, subject.resources.sessionId ? [subject.resources.sessionId] : []);
+      const { sessionId } = subject.resources;
+      const sessionIds = sessionId ? [sessionId] : [];
+      sessionsBySubject.set(subject.subjectId, sessionIds);
+      if (sessionId) ids.add(sessionId);
+      await archive.capture("worker-event", `ownership:${subject.subjectId}`, subject, sessionIds);
     }
     for (const record of await instructions.list()) {
       const sessionIds = instructionSessionIds(record);
@@ -59,9 +69,9 @@ export class StrigoiSources implements StrigoiSourcePort {
       sessionIds.forEach((id) => ids.add(id));
       await archive.capture("instruction", record.id, record, sessionIds);
     }
-    for (const event of coordinated.events) {
-      if (subjects.some((s) => s.subjectId === event.workerId)) await archive.capture("worker-event", `event:${event.workerId}:${event.eventId}`, event,
-        subjects.filter((s) => s.subjectId === event.workerId).flatMap((s) => s.resources.sessionId ? [s.resources.sessionId] : []));
+    for (const event of events) {
+      const sessionIds = sessionsBySubject.get(event.workerId);
+      if (sessionIds) await archive.capture("worker-event", `event:${event.workerId}:${event.eventId}`, event, sessionIds);
     }
     for (const wait of await attention.list()) {
       if (!ids.has(wait.actorSessionId)) continue;

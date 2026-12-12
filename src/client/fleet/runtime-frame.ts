@@ -1,7 +1,5 @@
 import { fallbackWorkerCapabilities, type ResolvedWorkerCapability } from "../../orchestration/worker-capabilities.js";
-import { displayWidth } from "../display-width.js";
-import { pullRequestLabel } from "../pr-status.js";
-import { PULL_REQUEST_CELL_WIDTH, WORKTREE_TAG_WIDTH, workerModelCatalog } from "./constants.js";
+import { workerModelCatalog } from "./constants.js";
 import { fleetListRows, orderedThreads } from "./list-rows.js";
 import { handoffRecipients } from "./picker-handoff.js";
 import { existingOrchestrators, visibleOrchestratorModels } from "./orchestrator-targets.js";
@@ -9,7 +7,7 @@ import { commandPaletteCandidates } from "./picker-palette.js";
 import { pickerModelChoices } from "./picker-worker.js";
 import { pickerScrollOffset } from "./render-rows.js";
 import { renderComposerLines } from "./render-composer.js";
-import { renderFleetFooter, renderHeader, renderShellTranscript, shellTranscriptScrollOffset } from "./render-list.js";
+import { listColumnWidths, renderFleetFooter, renderHeader, renderShellTranscript, shellTranscriptScrollOffset } from "./render-list.js";
 import { ResolvedFleetRenderOptions, WorkerModelCatalog } from "./runtime-options.js";
 import { FleetSnapshot, FleetState, InteractiveFleetTransport } from "./state.js";
 
@@ -70,7 +68,7 @@ export function fleetFrameLayout(
     scrollOffset,
     topology: JSON.stringify(topology),
   });
-  const sessionIds = orderedThreads(snapshot).map(({ record }) => record.id);
+  const sessionIds = () => orderedThreads(snapshot).map(({ record }) => record.id);
   const noticeRows = state.notice === undefined ? 0 : 1;
 
   if (state.workerPicker !== undefined) {
@@ -86,7 +84,7 @@ export function fleetFrameLayout(
     return frame({
       surface: "worker-picker",
       step: picker.step,
-      sessions: sessionIds,
+      sessions: sessionIds(),
       choices: choices.map(({ provider, model }) => `${provider}:${model}`),
       fallbackCount: state.workerModels.fallbacks.length,
       preludeRows: modelPreludeRows,
@@ -97,7 +95,7 @@ export function fleetFrameLayout(
     return frame({
       surface: "permission-picker",
       step: state.permissionPicker.step,
-      sessions: sessionIds,
+      sessions: sessionIds(),
       footerRows: 2 + noticeRows,
     }, `permission-picker:${state.permissionPicker.step}`);
   }
@@ -139,30 +137,7 @@ export function fleetFrameLayout(
 
   const threads = orderedThreads(snapshot);
   const rows = fleetListRows(snapshot, state);
-  const pullRequestWidth = threads.reduce((widest, { record }) => {
-    const summary = options.pullRequests.get(record.id);
-    return summary === undefined
-      ? widest
-      : Math.max(widest, Math.min(PULL_REQUEST_CELL_WIDTH, pullRequestLabel(summary).length));
-  }, 0);
-  const leaseBadgeWidth = rows.reduce(
-    (widest, row) => row.kind === "thread" && row.leaseBadge !== undefined
-      ? Math.max(widest, row.leaseBadge.label.length)
-      : widest,
-    0,
-  );
-  const worktreeWidth = rows.reduce(
-    (widest, row) => row.kind === "thread" && row.worktree !== undefined
-      ? Math.max(widest, Math.min(WORKTREE_TAG_WIDTH, row.worktree.length))
-      : widest,
-    0,
-  );
-  const ownerSigilWidth = rows.reduce(
-    (widest, row) => row.kind === "thread" && row.ownerSigil !== undefined
-      ? Math.max(widest, displayWidth(row.ownerSigil))
-      : widest,
-    0,
-  );
+  const { pullRequestWidth, leaseBadgeWidth, worktreeWidth, ownerSigilWidth } = listColumnWidths(snapshot, rows, options);
   const footerHeight = renderFleetFooter(snapshot, state, options).length;
   const headerHeight = renderHeader(threads, state, options, snapshot.currentLayout).length + 1;
   const bodyHeight = Math.max(0, options.height - footerHeight);

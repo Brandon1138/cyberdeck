@@ -1,4 +1,5 @@
-import { revealCurrentSession, currentSessionRows } from "./current-sessions.js";
+import { revealCurrentSession, sessionAncestors } from "./current-sessions.js";
+import { visibleInLive } from "./session-tree.js";
 import type { SessionRecord } from "../../domain/session.js";
 import { ORCS_SECTION_KEY } from "./constants.js";
 import { groupThreads, orchestratorThreads } from "./list-groups.js";
@@ -35,9 +36,11 @@ export function normalizeState(state: FleetState, snapshot: FleetSnapshot, now: 
   // An orc's row is never hidden by the folder it was launched in — it lives in the global
   // Orcs section — but that section folds and caps like a folder, so the orc answers to it
   // under the sentinel key instead.
-  const selectedRecord = threads.find(({ record }) => record.id === selectedSessionId)?.record;
-  const orcs = orchestratorThreads(snapshot.threads);
-  const folders = [
+  const selected = threads.find(({ record }) => record.id === selectedSessionId);
+  const selectedRecord = selected?.record;
+  const treeLayout = snapshot.currentLayout === "sessions";
+  const orcs = treeLayout ? [] : orchestratorThreads(snapshot.threads);
+  const folders = treeLayout ? [] : [
     ...(orcs.length === 0 ? [] : [{ cwd: ORCS_SECTION_KEY, threads: orcs }]),
     ...groupThreads(snapshot),
   ];
@@ -49,14 +52,11 @@ export function normalizeState(state: FleetState, snapshot: FleetSnapshot, now: 
       ? ORCS_SECTION_KEY
       : folders.find(({ threads: workers }) =>
         workers.some(({ record }) => record.id === selectedRecord.id))?.cwd;
-  const treeLayout = snapshot.currentLayout === "sessions";
-  if (treeLayout && selectedSessionId !== undefined) {
-    const revealed = revealCurrentSession({ ...state, listView: "live" }, snapshot, selectedSessionId);
-    const selectedRow = currentSessionRows(snapshot, revealed).find(row => row.kind === "thread" && row.thread.record.id === selectedSessionId);
-    if (selectedRow?.kind === "thread") selectedCwd = selectedRow.tree?.ancestors[0];
-    if (!threadFocusInert(state) && state.stopAcknowledgement?.sessionId === selectedSessionId) {
-      state = revealed;
-    }
+  const ancestors = () => treeLayout && selected ? sessionAncestors(snapshot, selected.record.id, visibleInLive(selected)) : [];
+  if (treeLayout && selectedSessionId !== undefined && !threadFocusInert(state)
+    && state.stopAcknowledgement?.sessionId === selectedSessionId) {
+    state = revealCurrentSession({ ...state, listView: "live" }, snapshot, selectedSessionId);
+    selectedCwd = ancestors()[0];
   }
   // The explicit stop/delete ladder stays on the same durable id even when stopping folds it
   // into history. Reveal that history locally rather than arming the thread in its former slot.
@@ -96,10 +96,7 @@ export function normalizeState(state: FleetState, snapshot: FleetSnapshot, now: 
   if (focusedViewControl === undefined && focusedFolderCwd === undefined && focusedShowMoreCwd === undefined
     && focusedHistoryCwd === undefined && focusedUpdateSessionId === undefined && focusedLifecycleCwd === undefined
     && focusedLifecycleSessionId === undefined && focusedUnconfirmedCwd === undefined && !visibleSelection) {
-    const treeParent = treeLayout && selectedSessionId !== undefined ? currentSessionRows(snapshot,
-      revealCurrentSession({ ...state, listView: "live" }, snapshot, selectedSessionId))
-      .find(row => row.kind === "thread" && row.thread.record.id === selectedSessionId) : undefined;
-    const ancestor = treeParent?.kind === "thread" ? [...(treeParent.tree?.ancestors ?? [])].reverse().find(key => has("folder", key)) : undefined;
+    const ancestor = ancestors().reverse().find(key => has("folder", key));
     if (ancestor) focusedFolderCwd = ancestor;
     else if (has("show-more", selectedCwd)) focusedShowMoreCwd = selectedCwd;
     else if (has("history", selectedCwd)) focusedHistoryCwd = selectedCwd;

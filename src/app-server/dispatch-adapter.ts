@@ -599,7 +599,7 @@ export function buildAppServerCommand(
 ): AppServerCommand {
   return {
     executable: "codex",
-    args: ["app-server", "--stdio", "--strict-config"],
+    args: ["app-server", "--stdio", "--strict-config", "--disable", "hooks"],
     cwd: request.request.cwd,
     env: launchEnvironment(sourceEnvironment, "codex", request.request),
   };

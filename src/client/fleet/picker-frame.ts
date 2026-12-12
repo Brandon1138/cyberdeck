@@ -1,6 +1,10 @@
 import { stripTerminalControl } from "../../domain/terminal-replay.js";
 import { paint } from "./slash-commands.js";
 
+/** A picker row, or a thunk that formats it only if it lands in the visible window. */
+export type PickerLine = string | (() => string);
+function pickerText(line: PickerLine): string { return typeof line === "string" ? line : line(); }
+
 export function pickerRow(value: string, selected: boolean, color: boolean): string {
   return `${paint(selected ? "›" : "·", selected ? "bold" : "dim", color)} ${selected ? paint(value, "bold", color) : value}`;
 }
@@ -14,15 +18,17 @@ export function pickerRow(value: string, selected: boolean, color: boolean): str
  * visual anchor only; it never turns a picker into a terminal caret owner.
  */
 export function renderCursorlessPickerFrame(
-  lines: readonly string[],
+  lines: readonly PickerLine[],
   footer: readonly string[],
   height: number,
   priorityFooterRows = 0,
 ): string {
   const frameHeight = Math.max(1, height);
+  // Lazy rows are never the selection (the selected row is always formatted eagerly), so only
+  // string rows are scanned for the anchor; offscreen lazy rows are never formatted.
   const selectedIndex = lines.findLastIndex((line) =>
-    stripTerminalControl(line).startsWith("› "));
-  const fallbackIndex = lines.findLastIndex((line) => stripTerminalControl(line).trim() !== "");
+    typeof line === "string" && stripTerminalControl(line).startsWith("› "));
+  const fallbackIndex = selectedIndex !== -1 ? -1 : lines.findLastIndex((line) => stripTerminalControl(pickerText(line)).trim() !== "");
   const anchorIndex = Math.max(0, selectedIndex === -1 ? fallbackIndex : selectedIndex);
 
   if (frameHeight <= footer.length) {
@@ -33,7 +39,7 @@ export function renderCursorlessPickerFrame(
       ? []
       : footer.slice(priorityFooterRows).slice(-trailingCapacity);
     const visibleFooter = [...priorityFooter, ...trailingFooter];
-    return [lines[anchorIndex] ?? footer.at(-1) ?? "", ...visibleFooter].join("\n");
+    return [pickerText(lines[anchorIndex] ?? footer.at(-1) ?? ""), ...visibleFooter].join("\n");
   }
 
   const bodyHeight = frameHeight - footer.length;
@@ -41,7 +47,7 @@ export function renderCursorlessPickerFrame(
     0,
     Math.min(anchorIndex - bodyHeight + 1, lines.length - bodyHeight),
   );
-  const body = lines.slice(firstBodyRow, firstBodyRow + bodyHeight);
+  const body = lines.slice(firstBodyRow, firstBodyRow + bodyHeight).map(pickerText);
   while (body.length < bodyHeight) body.push("");
   return [...body, ...footer].join("\n");
 }

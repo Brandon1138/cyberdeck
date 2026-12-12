@@ -9,6 +9,7 @@ import type { CyberdeckMcpLaunch, ProviderAdapter, ProviderLaunchSpec } from "./
 import type { SessionRecord } from "../domain/session.js";
 import { providerImageLaunchArgs } from "./image-input.js";
 import { sessionLaunchEnvironment } from "./launch-environment.js";
+import { cavemanWorkerPolicy } from "./worker-mode.js";
 import { CODEX_ORCHESTRATOR_CONFIG_ARGS } from "./codex-orchestrator-config.js";
 import { resolveProviderPermissionPlan } from "../domain/permission-resolution.js";
 import { workspaceWritableRoots } from "../domain/worker-workspace.js";
@@ -119,7 +120,7 @@ export class CodexProviderAdapter implements ProviderAdapter {
       "--no-alt-screen",
       "-C",
       session.cwd,
-      ...this.remoteArgs(session),
+      ...this.startupArgs(session),
       ...codexPermissionArgs(session),
     ];
     if (session.model !== undefined) {
@@ -166,7 +167,7 @@ export class CodexProviderAdapter implements ProviderAdapter {
       "--no-alt-screen",
       "-C",
       session.cwd,
-      ...this.remoteArgs(session),
+      ...this.startupArgs(session),
       ...codexPermissionArgs(session),
     ];
     if (session.model !== undefined) args.push("-m", session.model);
@@ -236,21 +237,32 @@ export class CodexProviderAdapter implements ProviderAdapter {
     spec.executable = mcp?.nodePath ?? process.execPath;
   }
 
-  private remoteArgs(session: SessionRecord): string[] {
-    return session.kind === "orchestrator"
-      ? [
-        "--remote",
-        CODEX_REMOTE_ADDRESS,
-        ...CODEX_ORCHESTRATOR_CONFIG_ARGS,
-      ]
-      : [];
+  private startupArgs(session: SessionRecord): string[] {
+    // A marketplace refresh can invalidate trust between any two launches. Never request
+    // an interactive decision (or grant trust) on the unattended path.
+    const args = ["--disable", "hooks"];
+    if (session.kind === "orchestrator") {
+      args.push("--remote", CODEX_REMOTE_ADDRESS, ...CODEX_ORCHESTRATOR_CONFIG_ARGS);
+    } else {
+      // The interactive daemon may have hooks enabled. Sharing it then prompts the worker
+      // to restart the operator's daemon with incompatible feature settings.
+      args.push("--no-daemon");
+    }
+    return args;
+  }
+
+  private instructions(session: SessionRecord, inherited?: string): string {
+    const policy = session.kind !== "orchestrator" && session.workerMode === "caveman"
+      && session.executor !== "orbstack-container" ? cavemanWorkerPolicy(this.options.sourceEnvironment) : undefined;
+    return codexDeveloperInstructions(session.id, policy === undefined ? inherited
+      : [inherited, policy].filter(Boolean).join("\n\n"));
   }
 
   private addProviderInstructions(args: string[], session: SessionRecord): void {
     // An implicit override would erase inherited instructions. Resolve them at pre-spawn instead.
     if (session.providerInstructions === undefined) return;
     args.push("-c", `developer_instructions=${JSON.stringify(
-      codexDeveloperInstructions(session.id, session.providerInstructions),
+      this.instructions(session, session.providerInstructions),
     )}`);
     session.codexActorMarker = true;
   }
@@ -262,7 +274,7 @@ export class CodexProviderAdapter implements ProviderAdapter {
     const inherited = await (this.options.resolveDeveloperInstructions ?? readCodexDeveloperInstructions)({
       cwd: spec.cwd, env: spec.env,
     });
-    const override = `developer_instructions=${JSON.stringify(codexDeveloperInstructions(session.id, inherited))}`;
+    const override = `developer_instructions=${JSON.stringify(this.instructions(session, inherited))}`;
     const positional = spec.args.indexOf("--");
     const existing = spec.args.findIndex((value, index) => (positional < 0 || index < positional)
       && (spec.args[index - 1] === "-c" || spec.args[index - 1] === "--config")

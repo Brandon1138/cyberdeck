@@ -10,7 +10,7 @@ import {
   type FleetVisitPreferences,
   type FleetReplyWatermark,
 } from "../domain/fleet-preferences.js";
-import { ValidatedJournal } from "./validated-journal.js";
+import { ValidatedJournal, type JournalFold } from "./validated-journal.js";
 import { mergeLifecycleWatermark } from "../domain/fleet-lifecycle-watermark.js";
 
 export {
@@ -162,22 +162,22 @@ export class FleetPreferenceStore {
 
   /** Registered roots, alphabetically — the order the Fleet list renders its sections in. */
   async listProjects(): Promise<string[]> {
-    return [...(await this.projectDispositions()).entries()]
+    return this.journal.readSelected(({ projects }) => [...projects]
       .filter(([, registered]) => registered)
       .map(([root]) => root)
-      .sort((left, right) => left.localeCompare(right));
+      .sort((left, right) => left.localeCompare(right)));
   }
 
   /** Every root the registry has an opinion about, registered or explicitly removed. */
   async projectDispositions(): Promise<Map<string, boolean>> {
-    return new Map((await this.journal.read()).projects);
+    return this.journal.readSelected(state => state.projects);
   }
 
-  async projectMigrationCompleted(): Promise<boolean> { return (await this.journal.read()).migrated; }
-  async list(): Promise<Record<string, FleetLaunchProfile>> { return structuredClone((await this.journal.read()).profiles); }
-  async listFolderDispositions(): Promise<Record<string, FleetFolderDisposition>> { return structuredClone((await this.journal.read()).folders); }
-  async nvimLayoutEnabled(): Promise<boolean> { return (await this.journal.read()).enabled; }
-  async visitPreferences(): Promise<FleetVisitPreferences> { return structuredClone((await this.journal.read()).visit); }
+  async projectMigrationCompleted(): Promise<boolean> { return this.journal.readSelected(state => state.migrated); }
+  async list(): Promise<Record<string, FleetLaunchProfile>> { return this.journal.readSelected(state => state.profiles); }
+  async listFolderDispositions(): Promise<Record<string, FleetFolderDisposition>> { return this.journal.readSelected(state => state.folders); }
+  async nvimLayoutEnabled(): Promise<boolean> { return this.journal.readSelected(state => state.enabled); }
+  async visitPreferences(): Promise<FleetVisitPreferences> { return this.journal.readSelected(state => state.visit); }
   /** Merge a bounded change rather than replacing another Fleet client's unrelated watermarks. */
   async setVisitPreferences(preferences: FleetVisitPreferences): Promise<void> {
     await this.append(FleetPreferenceRecordSchema.parse({
@@ -196,12 +196,10 @@ interface PreferenceProjection {
   visit: FleetVisitPreferences;
 }
 
-function projectPreferences(content: string): PreferenceProjection {
-  const result: PreferenceProjection = { projects: new Map(), profiles: {}, folders: {}, enabled: true, migrated: false, visit: { replies: {}, lifecycle: {} } };
-  const lines = content.split("\n");
-  if (!content.endsWith("\n")) lines.pop();
-  for (const [index, line] of lines.entries()) {
-    if (line.trim() === "") continue;
+const projectPreferences: JournalFold<PreferenceProjection> = {
+  initial: () => ({ projects: new Map(), profiles: {}, folders: {}, enabled: true, migrated: false, visit: { replies: {}, lifecycle: {} } }),
+  fold(result, line, lineNumber) {
+    if (!line.trim()) return;
     try {
       const raw: unknown = JSON.parse(line);
       // Preview clients wrote these view names to the shared journal. They have no current UI
@@ -243,10 +241,9 @@ function projectPreferences(content: string): PreferenceProjection {
           break;
         }
       }
-    } catch (error) { throw new Error(`Invalid Fleet preference at line ${index + 1}`, { cause: error }); }
-  }
-  return result;
-}
+    } catch (error) { throw new Error(`Invalid Fleet preference at line ${lineNumber}`, { cause: error }); }
+  },
+};
 
 /** The most recent actual inspection wins independently of the newest observed reply. */
 function compareSeen(left: FleetReplyWatermark, right: FleetReplyWatermark): number {

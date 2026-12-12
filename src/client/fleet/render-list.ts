@@ -16,14 +16,12 @@ import { paint, renderNotice, shortPath } from "./slash-commands.js";
 import { FleetSnapshot, FleetState, FleetThread, ShellModeState, ThreadStatus } from "./state.js";
 import { threadStatus } from "./transport.js";
 
-export function renderFleetList(
-  snapshot: FleetSnapshot,
-  state: FleetState,
-  options: ResolvedFleetRenderOptions,
-): string {
+/** Tree rows lay out their own cells. Only the legacy tabular view has shared columns. */
+export function listColumnWidths(snapshot: FleetSnapshot, rows: ReturnType<typeof fleetListRows>, options: ResolvedFleetRenderOptions) {
+  if (snapshot.currentLayout === "sessions") {
+    return { pullRequestWidth: 0, leaseBadgeWidth: 0, worktreeWidth: 0, ownerSigilWidth: 0 };
+  }
   const threads = orderedThreads(snapshot);
-  const header = [...renderHeader(threads, state, options, snapshot.currentLayout), ""];
-
   // The column only exists once some thread actually has a pull request, so a
   // fleet without `gh` — or without PRs — never pays for it, and it is only ever
   // as wide as the longest number on screen.
@@ -33,18 +31,6 @@ export function renderFleetList(
       ? widest
       : Math.max(widest, Math.min(PULL_REQUEST_CELL_WIDTH, pullRequestLabel(summary).length));
   }, 0);
-  const footer = renderFleetFooter(snapshot, state, options);
-  const bodyHeight = Math.max(0, options.height - footer.length);
-  const threadListViewportHeight = Math.max(0, bodyHeight - header.length);
-  // Shell output takes the list's room while the mode is on. It is the only thing the operator is
-  // reading, it is the one surface long enough to hold a `git log`, and esc gives the fleet back.
-  if (state.shellMode !== undefined) {
-    const transcript = renderShellTranscript(state.shellMode, threadListViewportHeight, options);
-    const shellBody = [...header.slice(0, bodyHeight), ...transcript];
-    while (shellBody.length < bodyHeight) shellBody.push("");
-    return [...shellBody, ...footer].map((line) => clampRowWidth(line, options.width)).join("\n");
-  }
-  const rows = fleetListRows(snapshot, state);
   // Same bargain as the pull-request column: a fleet whose leases are all healthy — or whose
   // groups all rolled up — never pays for the column, and it is only as wide as it must be.
   const leaseBadgeWidth = rows.reduce(
@@ -70,6 +56,30 @@ export function renderFleetList(
       : widest,
     0,
   );
+  return { pullRequestWidth, leaseBadgeWidth, worktreeWidth, ownerSigilWidth };
+}
+
+export function renderFleetList(
+  snapshot: FleetSnapshot,
+  state: FleetState,
+  options: ResolvedFleetRenderOptions,
+): string {
+  const threads = orderedThreads(snapshot);
+  const header = [...renderHeader(threads, state, options, snapshot.currentLayout), ""];
+
+  const footer = renderFleetFooter(snapshot, state, options);
+  const bodyHeight = Math.max(0, options.height - footer.length);
+  const threadListViewportHeight = Math.max(0, bodyHeight - header.length);
+  // Shell output takes the list's room while the mode is on. It is the only thing the operator is
+  // reading, it is the one surface long enough to hold a `git log`, and esc gives the fleet back.
+  if (state.shellMode !== undefined) {
+    const transcript = renderShellTranscript(state.shellMode, threadListViewportHeight, options);
+    const shellBody = [...header.slice(0, bodyHeight), ...transcript];
+    while (shellBody.length < bodyHeight) shellBody.push("");
+    return [...shellBody, ...footer].map((line) => clampRowWidth(line, options.width)).join("\n");
+  }
+  const rows = fleetListRows(snapshot, state);
+  const { pullRequestWidth, leaseBadgeWidth, worktreeWidth, ownerSigilWidth } = listColumnWidths(snapshot, rows, options);
   const viewportState = scrollFocusedRowIntoView(
     state,
     rows,
@@ -149,7 +159,7 @@ export function renderFleetList(
       return indicator === undefined
         ? ""
         : rowGutter(false, options.color, indicator).trimEnd();
-    }).map((line) => clampRowWidth(line, options.width));
+    });
   const body = [...header.slice(0, bodyHeight), ...listLines];
   while (body.length < bodyHeight) body.push("");
   return [...body, ...footer].map((line) => clampRowWidth(line, options.width)).join("\n");

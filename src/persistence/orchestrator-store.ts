@@ -5,7 +5,7 @@ import {
   OrchestratorBindingSchema,
   type OrchestratorBinding,
 } from "../domain/orchestrator.js";
-import { projectBindings, withBindingAuthority } from "./binding-authority.js";
+import { bindingProjector, type BindingProjection, withBindingAuthority } from "./binding-authority.js";
 import { StrigoiStore, StrigoiStoreError } from "./strigoi-store.js";
 import { ValidatedJournal } from "./validated-journal.js";
 
@@ -14,13 +14,13 @@ export class OrchestratorStore {
   readonly path: string;
   readonly strigoi: StrigoiStore;
   private readonly stateDirectory: string;
-  private readonly journal: ValidatedJournal<Map<string, OrchestratorBinding>>;
+  private readonly journal: ValidatedJournal<BindingProjection>;
 
   constructor(stateDirectory: string) {
     this.stateDirectory = stateDirectory;
-    this.strigoi = new StrigoiStore(stateDirectory);
     this.path = join(stateDirectory, "orchestration", "bindings.jsonl");
-    this.journal = new ValidatedJournal(this.path, projectBindings);
+    this.journal = new ValidatedJournal(this.path, bindingProjector);
+    this.strigoi = new StrigoiStore(stateDirectory, this.journal);
   }
 
   /** Internal boundary: hold the canonical queue through final checks and effect.
@@ -32,32 +32,38 @@ export class OrchestratorStore {
 
   async get(key: string): Promise<OrchestratorBinding | undefined> {
     return withBindingAuthority(this.stateDirectory, async () => {
-      if (key === STRIGOI_KEY) return (await this.strigoi.readWithinAuthority()).activeBinding;
-      const binding = (await this.load()).get(key);
+      if (key === STRIGOI_KEY) return this.strigoi.bindingWithinAuthority();
+      const binding = await this.journal.readSelected(({ latest }) => latest.get(key));
       if (binding) await this.residentIfValid(binding.sessionId);
-      return structuredClone(binding);
+      return binding;
     });
   }
 
   async list(): Promise<OrchestratorBinding[]> {
     return withBindingAuthority(this.stateDirectory, async () => {
-      const bindings = [...(await this.load()).values()];
+      const bindings = await this.journal.readSelected(({ latest }) => [...latest.values()]);
       try {
         const resident = await this.residentIfValid();
         if (resident) bindings.push(resident);
       } catch (error) {
         if (!(error instanceof StrigoiStoreError) || error.code !== "STRIGOI_SESSION_CONFLICT" || !error.sessionId) throw error;
-        return structuredClone(bindings.filter((binding) => binding.sessionId !== error.sessionId));
+        return bindings.filter((binding) => binding.sessionId !== error.sessionId);
       }
-      return structuredClone(bindings);
+      return bindings;
     });
   }
 
   async findBySessionId(sessionId: string): Promise<OrchestratorBinding | undefined> {
     return withBindingAuthority(this.stateDirectory, async () => {
-      const ordinary = [...(await this.load()).values()].find((binding) => binding.sessionId === sessionId);
-      if (ordinary) { await this.residentIfValid(ordinary.sessionId); return structuredClone(ordinary); }
-      const resident = (await this.strigoi.readWithinAuthority()).activeBinding;
+      const ordinary = await this.journal.readSelected(({ latest, keysBySession }) => {
+        const keys = keysBySession.get(sessionId);
+        if (!keys) return undefined;
+        if (keys.size === 1) return latest.get(keys.values().next().value!);
+        // Preserve first-binding order for legacy duplicate session IDs, even after rebinds.
+        for (const binding of latest.values()) if (binding.sessionId === sessionId) return binding;
+      });
+      if (ordinary) { await this.residentIfValid(ordinary.sessionId); return ordinary; }
+      const resident = await this.strigoi.bindingWithinAuthority();
       return resident?.sessionId === sessionId ? resident : undefined;
     });
   }
@@ -66,13 +72,11 @@ export class OrchestratorStore {
     const parsed = OrchestratorBindingSchema.parse(binding);
     if (parsed.kind === "resident" || parsed.key === STRIGOI_KEY) throw new Error("Resident binding requires Strigoi CAS");
     await withBindingAuthority(this.stateDirectory, async () => {
-      const bindings = await this.load();
-      const existing = bindings.get(parsed.key);
-      const established = existing?.sessionId === parsed.sessionId
-        && [...bindings.values()].filter((binding) => binding.sessionId === parsed.sessionId).length === 1;
+      const established = await this.journal.readSelected(({ latest, keysBySession }) =>
+        latest.get(parsed.key)?.sessionId === parsed.sessionId && keysBySession.get(parsed.sessionId)?.size === 1);
       const resident = established
         ? await this.residentIfValid(parsed.sessionId)
-        : (await this.strigoi.readWithinAuthority()).activeBinding;
+        : await this.strigoi.bindingWithinAuthority();
       if (resident?.sessionId === parsed.sessionId) throw new StrigoiStoreError("STRIGOI_SESSION_CONFLICT", "Resident session conflicts with ordinary binding", parsed.sessionId);
       await this.journal.append(parsed);
     });
@@ -85,9 +89,7 @@ export class OrchestratorStore {
   }
 
   private async residentIfValid(unrelatedSessionId?: string): Promise<OrchestratorBinding | undefined> {
-    try { return (await this.strigoi.readWithinAuthority()).activeBinding; }
+    try { return await this.strigoi.bindingWithinAuthority(); }
     catch (error) { if (error instanceof StrigoiStoreError && (error.code === "STRIGOI_CORRUPT_STATE" || (error.code === "STRIGOI_SESSION_CONFLICT" && unrelatedSessionId !== undefined && error.sessionId !== unrelatedSessionId))) return undefined; throw error; }
   }
-
-  private load(): Promise<Map<string, OrchestratorBinding>> { return this.journal.read(); }
 }

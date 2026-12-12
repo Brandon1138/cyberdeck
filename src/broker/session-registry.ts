@@ -353,6 +353,10 @@ export class SessionRegistry {
     return this.lifecycle.delete(sessionId, beforeDelete);
   }
 
+  async assignProject(sessionId: string, projectRoot: string | null): Promise<SessionRecord> {
+    return this.lifecycle.assignProject(sessionId, projectRoot);
+  }
+
   async rename(sessionId: string, name: string): Promise<SessionRecord> {
     return this.lifecycle.rename(sessionId, name);
   }

@@ -228,18 +228,20 @@ already online`, another app-server owns that installation's RC connection. Cybe
 orchestrators a distinct `CODEX_HOME` at `<operator Codex home>/cyberdeck-orchestrator`, with its own
 installation identity, enrollment, daemon, and SQLite state. ChatGPT desktop can keep its RC
 connection. The new home links the existing file-backed login, instructions, plugins, and native
-conversations rather than copying credentials or stranding resume/transcript discovery. It derives
-its own config and hooks from the operator's settings: the daemon defaults to OpenAI, the Headroom
-plugin is disabled, and Headroom repair hooks are omitted. Native folder and hook trust saved in
-the dedicated home is preserved across refreshes; the original worker/Desktop files are unchanged.
+conversations rather than copying credentials or stranding resume/transcript discovery. The managed
+daemon defaults to OpenAI and disables Headroom and hook execution. Refreshes preserve stored
+trust decisions in that home and leave the operator's original configuration unchanged.
 Workspace trust and model discovery use those same linked settings. Existing independent files in
-the new home are preserved and reported as a setup error. Codex may ask for a one-time review of
-existing hooks because their source path changed; native confirmation saves trust for the new path.
+the new home are preserved and reported as a setup error.
 The first daemon start can take longer while indexing existing conversations; retry after it
 finishes loading. If a previous shared CLI daemon competes with desktop for the operator's identity,
 `codex app-server daemon disable-remote-control` releases that daemon's RC connection while retaining
 its local service. Run that command in the operator's original Codex home, not the isolated home.
-Workers retain their configured provider routing and RTK integration; Caveman stays worker-scoped.
+Cyberdeck disables Codex hooks on launch and resume so a plugin update cannot require unattended
+sessions to approve new code. Workers use `--no-daemon` to avoid a second prompt about restarting
+an interactive daemon with different hook settings. They keep their configured provider routing.
+Host Codex workers receive Caveman policy through developer instructions when enabled. Bounded
+jobs and container workers receive it in the task. Folder trust and tool approvals remain separate.
 
 An activation script that waits for native conversations and broker work to become idle, records the
 restart targets, activates the managed config through the supported daemon/broker lifecycle, resumes

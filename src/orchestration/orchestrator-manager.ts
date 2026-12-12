@@ -205,6 +205,7 @@ export class OrchestratorManager {
   ): Promise<OrchestratorManagerResult> {
     let capabilities = origin?.capabilities ?? ORCHESTRATOR_GRANT_CAPABILITIES;
     const { request: launchRequest, warnings } = await prepareOrchestratorLaunch(request, scope, this.providerPermissions, capabilities, origin?.name);
+    if (request.projectRoot !== undefined) launchRequest.projectRoot = request.projectRoot;
     const primaryKey = orchestratorKey(scope);
     let binding: OrchestratorBinding | undefined;
     let session: SessionRecord;

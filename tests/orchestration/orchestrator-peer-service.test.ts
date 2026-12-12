@@ -198,7 +198,7 @@ describe("OrchestratorPeerService", () => {
   it("creates a peer with per-create approval and the full grant, persists lineage, delivers the brief, and audits both halves", async () => {
     const { service, createPeer, enqueue, events, stored } = harness();
 
-    const result = await service.create({ ...request, name: "codex successor", brief: "Pick up PR #61" });
+    const result = await service.create({ ...request, projectRoot: "/repo/project", name: "codex successor", brief: "Pick up PR #61" });
 
     expect(result).toMatchObject({
       outcome: "CREATED",
@@ -222,6 +222,7 @@ describe("OrchestratorPeerService", () => {
       cwd: "/repo/two",
       scope: "fleet",
       name: "codex successor",
+      projectRoot: "/repo/project",
       createdBy: { sessionId: ACTOR, approval, depth: 1 },
     }), expect.objectContaining({ id: expect.any(String), message: "Pick up PR #61", prepare: expect.any(Function) }), expect.any(Function));
     expect(events[0]!.data).not.toHaveProperty("brief");

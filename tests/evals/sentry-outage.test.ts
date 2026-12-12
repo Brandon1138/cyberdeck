@@ -7,13 +7,14 @@ import { sentryOutageScenario } from "../../evals/harness/turn-scenarios.js";
 
 it("waits for durable settlement activity after the instruction becomes completed", async () => {
   const root = await mkdtemp(join(tmpdir(), "eval-sink-"));
-  const append = AgentActivityStore.prototype.append;
-  const delayed = vi.spyOn(AgentActivityStore.prototype, "append").mockImplementation(async function (this: AgentActivityStore, input) {
+  const capture = AgentActivityStore.prototype.capture;
+  const delayed = vi.spyOn(AgentActivityStore.prototype, "capture").mockImplementation(async function (this: AgentActivityStore, input, skipExisting) {
     if (input.kind === "instruction.settled") await new Promise((resolve) => setTimeout(resolve, 150));
-    return append.call(this, input);
+    return capture.call(this, input, skipExisting);
   });
   try {
     const result = await sentryOutageScenario(root);
+    expect(delayed.mock.calls.some(([input]) => input.kind === "instruction.settled")).toBe(true);
     expect(result.checks).toEqual({
       "delivery-with-failing-sink": true,
       "local-evidence-durable": true,

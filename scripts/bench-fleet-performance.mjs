@@ -23,6 +23,113 @@ const measure = async (name, count, work) => {
     medianMs: samples[Math.floor(count / 2)], p95Ms: samples[Math.min(count - 1, Math.floor(count * 0.95))] };
   process.stderr.write(`${name}: ${result.metrics[name].meanMs.toFixed(3)} ms\n`);
 };
+// Isolated display-only run. No socket, disk fixture, provider, or command launch.
+async function fleetOnly() {
+  const { FleetProjection } = await load("broker/fleet-projection.js");
+  const { FleetSnapshotFeed } = await load("client/fleet/snapshot-feed.js");
+  const { createFleetState } = await load("client/fleet/transport.js");
+  const { createVisitPreferenceSaver } = await load("client/fleet/visit-preferences.js");
+  const { normalizeState } = await load("client/fleet/normalize.js");
+  const { prepareFleetFrame } = await load("client/fleet/prepare-frame.js");
+  const gateModule = await optional("client/fleet/render-gate.js");
+  const timestamp = "2026-10-07T00:00:00.000Z";
+  const projects = Array.from({ length: 5 }, (_, i) => `/fixture/project-${i}`);
+  const sessions = Array.from({ length: 600 }, (_, i) => ({
+    id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, provider: "claude",
+    kind: i < 5 ? "orchestrator" : "worker", generation: 1, pid: i + 1,
+    executionState: i < 24 ? "active" : "exited", exitCode: i < 24 ? null : 0,
+    name: `Synthetic worker ${i} 漢字`, cwd: projects[i % projects.length],
+    sandbox: "read-only", detached: true, attachmentState: "detached", childIds: [],
+    createdAt: timestamp, updatedAt: timestamp, model: "fixture-model", latestPreviewKind: "assistant",
+    latestPreview: `Finished synthetic task ${i}. ${"Unicode 漢字 é and example notes. ".repeat(5)}`,
+    providerInstructions: "private ".repeat(3000),
+  }));
+  const subjects = sessions.slice(5).map(({ id }) => ({ subjectKind: "worker", resources: { sessionId: id },
+    subjectId: id, lifecycle: "running", origin: { creatorControllerId: "fixture", taskId: id, threadId: id, createdAt: timestamp },
+    lease: { state: "orphaned" } }));
+  const byId = new Map(sessions.map(s => [s.id, s]));
+  const listeners = new Set();
+  const registry = {
+    list: () => sessions, get: id => byId.get(id),
+    runtimePresence: id => byId.get(id).exitCode === null ? "present" : "absent",
+    onSessionUpdate: callback => { listeners.add(callback); return () => listeners.delete(callback); },
+    workerTruth: id => ({ state: byId.get(id).exitCode === null ? "working" : "exited",
+      terminal: byId.get(id).exitCode !== null, completedTurns: 1, canonicalTurns: 1,
+      pendingInstructions: 0, composerOccupied: false, modalOpen: false, detail: "Synthetic observation" }),
+  };
+  let now = 0;
+  // Exercise real stat calls against stable fixture files. All data sources stay in memory.
+  const projection = new FleetProjection({ registry, workerCoordination: { listSubjects: () => subjects },
+    fleetProjects: { list: async () => projects }, fleetPreferences: { path: join(root, "src/persistence/fleet-preference-store.js") },
+    orchestratorBindings: { list: async () => [], path: join(root, "src/persistence/orchestrator-store.js"),
+      strigoi: { path: join(root, "src/persistence/strigoi-store.js") } },
+    nativeAgents: { list: async () => [] }, strigoi: { inspect: async () => undefined } }, () => now);
+  let retained, reply, index = 0;
+  const poll = async (changed) => {
+    if (changed) {
+      sessions[6].latestPreview = `Changed row ${++index}`;
+      for (const listener of listeners) listener(sessions[6].id);
+    }
+    ({ retained, reply } = await projection.read(retained?.version, retained));
+  };
+  await poll(false);
+  const full = reply;
+  result.workloads.fleet = { sessions: sessions.length, live: 24, subjects: subjects.length, width: 110, height: 32,
+    inMemorySources: true, terminalWrites: false };
+  result.metrics.fleetFullBytes = bytes(full);
+  await measure("idlePoll", 75, () => poll(false));
+  if (reply.kind !== "unchanged") throw new Error("Expected unchanged poll");
+  result.metrics.fleetIdleBytes = bytes(reply);
+  await measure("validationPoll", 40, () => { now += 2_000; return poll(false); });
+  if (reply.kind !== "unchanged") throw new Error("Expected unchanged validation");
+  await measure("oneRowPoll", 75, () => poll(true));
+  if (reply.kind !== "delta" || reply.upsert.length !== 1) throw new Error("Expected one-row delta");
+  result.metrics.fleetOneRowDeltaBytes = bytes(reply);
+  let response = full;
+  const feed = new FleetSnapshotFeed({ fleetProjection: true, onClose: () => () => {}, request: async () => response });
+  await feed.refresh();
+  response = { kind: "unchanged", version: full.version };
+  await measure("idleRefresh", 100, () => feed.refresh());
+  const snapshot = feed.snapshot;
+  let state = createFleetState(snapshot, "/fixture");
+  const options = { width: 110, height: 32, color: true, now: Date.parse(timestamp), home: "/fixture", pullRequests: new Map() };
+  const save = createVisitPreferenceSaver({ request: async () => {} }, { view: "live", replies: {}, lifecycle: {} }, message => { throw new Error(message); });
+  const gate = gateModule && new gateModule.FleetRenderGate({ refresh() {}, states: () => new Map() });
+  const render = async (idle = false) => {
+    options.now += 100;
+    const needed = gate?.needsFrame(feed.snapshot, state, options.now);
+    if (idle && needed === false) return;
+    // Mirror each runtime's normalization, visit persistence, and frame preparation.
+    if (!gate) {
+      state = normalizeState(state, feed.snapshot, options.now);
+      await save(state);
+    }
+    state = prepareFleetFrame(feed.snapshot, state, options).state;
+    if (gate) {
+      gate.rendered(feed.snapshot, state, options.now);
+      await save(state);
+    }
+  };
+  await measure("liveRender", 100, render);
+  await measure("idleWake", 50, () => render(true));
+  let version = full.version;
+  await measure("oneRowRefreshAndRender", 100, async () => {
+    const baseVersion = version;
+    version = `fixture:${++index}`;
+    response = { ...reply, baseVersion, version, upsert: [{ ...reply.upsert[0],
+      record: { ...reply.upsert[0].record, latestPreview: `Synthetic change ${index}` } }] };
+    await feed.refresh();
+    await render();
+  });
+  state = { ...state, listView: "history" };
+  await measure("historyRender", 50, render);
+  feed.dispose();
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+}
+
+if (process.argv.includes("--fleet-only")) {
+  await fleetOnly();
+} else {
 const directory = await mkdtemp(join(tmpdir(), "cyberdeck-fleet-bench-"));
 try {
   const uuid = (index) => `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`;
@@ -55,7 +162,7 @@ try {
   let snapshot;
   result.workloads.fleet = { sessions: 71, subjects: 601, bindings: 176, projects: 5, legacyRpcCalls: 4 };
   if (compact) {
-    const projection = new compact.FleetProjection({ registry: { list: () => sessions }, workerCoordination: { listSubjects: () => subjects },
+    const projection = new compact.FleetProjection({ registry: { list: () => sessions, workerTruth: () => undefined }, workerCoordination: { listSubjects: () => subjects },
       orchestratorBindings: { list: async () => bindings }, fleetProjects: { list: async () => projects } });
     const initial = await projection.read(); snapshot = initial.retained.snapshot;
     result.metrics.fleetFullBytes = bytes(initial.reply);
@@ -156,3 +263,4 @@ try {
   result.metrics.mcpHelpStartup = { meanMs: startups.reduce((a, b) => a + b, 0) / 6, meanPeakRssBytes: rss.reduce((a, b) => a + b, 0) / 6, samplesMs: startups };
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 } finally { await rm(directory, { recursive: true, force: true }); }
+}

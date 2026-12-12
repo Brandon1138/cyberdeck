@@ -3,7 +3,7 @@ import { readFile, open } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { ExecutionRecordSchema, type ExecutionRecord } from "../domain/worker-execution.js";
-import type { ExecutionStorePort } from "../orchestration/session/execution-ports.js";
+import type { ExecutionStorePort, ExecutionSweep } from "../orchestration/session/execution-ports.js";
 import { ensurePrivateDirectory, openPrivateAppendFile } from "./private-files.js";
 
 /** Host-only journal. A complete malformed frame fails closed; an uncommitted tail is preserved. */
@@ -37,7 +37,7 @@ export class WorkerExecutionStore implements ExecutionStorePort {
     for (const line of data.slice(0, boundary).split("\n").filter(Boolean)) {
       const record = ExecutionRecordSchema.parse(JSON.parse(line));
       store.validate(record);
-      store.records.set(record.ref.sessionId, record);
+      store.project(record);
     }
     return store;
   }
@@ -47,6 +47,71 @@ export class WorkerExecutionStore implements ExecutionStorePort {
     return record === undefined ? undefined : structuredClone(record);
   }
   list(): ExecutionRecord[] { return [...this.records.values()].map((record) => structuredClone(record)); }
+  private readonly deadlines = { timeout: new Map<string, number>(), cleanup: new Map<string, number>() };
+  private readonly retryAfter = new Map<string, number>();
+  onDeadlineChange?: (kind: ExecutionSweep) => void;
+
+  private project(record: ExecutionRecord): void {
+    const id = record.ref.sessionId;
+    this.records.set(id, record);
+    if (record.ref.executor === "host") return; // validate() forbids executor changes.
+    // A fallback append can fail before opening the journal. Keep the durable
+    // timeout intent eligible even on the first stop, before cleanupFailed exists.
+    const retry = record.failure === "timeout" && (record.phase === "stopping"
+      || (record.phase === "failed" && record.cleanupFailed));
+    this.setDeadline("timeout", id, record.attemptDeadline && (record.phase === "running" || retry)
+      ? Date.parse(record.attemptDeadline) : undefined);
+    this.setDeadline("cleanup", id, record.phase !== "failed" ? undefined
+      : record.cleanupEligibleAt ? Date.parse(record.cleanupEligibleAt) : Date.parse(record.updatedAt) + 24 * 3600000);
+  }
+  private setDeadline(kind: ExecutionSweep, id: string, deadline: number | undefined): void {
+    const index = this.deadlines[kind];
+    // A replacement may have the same wall deadline but must not inherit a retry delay.
+    const clearedRetry = kind === "timeout" && this.retryAfter.delete(id);
+    if (index.get(id) === deadline && !clearedRetry) return;
+    if (deadline === undefined) index.delete(id);
+    else index.set(id, deadline);
+    this.onDeadlineChange?.(kind);
+  }
+  deferTimeoutRetry(candidate: ExecutionRecord, delayMs: number): void {
+    const id = candidate.ref.sessionId;
+    const current = this.records.get(id);
+    if (!this.deadlines.timeout.has(id) || current?.ref.generation !== candidate.ref.generation
+      || current.ref.backendId !== candidate.ref.backendId || current.attemptDeadline !== candidate.attemptDeadline) return;
+    this.retryAfter.set(id, performance.now() + delayMs);
+  }
+  // Both timer selection and candidate selection respect the same elapsed-time floor.
+  private eligibleAt(kind: ExecutionSweep, id: string, deadline: number, now: number): number {
+    const retry = kind === "timeout" ? this.retryAfter.get(id) : undefined;
+    if (retry === undefined) return deadline;
+    const remaining = retry - performance.now();
+    return remaining > 0 ? Math.max(deadline, now + Math.ceil(remaining)) : deadline;
+  }
+  nextDeadline(kind: ExecutionSweep): number | undefined {
+    let earliest: number | undefined;
+    const now = Date.now();
+    for (const [id, deadline] of this.deadlines[kind]) {
+      const at = this.eligibleAt(kind, id, deadline, now);
+      if (earliest === undefined || at < earliest) earliest = at;
+    }
+    return earliest;
+  }
+  *due(kind: ExecutionSweep, now?: number): Iterable<ExecutionRecord> {
+    // Snapshot references only. Every put replaces the parsed object, even for
+    // a same-generation renewal. Never follow a delete/reinsert into a retry loop.
+    const candidates: ExecutionRecord[] = [];
+    const cutoff = now ?? Date.now();
+    for (const [id, at] of this.deadlines[kind]) {
+      if (this.eligibleAt(kind, id, at, cutoff) <= cutoff) candidates.push(this.records.get(id)!);
+    }
+    for (const record of candidates) {
+      const id = record.ref.sessionId;
+      if (this.records.get(id) !== record) continue;
+      // Wall time may have moved backwards during an earlier stop.
+      const current = now ?? Date.now();
+      if (this.eligibleAt(kind, id, this.deadlines[kind].get(id)!, current) <= current) yield structuredClone(record);
+    }
+  }
   private validate(record: ExecutionRecord): void {
     if (record.ref.brokerId !== this.brokerId) throw new Error("EXECUTION_BROKER_MISMATCH");
     const prior = this.records.get(record.ref.sessionId);
@@ -66,7 +131,7 @@ export class WorkerExecutionStore implements ExecutionStorePort {
       try {
         await handle.writeFile(`${JSON.stringify(record)}\n`);
         await handle.sync();
-        this.records.set(record.ref.sessionId, record);
+        this.project(record);
       } catch (error) { this.poisoned = true; throw error; }
       finally { await handle.close(); }
     });

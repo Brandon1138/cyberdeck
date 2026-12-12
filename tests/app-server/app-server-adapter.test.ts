@@ -154,7 +154,7 @@ describe("AppServerJobDispatchAdapter", () => {
 
     expect(spawn).toHaveBeenCalledWith({
       executable: "codex",
-      args: ["app-server", "--stdio", "--strict-config"],
+      args: ["app-server", "--stdio", "--strict-config", "--disable", "hooks"],
       cwd: "/tmp/repo",
       env: expect.objectContaining({
         PATH: "/source/codex-bin",

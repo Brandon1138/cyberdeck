@@ -5,6 +5,7 @@ import type { AgentActivityPort } from "./agent-activity-port.js";
 /** This projection follows durable execution transitions; it never decides lifecycle state. */
 export function activityExecutionStore(store: ExecutionStorePort, activity: AgentActivityPort): ExecutionStorePort {
   return { brokerId: store.brokerId, get: (id) => store.get(id), list: () => store.list(),
+    due: (kind, now) => store.due(kind, now),
     put: async (record) => {
       await store.put(record);
       await activity.append({ schemaVersion: 1, eventId: randomUUID(),

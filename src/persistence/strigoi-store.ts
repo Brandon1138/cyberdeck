@@ -2,14 +2,14 @@ import { assertEvidenceRetainable } from "./strigoi-evidence-deletion.js";
 import { createHash, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { STRIGOI_KEY, StrigoiStateSchema, type StrigoiState } from "../domain/strigoi.js";
+import { StrigoiStateSchema, type StrigoiState } from "../domain/strigoi.js";
 import type { StrigoiRepository } from "../orchestration/strigoi-ports.js";
 import { syncPrivateFile, writeAtomicPrivateFile } from "./atomic-private-file.js";
-import { projectBindings, withBindingAuthority } from "./binding-authority.js";
-import { ValidatedJournal } from "./validated-journal.js";
+import { bindingProjector, type BindingProjection, withBindingAuthority } from "./binding-authority.js";
+import { JournalChangedError, ValidatedJournal, type JournalFold } from "./validated-journal.js";
 
 export class StrigoiStoreError extends Error {
-  constructor(readonly code: "STRIGOI_CORRUPT_STATE" | "STRIGOI_REVISION_CONFLICT" | "STRIGOI_MUTATION_CONFLICT" | "STRIGOI_SESSION_CONFLICT" | "STRIGOI_IO_ERROR", message: string, readonly sessionId?: string) { super(message); this.name = "StrigoiStoreError"; }
+  constructor(readonly code: "STRIGOI_CORRUPT_STATE" | "STRIGOI_REVISION_CONFLICT" | "STRIGOI_MUTATION_CONFLICT" | "STRIGOI_SESSION_CONFLICT" | "STRIGOI_IO_ERROR", message: string, readonly sessionId?: string, options?: ErrorOptions) { super(message, options); this.name = "StrigoiStoreError"; }
 }
 const RecordSchema = z.object({ revision: z.number().int().positive(), mutationId: z.string().min(1), requestHash: z.string().regex(/^[a-f0-9]{64}$/), state: StrigoiStateSchema }).strict();
 const initial = (): StrigoiState => ({ schemaVersion: 1, revision: 0, desired: "disabled", incarnation: 0, retainedSessionIds: [], updatedAt: "1970-01-01T00:00:00.000Z" });
@@ -32,28 +32,27 @@ const hash = (expected: number, next: StrigoiState): string => createHash("sha25
 /** One broker owns the directory; all instances in that broker share this serialized authority. */
 export class StrigoiStore implements StrigoiRepository {
   readonly path: string;
-  private readonly journal: ValidatedJournal<ReturnType<typeof projectResident>>;
-  private readonly legacy: ValidatedJournal<ReturnType<typeof projectLegacy>>;
+  private readonly journal: ValidatedJournal<ResidentProjection>;
+  private readonly legacy: ValidatedJournal<BindingProjection>;
   private readonly stateDirectory: string;
-  constructor(stateDirectory: string) {
+  constructor(stateDirectory: string, bindings?: ValidatedJournal<BindingProjection>) {
     stateDirectory = resolve(stateDirectory);
     this.stateDirectory = stateDirectory;
     this.path = join(stateDirectory, "orchestration", "strigoi", "records.jsonl");
-    this.journal = new ValidatedJournal(this.path, { bytes: projectResident });
-    this.legacy = new ValidatedJournal(join(stateDirectory, "orchestration", "bindings.jsonl"), projectLegacy);
+    this.journal = new ValidatedJournal(this.path, projectResident);
+    this.legacy = bindings ?? new ValidatedJournal(join(stateDirectory, "orchestration", "bindings.jsonl"), bindingProjector);
   }
   private enqueue<T>(work: () => Promise<T>): Promise<T> { return withBindingAuthority(this.stateDirectory, work); }
   /** Caller must hold withBindingAuthority for this state directory. */
-  async readWithinAuthority(): Promise<StrigoiState> { return structuredClone((await this.load()).state); }
-  read(): Promise<StrigoiState> { return this.enqueue(async () => structuredClone((await this.load()).state)); }
+  async readWithinAuthority(): Promise<StrigoiState> { return this.select((journal) => journal.state); }
+  bindingWithinAuthority(): Promise<StrigoiState["activeBinding"]> { return this.select(journal => journal.state.activeBinding); }
+  read(): Promise<StrigoiState> { return this.enqueue(() => this.readWithinAuthority()); }
   retentionPins(): Promise<ReadonlySet<string>> {
-    return this.enqueue(async () => {
-      return (await this.load()).pins;
-    });
+    return this.enqueue(() => this.select((journal) => journal.pins));
   }
   confirmMutation(mutationId: string): Promise<void> {
     return this.enqueue(async () => {
-      if (!(await this.load()).mutations.has(mutationId)) throw new StrigoiStoreError("STRIGOI_MUTATION_CONFLICT", "Unknown resident mutation");
+      if (!await this.select((journal) => journal.mutations.has(mutationId))) throw new StrigoiStoreError("STRIGOI_MUTATION_CONFLICT", "Unknown resident mutation");
       try { await syncPrivateFile(this.path); } catch { throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal sync failed"); }
     });
   }
@@ -62,68 +61,86 @@ export class StrigoiStore implements StrigoiRepository {
       const parsed = StrigoiStateSchema.parse(next);
       if (!mutationId || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || parsed.revision !== expectedRevision + 1) throw new Error("Invalid Strigoi mutation");
       const requestHash = hash(expectedRevision, parsed);
-      const loaded = await this.load();
-      const previous = loaded.mutations.get(mutationId);
-      if (previous) {
-        if (previous.requestHash !== requestHash) throw new StrigoiStoreError("STRIGOI_MUTATION_CONFLICT", "Resident mutation ID reused");
-        try { await syncPrivateFile(this.path); } catch { throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal sync failed"); }
-        return structuredClone(previous.state);
-      }
-      if (loaded.state.revision !== expectedRevision) throw new StrigoiStoreError("STRIGOI_REVISION_CONFLICT", "Resident revision changed");
-      await assertEvidenceRetainable(this.stateDirectory, [...parsed.retainedSessionIds,
-        parsed.activeBinding?.sessionId, parsed.transition?.predecessor?.sessionId, parsed.transition?.successor?.sessionId]
-        .filter((id): id is string => id !== undefined && !loaded.pins.has(id)));
-      validateAdvance(loaded.state, parsed);
-      this.checkCollision(parsed, loaded.ordinary);
-      try {
-        if (loaded.tail.length > 0) {
-          await writeAtomicPrivateFile(`${this.path}.tail-${randomUUID()}`, JSON.stringify({ encoding: "base64", bytes: loaded.tail.toString("base64") }) + "\n");
-          await writeAtomicPrivateFile(this.path, loaded.committed);
+      const referenced = [...parsed.retainedSessionIds, parsed.activeBinding?.sessionId,
+        parsed.transition?.predecessor?.sessionId, parsed.transition?.successor?.sessionId];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { value: loaded, snapshot } = await this.snapshot(journal => ({
+          state: journal.state, previous: journal.mutations.get(mutationId), tail: journal.tail,
+          newPins: referenced.filter((id): id is string => id !== undefined && !journal.pins.has(id)),
+        }));
+        const previous = loaded.previous;
+        if (previous) {
+          if (previous.requestHash !== requestHash) throw new StrigoiStoreError("STRIGOI_MUTATION_CONFLICT", "Resident mutation ID reused");
+          try { await syncPrivateFile(this.path); } catch { throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal sync failed"); }
+          return previous.state;
         }
-        await this.journal.append({ revision: parsed.revision, mutationId, requestHash, state: parsed });
-        await syncPrivateFile(this.path);
-      } catch { throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal write or sync failed"); }
-      return structuredClone(parsed);
+        if (loaded.state.revision !== expectedRevision) throw new StrigoiStoreError("STRIGOI_REVISION_CONFLICT", "Resident revision changed");
+        await assertEvidenceRetainable(this.stateDirectory, loaded.newPins);
+        validateAdvance(loaded.state, parsed);
+        if (parsed.activeBinding) await this.checkCollision(parsed.activeBinding.sessionId);
+        try {
+          if (loaded.tail) {
+            const quarantine = { encoding: "base64", bytes: Buffer.from(loaded.tail).toString("base64") };
+            await writeAtomicPrivateFile(`${this.path}.tail-${randomUUID()}`, JSON.stringify(quarantine) + "\n");
+            await this.journal.repairTail(snapshot);
+            continue; // The replacement has a new identity. Revalidate it before appending.
+          }
+          await this.journal.append({ revision: parsed.revision, mutationId, requestHash, state: parsed }, snapshot);
+          await syncPrivateFile(this.path);
+          return structuredClone(parsed);
+        } catch (error) {
+          if (error instanceof JournalChangedError) continue;
+          throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal write or sync failed");
+        }
+      }
+      throw new StrigoiStoreError("STRIGOI_IO_ERROR", "Resident journal kept changing during mutation");
     });
   }
-  private checkCollision(state: StrigoiState, ordinary: Map<string, { sessionId: string }>): void {
-    if (state.activeBinding && [...ordinary.values()].some((binding) => binding.sessionId === state.activeBinding?.sessionId)) throw new StrigoiStoreError("STRIGOI_SESSION_CONFLICT", "Resident session conflicts with ordinary binding", state.activeBinding.sessionId);
+  private async checkCollision(sessionId: string | undefined): Promise<void> {
+    const collision = await this.legacy.readSelected(({ legacyResident, keysBySession }) => {
+      if (legacyResident) throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident record in legacy binding journal");
+      return sessionId !== undefined && keysBySession.has(sessionId);
+    });
+    if (collision) throw new StrigoiStoreError("STRIGOI_SESSION_CONFLICT", "Resident session conflicts with ordinary binding", sessionId);
   }
-  private async load() {
-    const ordinary = await this.legacy.read();
-    const loaded = await this.journal.read().catch(() => { throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident journal unavailable or invalid"); });
-    // Both files are identity-checked on every read. A changed ordinary binding must still
-    // collide with an unchanged resident projection; neither cache grants independent authority.
-    this.checkCollision(loaded.state, ordinary);
-    return { ...loaded, tail: Buffer.from(loaded.tail), ordinary };
+  private async select<T>(select: (journal: ResidentProjection) => T): Promise<T> {
+    return (await this.snapshot(select)).value;
+  }
+  private async snapshot<T>(select: (journal: ResidentProjection) => T) {
+    const { value: { sessionId, value }, snapshot } = await this.journal.readSnapshot(journal => ({
+      sessionId: journal.state.activeBinding?.sessionId, value: select(journal),
+    })).catch((error) => {
+      if (error instanceof StrigoiStoreError) throw error;
+      throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident journal unavailable or invalid", undefined, { cause: error });
+    });
+    // Ordinary changes can collide with an unchanged resident projection.
+    await this.checkCollision(sessionId);
+    return { value, snapshot };
   }
 }
 
-function projectLegacy(legacy: string) {
-  const legacyLines = legacy.split("\n");
-  if (!legacy.endsWith("\n")) legacyLines.pop();
-  for (const line of legacyLines) {
-    try { const value = JSON.parse(line) as { key?: unknown; kind?: unknown }; if (value.key === STRIGOI_KEY || value.kind === "resident") throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Resident record in legacy binding journal"); }
-    catch (e) { if (e instanceof StrigoiStoreError) throw e; }
-  }
-  return projectBindings(legacy);
+interface ResidentProjection {
+  state: StrigoiState;
+  mutations: Map<string, z.infer<typeof RecordSchema>>;
+  pins: Set<string>;
+  tail?: Buffer;
 }
 
-function projectResident(content: Buffer) {
-  const boundary = content.lastIndexOf(10) + 1;
-  const committed = content.subarray(0, boundary).toString("utf8"), tail = content.subarray(boundary);
-  let state = initial();
-  const mutations = new Map<string, z.infer<typeof RecordSchema>>();
-  const pins = new Set<string>();
-  try {
-    for (const line of committed.split("\n")) {
-      if (!line) continue;
+const projectResident: JournalFold<ResidentProjection> = {
+  initial: () => ({ state: initial(), mutations: new Map(), pins: new Set() }),
+  tail(journal, bytes) { journal.tail = bytes; },
+  fold(journal, line) {
+    if (!line) return;
+    const { state, mutations, pins } = journal;
+    try {
       const record = RecordSchema.parse(JSON.parse(line));
-      if (record.revision !== state.revision + 1 || record.state.revision !== record.revision || mutations.has(record.mutationId) || hash(state.revision, record.state) !== record.requestHash) throw new Error("Invalid resident journal sequence");
+      if (record.revision !== state.revision + 1 || record.state.revision !== record.revision || mutations.has(record.mutationId)
+        || hash(state.revision, record.state) !== record.requestHash) throw new Error("Invalid resident journal sequence");
       validateAdvance(state, record.state);
-      for (const id of [...record.state.retainedSessionIds, record.state.activeBinding?.sessionId, record.state.transition?.predecessor?.sessionId, record.state.transition?.successor?.sessionId]) if (id) pins.add(id);
-      mutations.set(record.mutationId, record); state = record.state;
-    }
-  } catch { throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Invalid resident journal"); }
-  return { state, mutations, committed, tail, pins };
-}
+      for (const id of [...record.state.retainedSessionIds, record.state.activeBinding?.sessionId,
+        record.state.transition?.predecessor?.sessionId, record.state.transition?.successor?.sessionId]) if (id) pins.add(id);
+      mutations.set(record.mutationId, record);
+      journal.state = record.state;
+    } catch { throw new StrigoiStoreError("STRIGOI_CORRUPT_STATE", "Invalid resident journal"); }
+  },
+};

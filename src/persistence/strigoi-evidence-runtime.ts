@@ -59,7 +59,7 @@ export function composeStrigoiEvidence(stateDirectory: string) {
   sources = new StrigoiSources({ repository: orchestratorStore.strigoi, archive, instructions: instructionStore,
     workflows: workflowStore, attention: attentionStore, coordination: new WorkerCoordinationStore(stateDirectory) });
   const beforeDelete = async (id: string) => {
-    if (held || await sources.relevant([id]) || (await archive.pins()).has(id)) throw new Error("STRIGOI_EVIDENCE_REFERENCED");
+    if (held || await sources.relevant([id], "durable") || (await archive.pins()).has(id)) throw new Error("STRIGOI_EVIDENCE_REFERENCED");
   };
   const withDeletion = <T>(id: string, commit: () => Promise<T>) => withEvidenceDeletion(stateDirectory, id, () => beforeDelete(id), commit);
   const transcriptContinuity: NonNullable<ThreadTranscriptStoreOptions["continuity"]> = {

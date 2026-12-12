@@ -37,6 +37,7 @@ export async function brokerExecutionRuntime(options: {
   const backends: Partial<Record<WorkerExecutor, WorkerExecutionPort>> = { host };
   let recoveryTimer: ReturnType<typeof setInterval> | undefined;
   let recoveryPending = false;
+  let enableSweeps: (() => void) | undefined;
   let failures = 0;
   if (config !== undefined) {
     gateway = new WorkerGateway({ submit: options.submitEvent }, (binding) => {
@@ -61,7 +62,7 @@ export async function brokerExecutionRuntime(options: {
       try {
         const recovered = await reconcileExecutions(store, { host, "orbstack-container": container! });
         reachable = recovered.unreachable.length === 0;
-        if (reachable) { backends["orbstack-container"] = container!; clearInterval(recoveryTimer); }
+        if (reachable) { backends["orbstack-container"] = container!; clearInterval(recoveryTimer); enableSweeps?.(); }
       } catch { reachable = false; failures++; }
       finally { recoveryPending = false; }
     };
@@ -74,23 +75,59 @@ export async function brokerExecutionRuntime(options: {
   // Background work in flight at shutdown is awaited, never abandoned mid-stop or mid-destroy:
   // a half-finished retirement would otherwise be re-run only at the next start.
   let timeoutWork: Promise<void> | undefined, cleanupWork: Promise<void> | undefined, closing = false;
-  const timeoutTimer = setInterval(() => {
-    if (timeoutWork || closing) return;
-    timeoutWork = executions.expireAttempts().catch(() => { failures++; }).finally(() => { timeoutWork = undefined; });
-  }, 1000).unref();
-  const cleanupTimer = setInterval(() => {
-    if (cleanupWork || closing) return;
-    cleanupWork = (async () => {
-      for (const record of store.list()) {
-        if (closing) return;
-        // Only failed acquisitions with no registered session. Live/resumable workers retain
-        // their environment; explicit session retirement owns their deletion boundary.
-        if (record.phase !== "failed" || record.ref.executor !== "orbstack-container"
-          || options.lookupSession(record.ref.sessionId) !== undefined || Date.now() < Date.parse(record.cleanupEligibleAt ?? record.updatedAt) + (record.cleanupEligibleAt ? 0 : 24 * 3600000)) continue;
-        await executions.retire(record.ref.sessionId).catch(() => { failures++; });
-      }
-    })().catch(() => { failures++; }).finally(() => { cleanupWork = undefined; });
-  }, 60000).unref();
+  let timeoutTimer: NodeJS.Timeout | undefined, cleanupTimer: NodeJS.Timeout | undefined;
+  function scheduleTimeout(): void {
+    if (closing || timeoutWork) return;
+    clearTimeout(timeoutTimer);
+    const deadline = localStore.nextDeadline("timeout");
+    if (deadline === undefined) return;
+    // Timers use elapsed time, deadlines use wall time. Bound forward-jump
+    // latency and recheck backward jumps without cloning future records.
+    const remaining = deadline - Date.now();
+    const delay = Math.max(0, Math.min(60_000, remaining));
+    timeoutTimer = setTimeout(() => {
+      if (closing) return;
+      if (Date.now() < deadline) return scheduleTimeout();
+      // Back off only visited attempts that remain eligible, including busy sessions.
+      const sweep = executions.expireAttempts(undefined, candidate => localStore.deferTimeoutRetry(candidate, 1000));
+      timeoutWork = sweep.catch(() => { failures++; }).finally(() => {
+        timeoutWork = undefined;
+        scheduleTimeout();
+      });
+    }, delay).unref();
+  }
+  function scheduleCleanup(): void {
+    if (closing || cleanupWork) return;
+    if (localStore.nextDeadline("cleanup") === undefined) {
+      clearTimeout(cleanupTimer);
+      cleanupTimer = undefined;
+      return;
+    }
+    // Preserve the startup grace period and retry cadence for registered sessions.
+    if (cleanupTimer) return;
+    cleanupTimer = setTimeout(() => {
+      cleanupTimer = undefined;
+      if (closing) return;
+      cleanupWork = (async () => {
+        for (const record of store.due("cleanup")) {
+          if (closing) return;
+          // Explicit retirement owns deletion of live or resumable environments.
+          if (options.lookupSession(record.ref.sessionId) !== undefined) continue;
+          await executions.retire(record.ref.sessionId).catch(() => { failures++; });
+        }
+      })().catch(() => { failures++; }).finally(() => {
+        cleanupWork = undefined;
+        scheduleCleanup();
+      });
+    }, 60_000).unref();
+  }
+  enableSweeps = () => {
+    if (closing) return;
+    localStore.onDeadlineChange = (kind) => kind === "timeout" ? scheduleTimeout() : scheduleCleanup();
+    scheduleTimeout();
+    scheduleCleanup();
+  };
+  if (backends["orbstack-container"]) enableSweeps();
   return {
     // Only broker-owned context links a private clone to a grant's repository. Request metadata
     // and the guest's mutable Git configuration cannot supply this authority relationship.
@@ -108,14 +145,19 @@ export async function brokerExecutionRuntime(options: {
     },
     executions, brokerId: localStore.brokerId, gatewayPort, closeAdmission: () => executions.closeAdmission(),
     adapters: config === undefined ? options.adapters : Object.fromEntries(Object.entries(options.adapters).map(([id, adapter]) => [id, new ContainerProviderAdapter(adapter, root, config.codexWorkspaceIsolation)])),
-    health: () => ({ configured: config !== undefined, reachable, failures, slots: container?.slots.snapshot(), profile: container?.support(),
-      retainedFailures: store.list().filter((record) => record.phase === "failed" && record.ref.executor === "orbstack-container").map((record) => ({
-        sessionId: record.ref.sessionId, failure: record.failure, cleanupFailed: record.cleanupFailed === true, cleanupEligibleAt: record.cleanupEligibleAt,
-        registered: options.lookupSession(record.ref.sessionId) !== undefined })),
-      records: store.list() }),
+    health: () => {
+      const records = store.list();
+      return { configured: config !== undefined, reachable, failures, slots: container?.slots.snapshot(), profile: container?.support(),
+        retainedFailures: records.filter((record) => record.phase === "failed" && record.ref.executor === "orbstack-container").map((record) => ({
+          sessionId: record.ref.sessionId, failure: record.failure, cleanupFailed: record.cleanupFailed === true, cleanupEligibleAt: record.cleanupEligibleAt,
+          registered: options.lookupSession(record.ref.sessionId) !== undefined })),
+        records,
+      };
+    },
     close: async () => {
       closing = true;
-      clearInterval(recoveryTimer); clearInterval(cleanupTimer); clearInterval(timeoutTimer);
+      delete localStore.onDeadlineChange;
+      clearInterval(recoveryTimer); clearTimeout(cleanupTimer); clearTimeout(timeoutTimer);
       await executions.closeAdmission();
       await Promise.all([timeoutWork, cleanupWork]);
       await gateway?.close();

@@ -262,3 +262,72 @@ export function workerBudgetThresholdEnforcement(
   }
   return { state: "active" };
 }
+
+/** The original worker start survives resume and budget revisions. A stored threshold
+ * or legacy measurement is a floor if the system clock moves backwards. */
+export function wallClockBudgetAt(budget: WorkerBudgetRecord, startedAt: string, at: string): WorkerBudgetRecord {
+  if (budget.declaration.allocation.unit !== "wall-clock-ms") return budget;
+  const prior = budget.measurement;
+  const floor = prior.status === "known" && prior.unit === "wall-clock-ms" ? prior.amount : 0;
+  return { ...budget, measurement: {
+    status: "known", unit: "wall-clock-ms", source: "wall-clock", quality: "approximate",
+    amount: Math.max(floor, Date.parse(at) - Date.parse(startedAt)), observedAt: at, staleAfterMs: 10_000,
+  } };
+}
+
+export function monotonicBudgetMeasurement(
+  current: WorkerBudgetMeasurement,
+  observed: WorkerBudgetMeasurement,
+): WorkerBudgetMeasurement {
+  if (observed.status === "unknown") {
+    if (current.status === "known") return current;
+    if (
+      current.observedAt !== undefined
+      && observed.observedAt !== undefined
+      && Date.parse(observed.observedAt) < Date.parse(current.observedAt)
+    ) {
+      return current;
+    }
+    return observed;
+  }
+  if (current.status === "unknown") return observed;
+  if (
+    observed.unit !== current.unit
+    || Date.parse(observed.observedAt) < Date.parse(current.observedAt)
+    || observed.amount < current.amount
+  ) {
+    return current;
+  }
+  return observed;
+}
+
+export function monotonicProviderRemaining(
+  current: WorkerProviderRemaining,
+  observed: WorkerProviderRemaining | undefined,
+): WorkerProviderRemaining {
+  if (observed === undefined) return current;
+  if (
+    current.status === "available"
+    && observed.status === "available"
+    && Date.parse(observed.observedAt) < Date.parse(current.observedAt)
+  ) {
+    return current;
+  }
+  return observed;
+}
+
+/** Absolute deadline, with a bounded retry for failed commits or side effects. A failed
+ * warning must never delay a hard stop, even if the remaining budget is shorter than retryMs. */
+export function nextWallClockCheck(
+  budget: WorkerBudgetRecord, startedAt: string, now: number, retryMs: number,
+): number {
+  const start = Date.parse(startedAt);
+  const { allocation, policy } = budget.declaration;
+  const hard = start + Math.ceil(allocation.amount);
+  const state = budget.enforcement.state;
+  if (state === "hard-reached" || now >= hard) return now + retryMs;
+  if (state === "soft-notified") return hard;
+  const soft = start + Math.ceil(allocation.amount * policy.softLimitRatio);
+  if (state === "soft-pending" || now >= soft) return Math.min(hard, now + retryMs);
+  return soft;
+}

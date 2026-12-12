@@ -46,15 +46,24 @@ export class WorkerExecutionService implements SessionExecutionPort {
       return "renewed";
     } finally { this.starting.delete(sessionId); }
   }
-  async expireAttempts(now = Date.now()): Promise<void> {
-    for (const candidate of this.store.list()) {
-      if (this.starting.has(candidate.ref.sessionId)) continue;
-      if (candidate.ref.executor !== "orbstack-container" || !candidate.attemptDeadline || Date.parse(candidate.attemptDeadline) > now
-        || !(candidate.phase === "running" || candidate.failure === "timeout" && candidate.cleanupFailed)) continue;
+  // Activity publication can yield after the stopping frame has synced.
+  private stillStopping(candidate: ExecutionRecord): boolean {
+    const current = this.store.get(candidate.ref.sessionId);
+    return current?.phase === "stopping" && current.ref.executionId === candidate.ref.executionId
+      && current.ref.generation === candidate.ref.generation && current.ref.backendId === candidate.ref.backendId
+      && current.attemptDeadline === candidate.attemptDeadline;
+  }
+  async expireAttempts(now?: number, afterVisit?: (candidate: ExecutionRecord) => void): Promise<void> {
+    for (const candidate of this.store.due("timeout", now)) {
+      if (this.starting.has(candidate.ref.sessionId)) {
+        afterVisit?.(candidate);
+        continue;
+      }
       const id = candidate.ref.sessionId; this.starting.add(id);
       try {
         const backend = this.backends[candidate.ref.executor];
         await this.store.put({ ...candidate, phase: "stopping", failure: "timeout", updatedAt: new Date().toISOString() });
+        if (!this.stillStopping(candidate)) continue;
         if (!backend) throw new ExecutionError("EXECUTOR_UNAVAILABLE");
         const stopped = await backend.stop(candidate.ref, false);
         if (stopped.state !== "stopped") throw new ExecutionError("EXECUTION_NOT_QUIESCENT");
@@ -63,7 +72,10 @@ export class WorkerExecutionService implements SessionExecutionPort {
         });
       } catch {
         await this.store.put({ ...candidate, phase: "failed", failure: "timeout", cleanupFailed: true, updatedAt: new Date().toISOString() });
-      } finally { this.starting.delete(id); }
+      } finally {
+        this.starting.delete(id);
+        afterVisit?.(candidate);
+      }
     }
   }
   async retire(sessionId: string): Promise<void> {
@@ -76,6 +88,10 @@ export class WorkerExecutionService implements SessionExecutionPort {
       if (!backend) throw new ExecutionError("EXECUTOR_UNAVAILABLE");
       current = { ...current, phase: "stopping", updatedAt: new Date().toISOString() };
       await this.store.put(current);
+      if (!this.stillStopping(current)) {
+        current = undefined; // Never write a recovery failure over the replacement.
+        throw new ExecutionError("EXECUTION_BINDING_CONFLICT");
+      }
       const stopped = await backend.stop(current.ref, false);
       if (stopped.state !== "stopped" && stopped.state !== "absent") throw new ExecutionError("EXECUTION_NOT_QUIESCENT");
       if (!current.manifestRef) {
