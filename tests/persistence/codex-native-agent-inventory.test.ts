@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { CodexNativeAgentInventory } from "../../src/persistence/codex-native-ag
 import { CodexConversationBindingStore } from "../../src/persistence/codex-conversation-bindings.js";
 import type { SessionRecord } from "../../src/domain/session.js";
 import { CodexNativeAgentSources } from "../../src/persistence/codex-native-agent-sources.js";
+import { NativeAgentActivity } from "../../src/persistence/native-agent-activity.js";
 
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -38,6 +39,39 @@ it("projects exactly bound native workers without claiming broker ownership", as
     nativeAgent: { threadId: childId, parentThreadId: nativeParent, parentName: parent.name },
     runtimePresence: "unknown", workerTruth: { state: "working" } });
   expect(await inventory.list([{ ...parent, id: "44444444-4444-4444-8444-444444444444" }])).toEqual([]);
+});
+it("keeps a late binding miss from replacing a newer successful discovery notice", async () => {
+  const { inventory, bindings } = await fixture();
+  let release!: () => void;
+  vi.spyOn(bindings, "read").mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(undefined); }));
+  const delayed = inventory.list([parent]);
+  expect(await inventory.list([parent])).toHaveLength(1);
+  release();
+  await delayed;
+  expect(inventory.notice).toBeUndefined();
+});
+it("isolates overlapping rollout cursors and keeps newer last-confirmed native activity", async () => {
+  const { inventory, home } = await fixture();
+  let entered!: () => void, release!: () => void;
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const read = vi.spyOn(NativeAgentActivity.prototype, "read").mockImplementationOnce(async () => {
+    entered();
+    await hold;
+    return { activity: "awaiting-input" as const, turns: 1 };
+  });
+  try {
+    const delayed = inventory.list([parent]);
+    await ready;
+    const newer = await inventory.list([parent]);
+    release();
+    await delayed;
+    expect(newer[0]?.workerTruth?.state).toBe("working");
+    await rm(join(home, "state_5.sqlite"));
+    const retained = await inventory.list([parent]);
+    expect(retained[0]?.workerTruth?.lastConfirmed?.state).toBe("working");
+    expect(read.mock.contexts[0]).not.toBe(read.mock.contexts[1]);
+  } finally { release(); read.mockRestore(); }
 });
 it("observes an ended turn as idle rather than task success", async () => {
   const { inventory, rollout } = await fixture();

@@ -117,12 +117,14 @@ it("updates changed custody from post-commit signals and rechecks quiet expiry o
   f.ownership.lease.tokenHash = "different";
   f.subject("5");
   expect((await f.poll(first.retained)).reply.kind).toBe("unchanged");
+  expect(f.workerCoordination.listSubjects).toHaveBeenCalledOnce();
   f.ownership.lease.state = "contested";
   f.handoff("5");
   const changed = await f.poll(first.retained);
   expect(changed.reply).toMatchObject({ kind: "delta", upsert: [{ coordination: { leaseHealth: "contested" } }] });
   expect(JSON.stringify(changed.reply)).not.toContain("tokenHash");
-  expect(f.workerCoordination.listSubjects).toHaveBeenCalledOnce();
+  // Only a visible custody change requires a fresh, atomic join across all members.
+  expect(f.workerCoordination.listSubjects).toHaveBeenCalledTimes(2);
   f.ownership.lease.state = "expired";
   f.time.now += 2_000;
   expect((await f.poll(changed.retained)).reply).toMatchObject({ kind: "delta",
