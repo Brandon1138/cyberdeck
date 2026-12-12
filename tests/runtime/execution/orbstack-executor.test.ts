@@ -51,7 +51,7 @@ describe("OrbStack network profiles", () => {
       contexts: { prepare: async () => context, get: async () => context }, attach, evidenceDirectory: root, onFailure: vi.fn() });
     const records = new Map<string, ExecutionRecord>();
     const executions = new WorkerExecutionService({ brokerId: randomUUID(), get: (id) => records.get(id),
-      list: () => [...records.values()], put: async (record) => { records.set(record.ref.sessionId, record); } }, { "orbstack-container": backend });
+      due: () => [], list: () => [...records.values()], put: async (record) => { records.set(record.ref.sessionId, record); } }, { "orbstack-container": backend });
     const id = randomUUID();
     const record = { ...f.registry.get(id), executor: "orbstack-container" as const };
     const admitted = vi.fn();
