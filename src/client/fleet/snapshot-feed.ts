@@ -8,6 +8,7 @@ export class FleetSnapshotFeed {
   snapshot: FleetSnapshot = { threads: [] };
   error: string | undefined;
   private version: string | undefined;
+  private positions: Map<string, number> | undefined;
   private generation = 0;
   private compact = true;
   private inFlight: Promise<void> | undefined;
@@ -15,10 +16,9 @@ export class FleetSnapshotFeed {
   private disposed = false;
   private disconnected = false;
   private started = false;
-  private timer: ReturnType<typeof setInterval> | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
   private coalesce: ReturnType<typeof setTimeout> | undefined;
   private unsubscribe: (() => void)[] = [];
-  private lastRefresh = 0;
   private lastSuccess: number | undefined;
   private staleTimer: ReturnType<typeof setTimeout> | undefined;
   private observation: AbortController | undefined;
@@ -43,13 +43,16 @@ export class FleetSnapshotFeed {
     this.started = true;
     this.listen();
     if (this.disconnected) this.disconnect();
-    // Periodic validation covers external journal edits, lease expiry, and lost invalidations.
-    this.timer = setInterval(() => {
-      if (Date.now() - this.lastRefresh >= (this.compact ? 2_000 : 100)) {
-        if (this.compact) this.invalidate();
-        else void this.refresh().catch(() => {});
-      }
-    }, 100);
+    this.scheduleValidation();
+  }
+
+  // A single fallback timer, reset after each refresh. Keep legacy polling at 100 ms.
+  private scheduleValidation(): void {
+    if (!this.started || this.disposed) return;
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      if (this.coalesce === undefined) void this.refresh().catch(() => {});
+    }, this.compact ? 2_000 : 100);
   }
 
   invalidate(): void {
@@ -64,24 +67,27 @@ export class FleetSnapshotFeed {
 
   /** Actions may return a newer full snapshot. Fence pending replies and resync its wire version. */
   resync(snapshot: FleetSnapshot): void {
-    this.snapshot = snapshot; this.version = undefined; this.generation++;
+    this.snapshot = snapshot; this.positions = undefined; this.version = undefined; this.generation++;
     this.invalidate();
   }
 
   refresh(): Promise<void> {
     if (this.inFlight !== undefined) { this.pending = true; return this.inFlight; }
+    if (this.timer !== undefined) clearTimeout(this.timer);
     this.pending = false;
     this.observation = new AbortController();
     const generation = this.generation;
+    const before = this.snapshot;
     this.staleTimer = setTimeout(() => {
       const age = this.lastSuccess === undefined ? "no snapshot yet" : `${Math.floor((Date.now() - this.lastSuccess) / 1_000)}s old`;
       this.error = `Fleet refresh pending; cached data is stale (${age}).`;
       if (!this.disposed) this.notify();
     }, 2_000);
     const operation = callerDeadline(this.collect(generation, performance.now() + 5_000), 5_000, "Fleet refresh", this.observation.signal).then(() => {
+      const changed = before !== this.snapshot || this.error !== undefined;
       this.error = undefined;
       this.lastSuccess = Date.now();
-      if (!this.disposed) this.notify();
+      if (!this.disposed && changed) this.notify();
     }).catch((error: unknown) => {
       // A late reply must not overwrite a later refresh or an action snapshot.
       this.generation++;
@@ -93,8 +99,8 @@ export class FleetSnapshotFeed {
     this.inFlight = operation.finally(() => {
       if (this.staleTimer !== undefined) clearTimeout(this.staleTimer);
       this.inFlight = undefined;
-      this.lastRefresh = Date.now();
       if (this.pending) this.invalidate();
+      else this.scheduleValidation();
     });
     return this.inFlight;
   }
@@ -125,23 +131,41 @@ export class FleetSnapshotFeed {
     if (typeof reply !== "object" || reply === null || !("kind" in reply)) {
       this.compact = false; await this.collectLegacy(generation, deadline); return;
     }
-    if (this.disposed) return;
-    if (generation !== this.generation) { this.pending = true; return; }
-    if (reply.kind === "full") this.snapshot = reply.snapshot;
-    else if (reply.kind === "delta") {
+    if (reply.kind === "full") {
+      this.snapshot = reply.snapshot;
+      this.positions = undefined;
+    } else if (reply.kind === "delta") {
       if (reply.baseVersion !== this.version) { this.version = undefined; this.pending = true; return; }
-      const threads = new Map(this.snapshot.threads.map((thread) => [thread.record.id, thread]));
-      for (const id of reply.remove) threads.delete(id);
-      for (const thread of reply.upsert) threads.set(thread.record.id, thread);
-      if (reply.order !== undefined && (reply.order.length !== threads.size || new Set(reply.order).size !== threads.size || reply.order.some((id) => !threads.has(id)))) {
-        this.version = undefined; this.pending = true; return;
-      }
-      this.snapshot = { ...this.snapshot, threads: reply.order === undefined ? [...threads.values()] : reply.order.map((id) => threads.get(id)!),
+      const threads = this.applyRows(reply);
+      if (!threads) { this.version = undefined; this.pending = true; return; }
+      this.snapshot = { ...this.snapshot, threads,
         ...(reply.currentLayout === undefined ? {} : { currentLayout: reply.currentLayout }),
         ...(reply.nativeAgentNotice === undefined ? {} : { nativeAgentNotice: reply.nativeAgentNotice ?? undefined }),
         ...(reply.projects === undefined ? {} : { projects: reply.projects }) };
     } else if (reply.version !== this.version) { this.version = undefined; this.pending = true; return; }
     this.version = reply.version;
+  }
+
+  private applyRows(reply: Extract<FleetProjectionReply, { kind: "delta" }>): FleetSnapshot["threads"] | undefined {
+    const current = this.snapshot.threads;
+    if (!reply.order && !reply.remove.length) {
+      if (!reply.upsert.length) return current;
+      const positions = this.positions ??= new Map(current.map((thread, index) => [thread.record.id, index]));
+      if (reply.upsert.every(thread => positions.has(thread.record.id))) {
+        const next = current.slice();
+        for (const thread of reply.upsert) next[positions.get(thread.record.id)!] = thread;
+        return next;
+      }
+    }
+    // Structural updates may insert rows without an explicit order on older brokers.
+    const rows = new Map(current.map(thread => [thread.record.id, thread]));
+    for (const id of reply.remove) rows.delete(id);
+    for (const thread of reply.upsert) rows.set(thread.record.id, thread);
+    this.positions = undefined;
+    if (!reply.order) return [...rows.values()];
+    if (reply.order.length !== rows.size || new Set(reply.order).size !== rows.size
+      || reply.order.some(id => !rows.has(id))) return;
+    return reply.order.map(id => rows.get(id)!);
   }
 
   private async collectLegacy(generation: number, deadline: number): Promise<void> {
@@ -199,7 +223,7 @@ export class FleetSnapshotFeed {
     this.observation?.abort();
     this.generation++;
     if (this.staleTimer !== undefined) clearTimeout(this.staleTimer);
-    if (this.timer !== undefined) clearInterval(this.timer);
+    if (this.timer !== undefined) clearTimeout(this.timer);
     if (this.coalesce !== undefined) clearTimeout(this.coalesce);
     for (const unsubscribe of this.unsubscribe.splice(0)) unsubscribe();
     if (!this.disconnected) void this.client.request("fleet.unsubscribe", {}).catch(() => {});

@@ -85,17 +85,29 @@ export function currentSessionRows(snapshot: FleetSnapshot, state: FleetState): 
   return rows;
 }
 
+/** Follow membership directly, without laying out a second, fully expanded list. */
+export function sessionAncestors(snapshot: FleetSnapshot, id: string, liveOnly: boolean): string[] {
+  for (const group of sessionTree(snapshot, liveOnly)) {
+    const ancestors = [group.key];
+    let nodes = group.nodes;
+    while (nodes.length) {
+      const node = nodes.find(candidate => candidate.members.some(member => member.record.id === id));
+      if (!node) break;
+      if (node.thread.record.id === id) return ancestors;
+      ancestors.push(workerTreeKey(node.thread.record.id));
+      nodes = node.children;
+    }
+  }
+  return [];
+}
+
 /** Reveal exactly one target and its ancestors without expanding unrelated history. */
 export function revealCurrentSession(state: FleetState, snapshot: FleetSnapshot, id: string): FleetState {
   const target = snapshot.threads.find(t => t.record.id === id);
   if (!target) return state;
-  let next: FleetState = { ...state, listView: !visibleInLive(target) && (state.listView ?? "live") === "live" ? "history" : state.listView, revealedHistorySessionId: id };
-  // A fully opened projection gives the real path, including nested native parents.
-  const probe = { ...next, collapsedCwds: [],
-    openFolderCwds: sessionTree(snapshot).map(group => group.key) };
-  const row = currentSessionRows(snapshot, probe).find(row => row.kind === "thread" && row.thread.record.id === id);
-  if (row?.kind === "thread" && row.tree) next = { ...next,
-    collapsedCwds: state.collapsedCwds?.filter(key => !row.tree!.ancestors.includes(key)),
-    openFolderCwds: [...new Set([...(state.openFolderCwds ?? []), ...row.tree.ancestors])] };
-  return next;
+  const listView = !visibleInLive(target) && (state.listView ?? "live") === "live" ? "history" : state.listView;
+  const ancestors = sessionAncestors(snapshot, id, (listView ?? "live") === "live");
+  return { ...state, listView, revealedHistorySessionId: id,
+    collapsedCwds: state.collapsedCwds?.filter(key => !ancestors.includes(key)),
+    openFolderCwds: [...new Set([...(state.openFolderCwds ?? []), ...ancestors])] };
 }

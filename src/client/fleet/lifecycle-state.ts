@@ -22,17 +22,19 @@ export function reconcileLifecycleWatermarks(state: FleetState, snapshot: FleetS
     const generation = thread.record.generation ?? 1;
     const previous = watermarks[id];
     if (previous !== undefined && generation < previous.generation) continue;
-    const absent = threadRuntimePresence(thread) === "absent";
+    const presence = threadRuntimePresence(thread);
+    const absent = presence === "absent";
     const acknowledgedGeneration = previous?.acknowledgedGeneration ?? 0;
     const baselineGeneration = previous?.baselineGeneration ?? (baseline && absent ? generation : 0);
-    const kind = baseline ? undefined : lifecycleNoticeKind(thread);
-    const notice = kind !== undefined && generation > acknowledgedGeneration && generation > baselineGeneration
-      && generation > (previous?.notice?.generation ?? 0)
+    const kind = !baseline && absent && generation > Math.max(acknowledgedGeneration, baselineGeneration,
+      previous?.notice?.generation ?? 0) ? lifecycleNoticeKind(thread) : undefined;
+    const notice = kind !== undefined
       ? { generation, kind, occurredAt: thread.record.meaningfulUpdatedAt ?? thread.record.updatedAt }
       : previous?.notice;
-    const next: FleetLifecycleWatermark = { generation, acknowledgedGeneration, baselineGeneration, presence: threadRuntimePresence(thread),
+    if (previous?.generation === generation && previous.presence === presence && previous.notice === notice
+      && previous.baselineGeneration === baselineGeneration && previous.acknowledgedGeneration === acknowledgedGeneration) continue;
+    const next: FleetLifecycleWatermark = { generation, acknowledgedGeneration, baselineGeneration, presence,
       ...(notice === undefined ? {} : { notice }) };
-    if (JSON.stringify(previous) === JSON.stringify(next)) continue;
     if (!changed || watermarks === state.lifecycleWatermarks) watermarks = { ...watermarks };
     changed = true;
     (watermarks as Record<string, FleetLifecycleWatermark>)[id] = next;

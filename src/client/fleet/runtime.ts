@@ -1,4 +1,5 @@
 import { prepareFleetFrame } from "./prepare-frame.js";
+import { FleetRenderGate } from "./render-gate.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { appStateDirectory } from "../../broker/app-paths.js";
@@ -9,14 +10,14 @@ import { NO_PULL_REQUEST_STATUS, PullRequestStatusCache } from "../pr-status.js"
 import { queryTerminalBackground } from "../terminal-background.js";
 import { createTerminalMascot } from "../terminal-mascot.js";
 import { ENTER_FLEET_SCREEN, LEAVE_FLEET_SCREEN } from "./constants.js";
-import { FleetKeyDecoder, composerCursor, waitForRefresh } from "./key-decoder.js";
+import { FleetKeyDecoder, waitForRefresh } from "./key-decoder.js";
 import { MascotActivityPulse } from "./mascot-pulse.js";
 import { normalizeState } from "./normalize.js";
 import { clampRowWidth, printedWidth } from "./render-composer.js";
 import { normalizeThreadListViewport, renderFleet, threadListViewportHeight } from "./render-frame.js";
 import { layoutOrchestratorSessionIds } from "./render-rows.js";
 import { executeFleetAction } from "./runtime-actions.js";
-import { fleetFrameLayout, readWorkerModels, type FleetFrameLayout, type RetainedFleetFrame } from "./runtime-frame.js";
+import { readWorkerModels, type FleetFrameLayout, type RetainedFleetFrame } from "./runtime-frame.js";
 import { FleetRuntimeOptions, OrchestratorCockpitTarget, ResolvedFleetRenderOptions } from "./runtime-options.js";
 import { paint, renderNotice } from "./slash-commands.js";
 import { FleetInput, FleetOutput, FleetSignals, FolderDisposition, InteractiveFleetTransport, LaunchProfile } from "./state.js";
@@ -382,6 +383,8 @@ export async function runFleet(
   signals.on("SIGTERM", stop);
   signals.on("SIGWINCH", onResize);
   enterFleetScreen();
+  const gate = new FleetRenderGate(pullRequestStatus);
+  let pulseDue = false;
   let refreshNotice: string | undefined;
   try {
     while (!stopped) {
@@ -390,6 +393,15 @@ export async function runFleet(
         continue;
       }
       snapshot = snapshotFeed.snapshot;
+      const height = Math.max(1, output.rows ?? 32);
+      const width = Math.max(1, output.columns ?? 120);
+      const now = Date.now();
+      if (!gate.needsFrame(snapshot, state, now) && !pulseDue && refreshNotice === snapshotFeed.error
+        && paintedFrame?.width === width && paintedFrame.height === height) {
+        await waitForNextFrame();
+        continue;
+      }
+      pulseDue = false;
       state = { ...state, connectionStale: snapshotFeed.error !== undefined };
       if (snapshotFeed.error !== undefined && (state.notice === undefined || state.notice === refreshNotice)) {
         state = { ...state, notice: snapshotFeed.error, noticeTone: "error" };
@@ -398,20 +410,12 @@ export async function runFleet(
         state = current;
       }
       refreshNotice = snapshotFeed.error;
-      state = normalizeState(state, snapshot, Date.now());
-      await saveVisit(state);
       if (mascotFrameTimer !== undefined) clearTimeout(mascotFrameTimer);
       mascotFrameTimer = undefined;
-      const pulse = mascotPulse?.update(snapshot.threads, Date.now());
+      const pulse = mascotPulse?.update(snapshot.threads, now);
       if (pulse !== undefined) nativeMascot?.setCursorVisible?.(pulse.cursorVisible);
-      pullRequestStatus.refresh(snapshot.threads.map(({ record }) => ({
-        threadId: record.id,
-        cwd: record.cwd,
-        ...(record.workspace?.branch === undefined ? {} : { branch: record.workspace.branch }),
-      })));
-      const height = Math.max(1, output.rows ?? 32);
-      const width = Math.max(1, output.columns ?? 120);
       if (state.view === "diagnostics") {
+        state = normalizeState(state, snapshot, now);
         const dashboard = await collectDashboardSnapshot(client);
         const diagnostics = renderDashboard(dashboard).split("\n");
         const footer = [
@@ -454,19 +458,21 @@ export async function runFleet(
           color: output.isTTY === true,
           width,
           height,
-          now: Date.now(),
+          now,
           home: homedir(),
-          pullRequests: pullRequestStatus.states(),
+          pullRequests: gate.pullRequests,
           background: terminalBackground,
           mascot: nativeMascot?.placement,
         };
         const frame = prepareFleetFrame(snapshot, state, renderOptions);
         state = frame.state;
         writeFrame(frame.body, frame.cursor, frame.layout);
+        gate.rendered(snapshot, state, now);
       }
       if (pulse?.nextFrameIn !== undefined) {
-        mascotFrameTimer = setTimeout(notify, pulse.nextFrameIn);
+        mascotFrameTimer = setTimeout(() => { pulseDue = true; notify(); }, pulse.nextFrameIn);
       }
+      await saveVisit(state);
       await waitForNextFrame();
     }
     await inputQueue;

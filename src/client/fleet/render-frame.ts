@@ -3,7 +3,7 @@ import { scrollFocusedRowIntoView } from "./list-groups.js";
 import { fleetListRows, orderedThreads } from "./list-rows.js";
 import { normalizeState } from "./normalize.js";
 import { renderHandoffPicker } from "./picker-handoff.js";
-import { renderOrchestratorPicker } from "./picker-orchestrator.js";
+import { renderOrchestratorPicker } from "./render-orchestrator.js";
 import { renderCommandPalette, renderPermissionPicker } from "./picker-palette.js";
 import { renderWorkerPicker } from "./picker-worker.js";
 import { normalizeHelpScroll, renderFleetFooter, renderFleetList, renderHeader } from "./render-list.js";
