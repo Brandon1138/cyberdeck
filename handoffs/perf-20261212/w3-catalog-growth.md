@@ -67,3 +67,52 @@ e8159df Offer Cursor orchestrator models from the installed agent listing.
 6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
 1f65dbf Keep Cursor activity and readiness logic within architecture limits
 ```
+
+## Fix round 1
+
+Started from 1495c95792c59be858d654bbfa63953dcf531dfb with four untracked inputs (BRIEF, FIX-BRIEF, REVIEW-BRIEF, review-w3-catalog-growth). Scope is W3 persistence and tests only. Read review, original rules, prior handoff, CLAUDE.md and standing constraints. First reproduce both blockers, both majors and mode repair on unchanged production code. W2 owns retirement caching. Retention with a concurrent same-store writer remains outside the startup lock assumption. No commits per fix brief. CLI worker events require the prohibited /tmp/cyberdeck-501.sock (src/cli/full-program.ts and src/broker/app-paths.ts), so reporting here and in chat.
+
+Red run on unchanged production source, Node 24.18.0, direct Vitest with --no-cache --configLoader runner, isolated temporary HOME and TMPDIR. tests/persistence/session-store-durability.test.ts had 6 existing passes and 8 new failures. Typecheck passed.
+
+- Blocker 1, `revalidates A before dedup and reference after a same-size edit during B sync` left prompt-two on disk and then failed on line 3 with `Invalid session field reference`.
+- Blocker 2, `fences recovered retirement after failed %s` returned confirmed for both catalog and directory failures through real no-expiry retention and SessionRegistry. `rejects replacement during the first duplicate sync after restart` resolved without reaching the sync hook.
+- Major 1, `keeps registry and disk aligned on low-space %s above 64 MiB` rejected both assignProject and delete at statfs (1049682 and 533 bytes required).
+- Major 2, `defers optional no-expiry startup compaction on low space` rejected with 9488 bytes required for one live row among six complete snapshots.
+- Minor 1, `repairs legacy modes on the first identical put without appending` left 0755 and 0644.
+
+Blocker 2 and Minor 1 first green run, 7 passed / 7 filtered. SessionStore records a synced version separately from the replay index. Duplicate acknowledgement on a fresh version syncs the existing descriptor and directory and checks the path again. A successful retry leaves file bytes intact and subsequent puts issue no sync. New versions after append or rewrite carry durability only from the synced descriptor. Existing directory and file modes are repaired before first duplicate sync. File chmod invalidates ctime so the digest is checked by replay after repair.
+
+Blocker 1 additional red checks, `detects a later row reassigned to A inside another write before its first stat` produced an invalid reference at line 4 and `checks earlier inline fields when the latest row contains references` wrongly acknowledged a corrupt source. All three blocker 1 probes now pass. Each live id keeps SHA-256 chain checkpoints for its latest row and the inline rows defining its fields. On first reuse after an append the store verifies those sources plus the suffix starting at the latest row under matching descriptor/path versions, then caches that check for this version only. Mismatch invokes full validated replay before deciding dedup or encoding references. This catches later reassigned ids and does not rely on a sync-time stat to catch edits hidden by writeFile. Store run excluding the storm and three low-space cases passed 33/33. Typecheck passed.
+
+Majors 1 and 2, two more red probes. `keeps the original project on a failed automatic rename before publication` found /new on disk despite rollback. `defers ENOSPC creating a temp file but propagates source changes and sync errors at startup` failed to start. Store now calculates the post-mutation threshold before appending. When due it includes the new record or deletion in a single validated atomic replacement. No second operation can reject an already synced append. If space or quota runs out before publication, check the source version again, warn, suppress further optional attempts for 60 seconds and use the normal synced append for a mutation. No-expiry startup can return its validated records. Explicit retention, crash-tail cleanup and offline compact remain mandatory. Source changes, corruption and uncertain durability still reject. First green run passed 38/38 across both store files with storm excluded, including registry agreement on both mutations, one warning and one statfs for consecutive operations, startup deferral, and fault injection. Typecheck passed.
+
+Retry and mode checks passed 19/19 in the durability file. Both low-space registry tests advance monotonic time by 61 seconds, restore free space and verify one temp sync, rename and directory sync with the next mutation, file size below 2 MiB and exact registry equality on reopen. Directory-only repair with a 0600 file also passed.
+
+Fresh synthetic measurements on Node 24.18.0, temporary input only, caches warm or uncontrolled, concurrent tests. 575 orchestrators, 40 generations per id, 20480-byte ASCII instructions, 3200-byte launch argument, equal-width previews. Direct SessionStore and compactSessionCatalog (same lock and streaming path as CLI). Inline v1 24394 B, first v2 24414 B, changed v2 705 B (97.11% smaller), first duplicate on reopen 0 B, 1000 further duplicates 0 B in 559.6 ms. Compaction reduced 23000 rows / 561062000 B to 575 rows / 14038050 B (97.50% smaller). Fresh load times before 4963.6, 6480.7, 7445.8 ms and after 434.3, 632.4, 758.6 ms. Median 6480.7 vs 632.4 ms (10.25x). All six loads deep-equal to all 575 expected records. Wall times reflect current host load, fixture fields differ slightly from the original sample, no cross-run speed claim. This measures catalog replay only.
+
+Architecture pair 14 passed, 1 failed. All 13 dependency checks passed. File-size ratchet still flags src/broker/main.ts (517) and src/client/fleet/picker-orchestrator.ts (587). git diff --exit-code 188968a on those two files and docs/architecture/file-size-baseline.json was clean. Outside W3 ownership. No baseline edit. Integration tests/integration/broker-recovery.test.ts 0/6 passed, all six blocked at src/broker/server.ts:65 with `listen EPERM` on isolated temporary sockets. Cases were queued follow-up, rendered follow-up, injected job recovery, interrupted metadata and preview, lost generation plus aged history, and interrupted across second restart. Host rerun required.
+
+A separate range probe counted FileHandle.read bytes in a disposable Node process. For a 10926506 B catalog (500 legacy rows with multi-byte instructions, then another session with a 160000-character preview), first reuse of the earlier id read 202997 B including the later row across 64 KiB chunks. Immediate repeated duplicate read 0 B. Next hot update with referenced instructions read 22100 B. Reopen matched both records. Memory stays proportional to live sessions plus a bounded verification buffer. Verification cost for a cold id can include a long suffix. Evidence checks guard reuse of the relevant rows, not every unrelated historical row. Full replay validates the whole committed stream on load and before rewrites. A sole writer or offline broker lock is still assumed. This does not prevent an uncooperative process writing in the final check-to-write window, bind startup survivors to an immutable load under concurrent same-store writes, or simulate physical power loss. A failed directory fsync after publication remains an explicit ambiguous error. Deferral permits temporary growth above the floor until the next eligible operation with space.
+
+Final validation on the fixed source, Node 24.18.0. Direct tsc -p tsconfig.json --noEmit passed. Direct Vitest run --no-cache --configLoader runner --testTimeout=30000 --reporter=verbose passed **205/205** in 261.06 s. Counts by file under tests/ were persistence/session-store.test.ts 21, persistence/session-store-durability.test.ts 19, orchestration/startup-thread-retention.test.ts 7, persistence/strigoi-sources.test.ts 38, broker/session-registry.test.ts 107, architecture/dependency-rule.test.ts 13 (overlap with architecture pair). SessionStore is 472 lines and the durability tests 339. No other track edited.
+
+The 10000-update storm with real syncs passed in 256.33 s, inode replaced, final size within 64 MiB, latest complete record recovered. Longer than the earlier 96.19 s run. A separate same-host paired check alternated write order between 1495c95 SessionStore (temporary source copy with imports resolved to this tree) and fixed store. Each wrote the same initial record, 20 warmups and 200 measured distinct 7000-character preview updates with large instructions and launch data. Both files measured 1720957 B and reopened exactly. Original vs fixed median 19.50 vs 20.09 ms, p95 45.76 vs 57.25 ms, elapsed sum 4514.91 vs 5012.89 ms for measured puts. Extra verification has a cost. Single noisy paired sample, no latency improvement claimed. Zero-byte duplicates, smaller changed snapshots, compacted load reduction and storm size bound all survived.
+
+git diff --check passed. Changes left dirty for orchestrator commit. Include only the three modified files below. Four untracked brief/review inputs unchanged. Full host suite and W2 integration remain with orchestrator.
+
+```text
+$ git status --short
+ M handoffs/perf-20261212/w3-catalog-growth.md
+ M src/persistence/session-store.ts
+ M tests/persistence/session-store-durability.test.ts
+?? handoffs/perf-20261212/BRIEF.md
+?? handoffs/perf-20261212/FIX-BRIEF.md
+?? handoffs/perf-20261212/REVIEW-BRIEF.md
+?? handoffs/perf-20261212/review-w3-catalog-growth.md
+$ git log --oneline -5
+1495c95 perf(sessions): stop the session catalog from growing without bound
+188968a WIP: journal read reductions and Strigoi evidence reads (operator's uncommitted work)
+46d3953 Derive worker wall-clock usage and persist only deadline transitions
+e8159df Offer Cursor orchestrator models from the installed agent listing.
+6871966 Merge pull request #176 from Brandon1138/fix/managed-worker-fold-and-cursor
+```
