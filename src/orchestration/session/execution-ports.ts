@@ -18,7 +18,10 @@ export interface WorkerExecutionPort {
   collect(ref: ExecutionRef): Promise<CollectedExecution>;
   destroy(ref: ExecutionRef): Promise<void>;
 }
+export type ExecutionSweep = "timeout" | "cleanup";
 export interface ExecutionStorePort {
+  /** Revalidate each entry as iteration resumes after asynchronous work. */
+  due(kind: ExecutionSweep, now?: number): Iterable<ExecutionRecord>;
   brokerId: string;
   get(sessionId: string): ExecutionRecord | undefined;
   put(record: ExecutionRecord): Promise<void>;

@@ -31,7 +31,7 @@ async function launchFixture(stage: "discovery" | "permissions" | "provider" | "
   const spawn = vi.fn(runtime), activated = vi.fn(async () => {});
   const records = new Map<string, ExecutionRecord>();
   const executions = new WorkerExecutionService({ brokerId: "fixture", get: (id) => records.get(id),
-    list: () => [...records.values()], put: async (record) => { records.set(record.ref.sessionId, record); } }, {
+    due: () => [], list: () => [...records.values()], put: async (record) => { records.set(record.ref.sessionId, record); } }, {
     host: { prepare: async (input) => { await pause("executor"); return { ref: { ...input.identity, executor: input.request.executor, workspaceId: input.record.cwd }, launch: input.launch }; },
       start: async () => spawn(), inspect: async (ref) => ({ state: "absent", ref }), stop: async (ref) => ({ state: "absent", ref }),
       collect: async () => ({ complete: true, manifestRef: "fixture" }), destroy: async () => {} },
