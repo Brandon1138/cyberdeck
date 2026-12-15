@@ -263,7 +263,7 @@ impl StrigoiStore {
             .instructions
             .lock()
             .list(None)
-            .map_err(errors::ordinary)?;
+            .map_err(|e| errors::ordinary(errors::instruction_syntax(e)))?;
         for r in instructions {
             let sessions = instruction_session_ids(&r);
             if sessions.iter().any(|id| ids.contains(id)) {

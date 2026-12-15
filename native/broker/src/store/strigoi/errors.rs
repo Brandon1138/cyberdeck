@@ -17,6 +17,25 @@ pub(super) fn ordinary(error: StoreError) -> StoreError {
     }
 }
 
+/// The instruction store reports a JSON.parse failure as an INTERNAL_ERROR
+/// diagnostic without a line (its RPC code, as in TS). Strigoi holds render
+/// that same failure as `SyntaxError: ...`, so restore the syntax class here.
+/// Only the fold's syntax path produces that shape from `InstructionStore::list`.
+pub(super) fn instruction_syntax(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Diagnostic {
+            code: "INTERNAL_ERROR",
+            message,
+            line: None,
+        } => StoreError::Diagnostic {
+            code: "STORE_CORRUPT",
+            message,
+            line: None,
+        },
+        other => other,
+    }
+}
+
 pub(super) fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
     let Some(mut file) = files::optional(std::fs::File::open(path))
         .map_err(|e| node::failure(e.into(), "open", Some(path)))?
