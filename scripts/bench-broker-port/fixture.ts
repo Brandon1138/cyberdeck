@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { generate, type Shape } from "../bench-state-fixtures.js";
 
-const shapes: Record<"small" | "default", Shape> = {
+export const shapes: Record<"small" | "default", Shape> = {
   small: { threads: 30, snapshots: 100, coordinationMiB: 2, instructions: 100, bindings: 20 },
   default: { threads: 600, snapshots: 10_000, coordinationMiB: 300, instructions: 10_000, bindings: 1000 },
 };
@@ -45,14 +45,21 @@ export async function withFixture<T>(name: keyof typeof shapes,
     const shape = shapes[name];
     const old = process.env.CYBERDECK_INSTRUCTION_INDEX;
     let journals;
-    try {
-      delete process.env.CYBERDECK_INSTRUCTION_INDEX;
-      journals = await generate(source.state, shape);
-    } finally {
-      if (old !== undefined) process.env.CYBERDECK_INSTRUCTION_INDEX = old;
+    // BENCH_SEED_DIR: a steady-state seed made by prepare-seed.ts (already migrated once).
+    const seed = process.env.BENCH_SEED_DIR;
+    if (seed) {
+      journals = JSON.parse(await readFile(join(seed, "journals.json"), "utf8"));
+      await cp(join(seed, "home"), launch.home, { recursive: true, force: false, errorOnExist: true });
+    } else {
+      try {
+        delete process.env.CYBERDECK_INSTRUCTION_INDEX;
+        journals = await generate(source.state, shape);
+      } finally {
+        if (old !== undefined) process.env.CYBERDECK_INSTRUCTION_INDEX = old;
+      }
+      await cp(source.home, launch.home, { recursive: true, force: false, errorOnExist: true });
     }
-    await cp(source.home, launch.home, { recursive: true, force: false, errorOnExist: true });
-    const fixture = { name, shape, journals, ...await inventory(launch.state) };
+    const fixture = { name, shape, seed: seed ?? null, journals, ...await inventory(launch.state) };
     return await work(launch, fixture);
   } finally {
     await rm(root, { recursive: true, force: true });
