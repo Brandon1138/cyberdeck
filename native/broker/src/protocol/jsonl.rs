@@ -2,8 +2,7 @@ use super::{ClientFrame, RpcError, validate};
 use bytes::BytesMut;
 use memchr::memchr;
 use serde::Serialize;
-use serde_json::ser::{Formatter, Serializer};
-use std::io::{self, Write};
+use std::io;
 use tokio_util::codec::Decoder;
 
 #[derive(Default)]
@@ -62,38 +61,7 @@ impl Decoder for JsonlDecoder {
 }
 
 pub fn encode_frame(frame: &impl Serialize) -> serde_json::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    frame.serialize(&mut Serializer::with_formatter(&mut bytes, JsonNumbers))?;
+    let mut bytes = crate::jsjson::to_vec(frame)?;
     bytes.push(b'\n');
     Ok(bytes)
-}
-
-// JSON.stringify emits integral doubles without ".0", and switches to exponent
-// notation outside [1e-6, 1e21). This matters for nested params, telemetry and results.
-struct JsonNumbers;
-
-impl Formatter for JsonNumbers {
-    fn write_u64<W: ?Sized + Write>(&mut self, writer: &mut W, value: u64) -> io::Result<()> {
-        if value > 9_007_199_254_740_991 {
-            self.write_f64(writer, value as f64)
-        } else {
-            serde_json::ser::CompactFormatter.write_u64(writer, value)
-        }
-    }
-
-    fn write_i64<W: ?Sized + Write>(&mut self, writer: &mut W, value: i64) -> io::Result<()> {
-        if value.unsigned_abs() > 9_007_199_254_740_991 {
-            self.write_f64(writer, value as f64)
-        } else {
-            serde_json::ser::CompactFormatter.write_i64(writer, value)
-        }
-    }
-
-    fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        writer.write_all(ryu_js::Buffer::new().format_finite(value).as_bytes())
-    }
-
-    fn write_f32<W: ?Sized + Write>(&mut self, writer: &mut W, value: f32) -> io::Result<()> {
-        self.write_f64(writer, f64::from(value))
-    }
 }

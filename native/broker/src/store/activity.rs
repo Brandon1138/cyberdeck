@@ -33,9 +33,9 @@ fn path(dir: &Path, id: u64) -> PathBuf {
         dir.join(format!("activity-segment-{id}.jsonl"))
     }
 }
-fn read_json(file: &Path) -> Result<Option<Value>> {
+fn read_json(file: &Path) -> Result<Option<crate::jsjson::Document>> {
     files::optional(File::open(file))?
-        .map(|f| Ok(serde_json::from_reader(BufReader::new(f))?))
+        .map(|f| Ok(crate::jsjson::document_reader(f)?))
         .transpose()
 }
 fn checksum(hash: &Sha256) -> String {
@@ -57,7 +57,7 @@ fn verify(file: &File, len: u64, hash: &str, code: &'static str) -> Result<()> {
 
 #[derive(Default)]
 struct Chain {
-    saved: Option<Value>,
+    saved: Option<crate::jsjson::Document>,
     hash: Sha256,
     count: u64,
     prefix: Option<String>,
@@ -105,7 +105,8 @@ impl AgentActivityStore {
             (1024..=9_007_199_254_740_991).contains(&cap),
             "ACTIVITY_RETENTION_INVALID",
         )?;
-        let pins = read_json(&dir.join("activity-pins.json"))?.unwrap_or(json!([]));
+        let pins = read_json(&dir.join("activity-pins.json"))?
+            .unwrap_or_else(|| crate::jsjson::Document(json!([])));
         let pins = pins.as_array().ok_or_else(super::corrupt)?;
         super::require(
             pins.len() <= 1024 && pins.iter().all(|id| id.as_str().is_some_and(wire::uuid)),
@@ -115,7 +116,7 @@ impl AgentActivityStore {
         let raw = read_json(&health)?;
         let v2 = raw.as_ref().is_some_and(|r| r["version"] == 2);
         let manifest = if v2 {
-            wire::parse("manifest", &raw.ok_or_else(super::corrupt)?)?
+            wire::parse("manifest", &*raw.ok_or_else(super::corrupt)?)?
         } else {
             for entry in files::optional(fs::read_dir(dir))?.into_iter().flatten() {
                 let name = entry?.file_name();
@@ -130,7 +131,7 @@ impl AgentActivityStore {
             }
             let old = wire::parse(
                 "legacyHealth",
-                &raw.unwrap_or(json!({"sequence":0,"dropped":0})),
+                &raw.unwrap_or_else(|| crate::jsjson::Document(json!({"sequence":0,"dropped":0}))),
             )?;
             let size = version(&path(dir, 0))?.map_or(0, |v| v.size);
             json!({"active":0,"sequence":old["sequence"],"dropped":old["dropped"],"through":if size==0{number(&old,"sequence")}else{0},
@@ -232,8 +233,7 @@ impl AgentActivityStore {
         let mut last = 0;
         let mut line = Vec::new();
         let migrating = self.manifest["migrating"] == true;
-        let target = self.manifest["migrationTarget"]
-            .as_u64()
+        let target = crate::jsjson::js_number_to_index(&self.manifest["migrationTarget"])
             .unwrap_or_else(|| target(self.cap));
         let mut stage = Stage::default();
         while offset < stamp.size {
@@ -249,7 +249,10 @@ impl AgentActivityStore {
             }
             if len > 1 {
                 check(std::str::from_utf8(&line).is_ok(), "ACTIVITY_INVALID_UTF8")?;
-                let row = wire::parse("activity", &serde_json::from_slice(&line)?)?;
+                let row = wire::parse(
+                    "activity",
+                    &*crate::jsjson::document(&String::from_utf8_lossy(&line))?,
+                )?;
                 let seq = number(&row, "sequence");
                 check(last != 0 || id == 0 || seq == id, SEGMENT)?;
                 check(seq > self.last, "ACTIVITY_JOURNAL_CONFLICT")?;

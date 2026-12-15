@@ -1,9 +1,8 @@
 //! Translate serde_json's byte offsets and syntax categories into the JSON.parse
 //! diagnostics sent by Node 24. JS positions and context lengths count UTF-16 units.
-use super::RpcError;
 use serde_json::Error;
 
-pub(super) fn message(line: &str, error: &Error) -> RpcError {
+pub(crate) fn syntax_message(line: &str, error: &Error) -> String {
     let description = error.to_string();
     let kind = description.split(" at line ").next().unwrap_or_default();
     // RawValue's scanner leaves a control byte unconsumed and reports the
@@ -33,10 +32,7 @@ pub(super) fn message(line: &str, error: &Error) -> RpcError {
             .take_while(u8::is_ascii_hexdigit)
             .count();
         if digits < 4 {
-            return RpcError::invalid_frame(located(
-                "Bad Unicode escape in JSON",
-                &line[..start + 2 + digits],
-            ));
+            return located("Bad Unicode escape in JSON", &line[..start + 2 + digits]);
         }
     }
     let before = &line[..offset];
@@ -89,13 +85,13 @@ pub(super) fn message(line: &str, error: &Error) -> RpcError {
             "Bad control character in string literal in JSON"
         }
         _ => match next {
-            None => return RpcError::invalid_frame("Unexpected end of JSON input"),
+            None => return "Unexpected end of JSON input".to_owned(),
             Some('-' | '0'..='9') => "Unexpected number in JSON",
             Some('"') => "Unexpected string in JSON",
             Some(_) => return unexpected(line, before),
         },
     };
-    RpcError::invalid_frame(located(diagnostic, before))
+    located(diagnostic, before)
 }
 
 // serde reports the same premature EOF for an object and an array ending
@@ -147,9 +143,9 @@ fn located(diagnostic: &str, before: &str) -> String {
     format!("{diagnostic} at position {position} (line {row} column {column})")
 }
 
-fn unexpected(line: &str, before: &str) -> RpcError {
+fn unexpected(line: &str, before: &str) -> String {
     if matches!(line, "undefined" | "NaN" | "Infinity" | "[object Object]") {
-        return RpcError::invalid_frame(format!("\"{line}\" is not valid JSON"));
+        return format!("\"{line}\" is not valid JSON");
     }
     let position = before.encode_utf16().count();
     let len = line.encode_utf16().count();
@@ -171,28 +167,5 @@ fn unexpected(line: &str, before: &str) -> RpcError {
         units.extend("...".encode_utf16());
     }
     units.extend(" is not valid JSON".encode_utf16());
-    if let Ok(message) = String::from_utf16(&units) {
-        return RpcError::invalid_frame(message);
-    }
-
-    // JSON.stringify escapes only *unpaired* code units. Quote each intact
-    // scalar with serde so user input can never inject raw JSON.
-    let mut quoted = String::from("\"");
-    for scalar in char::decode_utf16(units.iter().copied()) {
-        match scalar {
-            Ok(c) => {
-                let escaped = json_char(c);
-                quoted.push_str(&escaped[1..escaped.len() - 1]);
-            }
-            Err(error) => quoted.push_str(&format!("\\u{:04x}", error.unpaired_surrogate())),
-        }
-    }
-    quoted.push('"');
-    let mut error = RpcError::invalid_frame(String::from_utf16_lossy(&units));
-    error.wire_message = Some(quoted);
-    error
-}
-
-fn json_char(c: char) -> String {
-    serde_json::Value::String(c.to_string()).to_string()
+    super::from_utf16(units)
 }

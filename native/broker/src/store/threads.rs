@@ -2,6 +2,7 @@ use super::{
     InstructionTargetIndex, JsonlOffsetReader, Result, StoreError, WorkerLedgerStore, list,
     merge_worker_ledgers, number, string, wire,
 };
+use crate::jsjson;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -10,7 +11,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 pub fn parse_thread_event(line: &str) -> Option<Value> {
-    wire::parse("thread", &serde_json::from_str(line).ok()?).ok()
+    wire::parse("thread", &*crate::jsjson::document(line).ok()?).ok()
 }
 
 #[derive(Clone, Copy)]
@@ -27,7 +28,7 @@ struct Locations {
 }
 impl Locations {
     fn add(&mut self, line: &str, offset: u64, bytes: usize) -> Result<()> {
-        if let Some(row) = parse_thread_event(line) {
+        if let Some(row) = parse_thread_event(line).map(jsjson::Document) {
             let cursor = number(&row, "cursor");
             if self.all.last().is_some_and(|p| p.cursor >= cursor) {
                 self.unordered = true;
@@ -72,7 +73,9 @@ impl ThreadSegmentIndex {
         session: Option<&str>,
     ) -> Result<Value> {
         self.segments.retain(|p, _| paths.contains(p));
-        let mut events = Vec::new();
+        // An early read error must also release previously collected event.data safely.
+        let mut page = jsjson::Document(json!({"events":[],"nextCursor":after}));
+        let events = page["events"].as_array_mut().ok_or_else(super::corrupt)?;
         for path in paths {
             if events.len() >= limit {
                 break;
@@ -99,56 +102,69 @@ impl ThreadSegmentIndex {
                 let row = (file.read_at(&mut bytes, loc.offset)? == loc.bytes)
                     .then(|| parse_thread_event(&String::from_utf8_lossy(&bytes)))
                     .flatten();
-                let Some(row) = row.filter(|r| {
+                let Some(row) = row.map(jsjson::Document).filter(|r| {
                     r["cursor"] == loc.cursor && session.is_none_or(|s| r["sessionId"] == s)
                 }) else {
                     self.segments.remove(path);
                     return Err(StoreError::Changed("Transcript index changed during read"));
                 };
-                events.push(row);
+                events.push(row.into_value());
             }
         }
         let next = events.last().map_or(after, |row| number(row, "cursor"));
-        let mut result = json!({"events":[],"nextCursor":next});
-        result["events"] = Value::Array(events);
-        Ok(result)
+        page["nextCursor"] = next.into();
+        Ok(page.into_value())
     }
 }
 
 #[derive(Default)]
 struct Ledger {
-    completed: u64,
-    canonical: u64,
+    completed: f64,
+    canonical: f64,
     through: Option<String>,
-    native: Option<Value>,
-    turns: VecDeque<Value>,
+    native: Option<jsjson::Document>,
+    turns: VecDeque<jsjson::Document>,
 }
 impl Ledger {
     fn add(&mut self, row: &Value) {
         let data = &row["data"];
-        self.completed = self.completed.max(number(data, "turnNumber"));
+        self.completed = self
+            .completed
+            .max(data["turnNumber"].as_f64().unwrap_or_default());
         if data["transport"] == "provider-native" {
-            self.canonical += 1;
-            self.native = Some(row.clone());
+            self.canonical += 1.0;
+            self.native = Some(jsjson::Document(jsjson::clone_value(row)));
             if let Some(at) = data["providerOccurredAt"].as_str()
-                && self.through.as_deref().is_none_or(|p| p < at)
+                && self
+                    .through
+                    .as_deref()
+                    .is_none_or(|p| jsjson::utf16_units(p).lt(jsjson::utf16_units(at)))
             {
                 self.through = Some(at.into());
             }
         }
-        self.canonical = self.canonical.max(number(data, "canonicalTurns"));
+        self.canonical = self
+            .canonical
+            .max(data["canonicalTurns"].as_f64().unwrap_or_default());
         if self.turns.len() >= 64 {
             self.turns.pop_front();
         }
-        self.turns.push_back(row.clone());
+        self.turns
+            .push_back(jsjson::Document(jsjson::clone_value(row)));
     }
-    fn value(&self) -> Value {
-        let mut row = json!({"completedTurns":self.completed,"canonicalTurns":self.canonical,"turns":self.turns});
-        if let Some(v) = &self.native {
-            row["lastNativeTurn"] = v.clone();
+    fn value(self) -> Value {
+        let mut row = json!({"completedTurns":jsjson::number(self.completed),"canonicalTurns":jsjson::number(self.canonical)});
+        row["turns"] = Value::Array(
+            self.turns
+                .into_iter()
+                .map(jsjson::Document::into_value)
+                .collect(),
+        );
+        if let Some(v) = self.native {
+            row["lastNativeTurn"] = v.into_value();
         }
-        if let Some(v) = &self.through {
-            row["providerOccurredThrough"] = v.clone().into();
+        if let Some(v) = self.through {
+            row["providerOccurredThrough"] = v.into();
         }
         row
     }
@@ -159,7 +175,7 @@ struct Metadata {
     retired: HashSet<String>,
     targets: InstructionTargetIndex,
     ledgers: IndexMap<String, Ledger>,
-    hydrated: HashMap<String, Value>,
+    hydrated: HashMap<String, jsjson::Document>,
     initial: HashMap<String, Value>,
     // TS refreshes the insertion order of a duplicate semantic id.
     seen: HashMap<String, u64>,
@@ -167,7 +183,7 @@ struct Metadata {
     index: u64,
 }
 impl Metadata {
-    fn remember(&mut self, row: Value) -> Result<()> {
+    fn remember(&mut self, row: jsjson::Document) -> Result<()> {
         let session = string(&row, "sessionId")?;
         self.cursor = self.cursor.max(number(&row, "cursor"));
         let data = &row["data"];
@@ -257,7 +273,7 @@ impl ThreadTranscriptStore {
         for path in &self.paths {
             super::transcript_lines::visit_lines(path, |line| {
                 if let Some(row) = parse_thread_event(line) {
-                    metadata.remember(row)?;
+                    metadata.remember(jsjson::Document(row))?;
                 }
                 Ok(true)
             })?;
@@ -297,7 +313,7 @@ impl ThreadTranscriptStore {
         now: &str,
     ) -> Result<()> {
         let session = reader.session_id().to_owned();
-        let ledger = self.read_completion_ledger(&session)?;
+        let ledger = jsjson::Document(self.read_completion_ledger(&session)?);
         let meta = self.metadata.as_ref().ok_or_else(super::corrupt)?;
         reader.refresh_with_history(&ledger, now, |id| {
             meta.seen.contains_key(&format!("{session}:{id}"))
@@ -309,7 +325,7 @@ impl ThreadTranscriptStore {
         if !meta.retired.contains(id) && !meta.hydrated.contains_key(id) {
             meta.hydrate(id, &self.ledgers, &mut self.rejected_ledgers)?;
         }
-        Ok(meta.hydrated.get(id).cloned().unwrap_or_else(
+        Ok(meta.hydrated.get(id).map(|row| jsjson::clone_value(row)).unwrap_or_else(
             || json!({"completedTurns":0,"canonicalTurns":0,"turns":[],"instructionTargets":[]}),
         ))
     }
@@ -332,24 +348,27 @@ impl Metadata {
             }
             Err(other) => return Err(other),
         };
+        let stored = jsjson::Document(stored);
         let current = self
             .ledgers
             .swap_remove(id)
-            .as_ref()
             .map(Ledger::value)
             .unwrap_or_default();
-        let events = self.targets.read(id);
+        let current = jsjson::Document(current);
+        let event_targets = jsjson::Document(Value::Array(self.targets.read(id)));
+        let events = event_targets.as_array().ok_or_else(super::corrupt)?;
         self.targets.remove(id);
         // Arbitrary missing session IDs must not accumulate as negative cache entries.
         if stored.is_null() && current.is_null() && events.is_empty() {
             return Ok(());
         }
-        let mut result = merge_worker_ledgers(&stored, &current);
+        let mut result = jsjson::Document(merge_worker_ledgers(&stored, &current));
         let mut targets = InstructionTargetIndex::default();
-        targets.restore(id, &events);
+        targets.restore(id, events);
         targets.restore(id, list(&stored, "instructionTargets"));
-        targets.restore(id, &events);
+        targets.restore(id, events);
         result["instructionTargets"] = Value::Array(targets.read(id));
+        super::ledger::validate_rebuild(id, &stored, &result)?;
         self.hydrated.insert(id.into(), result);
         Ok(())
     }

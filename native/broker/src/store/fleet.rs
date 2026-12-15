@@ -35,10 +35,10 @@ impl FleetPreferences {
             .filter(|(_, reg)| **reg)
             .map(|(root, _)| root.as_str())
             .collect();
-        projects.sort_by_cached_key(|s| s.to_lowercase());
+        projects.sort_by(|a, b| crate::jsjson::locale_compare(a, b));
         projects
     }
-    fn apply(&mut self, mut row: Value) -> Result<()> {
+    fn apply(&mut self, mut row: crate::jsjson::Document) -> Result<()> {
         if row["recordType"] == "fleet.visit"
             && let Some(map) = row.get_mut("preferences").and_then(Value::as_object_mut)
         {
@@ -123,8 +123,7 @@ fn reply(old: &Value, new: &Value) -> Value {
     let seen = |r: &Value| {
         let same = r["seen"] == r["latest"];
         let get = |key, fallback| {
-            r[key]
-                .as_u64()
+            crate::jsjson::js_number_to_index(&r[key])
                 .unwrap_or_else(|| if same { number(r, fallback) } else { 0 })
         };
         (
@@ -151,7 +150,7 @@ impl JournalFold for PreferencesFold {
         if wire::trim(line).is_empty() {
             return Ok(());
         }
-        serde_json::from_str(line)
+        crate::jsjson::document(line)
             .map_err(StoreError::from)
             .and_then(|row| state.apply(row))
             .map_err(|_| StoreError::Record {
@@ -205,7 +204,7 @@ impl FleetDetachStore {
     }
     pub fn latest_session_id(&self, identity: &str) -> Result<Option<String>> {
         let key = wire::trim(identity);
-        require((1..=200).contains(&key.encode_utf16().count()))?;
+        require((1..=200).contains(&crate::jsjson::utf16_len(key)))?;
         Ok(self.load()?.shift_remove(key))
     }
     pub fn append(&self, entry: &Value) -> Result<()> {

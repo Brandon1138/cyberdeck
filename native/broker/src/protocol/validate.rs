@@ -1,13 +1,13 @@
 //! ClientFrameSchema's four branches. ZodError.message (including property and
 //! issue order) goes directly on the wire, so serde's own diagnostics won't do.
-use super::{ClientFrame, RequestFrame, RpcError, syntax};
+use super::{ClientFrame, RequestFrame, RpcError};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json, value::RawValue};
 use std::fmt;
 use uuid::{Uuid, Variant};
 
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
-const UUID_PATTERN: &str = "/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/";
+use crate::jsjson::UUID_PATTERN;
 
 // RawValue's iterative scanner validates syntax without recursion, numeric
 // conversion, or UTF-16 decoding. Borrow until we know which fields are used.
@@ -36,7 +36,7 @@ impl<'de> Deserialize<'de> for Envelope<'de> {
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut fields = Envelope::default();
-                while let Some(key) = map.next_key::<String>()? {
+                while let Some(crate::jsjson::Key(key)) = map.next_key()? {
                     let value = Some(map.next_value::<&RawValue>()?);
                     match key.as_str() {
                         "type" => fields.kind = value,
@@ -58,15 +58,15 @@ impl<'de> Deserialize<'de> for Envelope<'de> {
 }
 
 pub(super) fn client_frame(line: &str) -> Result<ClientFrame, RpcError> {
-    let diagnostic = |error| syntax::message(line, &error);
+    let diagnostic = |error| RpcError::invalid_frame(crate::jsjson::syntax_message(line, &error));
     if !line.trim_start().starts_with('{') {
-        let input: &RawValue = serde_json::from_str(line).map_err(diagnostic)?;
+        let input: &RawValue = crate::jsjson::raw(line).map_err(diagnostic)?;
         return Err(invalid(&[json!({
             "code":"invalid_type", "expected":"object", "path":[],
             "message":type_message("object", Some(input))
         })]));
     }
-    let input: Envelope = serde_json::from_str(line).map_err(diagnostic)?;
+    let input: Envelope = crate::jsjson::raw(line).map_err(diagnostic)?;
     let mut issues = Vec::new();
     let frame = match text(input.kind).as_deref() {
         Some("request") => {
@@ -118,7 +118,7 @@ pub(super) fn client_frame(line: &str) -> Result<ClientFrame, RpcError> {
 
 fn invalid(issues: &[Value]) -> RpcError {
     RpcError::invalid_frame(
-        serde_json::to_string_pretty(issues).unwrap_or_else(|_| "Invalid JSONL frame".to_owned()),
+        crate::jsjson::pretty(issues).unwrap_or_else(|_| "Invalid JSONL frame".to_owned()),
     )
 }
 
@@ -145,7 +145,7 @@ fn wrong_type(input: Option<&RawValue>, key: &str, expected: &str) -> Value {
 fn text(input: Option<&RawValue>) -> Option<String> {
     let raw = input?.get();
     raw.starts_with('"')
-        .then(|| serde_json::from_str(raw).ok())
+        .then(|| crate::jsjson::string(raw).ok())
         .flatten()
 }
 
@@ -159,7 +159,8 @@ fn short_method(raw: &RawValue) -> Option<(&'static str, &'static str)> {
     if !source.starts_with('{') {
         return None;
     }
-    let fields: std::collections::HashMap<String, &RawValue> = serde_json::from_str(source).ok()?;
+    let fields: std::collections::HashMap<crate::jsjson::Key, &RawValue> =
+        crate::jsjson::raw(source).ok()?;
     let length = fields.get("length")?;
     let enough = match length.get() {
         "true" => true,

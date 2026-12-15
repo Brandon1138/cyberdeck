@@ -49,9 +49,10 @@ pub(super) fn journal(paths: &AppPaths, event_type: &str, data: Value) -> Result
     let occurred_at = OffsetDateTime::now_utc().format(format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
     ))?;
-    let mut line = serde_json::to_vec(&json!({
+    let mut line = crate::jsjson::stringify(&json!({
         "id":Uuid::new_v4(), "type":event_type, "occurredAt":occurred_at, "data":data
-    }))?;
+    }))?
+    .into_bytes();
     line.push(b'\n');
     private_directory(&paths.app_state_directory)?;
     let mut output = OpenOptions::new()

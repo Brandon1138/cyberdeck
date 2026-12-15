@@ -22,19 +22,23 @@ pub struct NativeTranscriptReader {
     source: BoundSource,
     reader: JsonlOffsetReader,
     state: Projection,
+    observations: Observations,
+    observation_reader: JsonlOffsetReader,
     closed: Option<String>,
+}
+#[derive(Default)]
+struct Observations {
+    model: Option<Value>,
+    weekly: Value,
+    session: Value,
 }
 #[derive(Default)]
 struct Projection {
     messages: VecDeque<Value>,
-    model: Option<Value>,
-    weekly: Value,
-    session: Value,
     turns: PendingTurns,
     codex_ids: SeenIds,
     activity: Value,
     stops: ClaudeTurnStops,
-    cleared: bool,
     closed_offset: Option<u64>,
 }
 
@@ -44,6 +48,8 @@ impl NativeTranscriptReader {
             source,
             reader: JsonlOffsetReader::default(),
             state: Projection::default(),
+            observations: Observations::default(),
+            observation_reader: JsonlOffsetReader::default(),
             closed: None,
         }
     }
@@ -66,23 +72,84 @@ impl NativeTranscriptReader {
         now: &str,
         remembered: impl Fn(&str) -> bool,
     ) -> Result<()> {
-        let result = self.scan(ledger, now, remembered);
-        if result.is_err() {
-            // A conflicting late frame, /clear or a read failure must never
-            // publish either a partial scan or the previous binding's data.
-            self.reader = JsonlOffsetReader::default();
-            self.state = Projection::default();
-            self.closed = None;
+        let result = self
+            .refresh_observations(now)
+            .and_then(|()| self.scan(ledger, now, remembered));
+        if let Err(error) = &result {
+            self.reset_turns();
+            // The independently attributed observations survive strict parser
+            // failures. Never retain them across a change of authority.
+            if matches!(
+                error.code(),
+                "NATIVE_BINDING_CONFLICT" | "NATIVE_CONVERSATION_CLEARED"
+            ) {
+                self.reset_observations();
+            }
         }
         result
     }
 
-    fn scan(&mut self, ledger: &Value, now: &str, remembered: impl Fn(&str) -> bool) -> Result<()> {
+    fn reset_turns(&mut self) {
+        self.reader = JsonlOffsetReader::default();
+        self.state = Projection::default();
+        self.closed = None;
+    }
+
+    fn reset_observations(&mut self) {
+        self.observation_reader = JsonlOffsetReader::default();
+        self.observations = Observations::default();
+    }
+
+    /// Fleet may read model and budget without validating turns or previews.
+    /// Both observations tolerate malformed lines and ignore torn suffixes.
+    pub fn refresh_observations(&mut self, now: &str) -> Result<()> {
+        let result = self.scan_observations(now);
+        if result.is_err() {
+            self.reset_observations();
+            self.reset_turns();
+        }
+        result
+    }
+
+    fn scan_observations(&mut self, now: &str) -> Result<()> {
         let source = &self.source;
         let codex = source.provider == "codex";
         if !codex && source.provider != "claude" {
             return Err(StoreError::Invalid("NATIVE_CONVERSATION_UNBOUND"));
         }
+        if !source.path.try_exists()? {
+            return Err(StoreError::Invalid("NATIVE_SOURCE_MISSING"));
+        }
+        if codex {
+            let meta = read_codex_metadata(&source.path)?
+                .ok_or(StoreError::Invalid("NATIVE_BINDING_CONFLICT"))?;
+            if meta["id"] != source.native_session_id || meta["cwd"] != source.cwd {
+                return Err(StoreError::Invalid("NATIVE_BINDING_CONFLICT"));
+            }
+        }
+        self.observation_reader.scan(
+            &source.path,
+            &mut self.observations,
+            |s| *s = Observations::default(),
+            |state, line, _, _| {
+                let Ok(frame) = crate::jsjson::document(line) else {
+                    return Ok(());
+                };
+                check_frame(source, &frame)?;
+                if let Some(model) = native_telemetry::model(&frame, codex) {
+                    state.model = Some(model);
+                }
+                if codex {
+                    native_telemetry::observe(&frame, now, &mut state.weekly, &mut state.session);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn scan(&mut self, ledger: &Value, now: &str, remembered: impl Fn(&str) -> bool) -> Result<()> {
+        let source = &self.source;
+        let codex = source.provider == "codex";
         let receipts = || {
             list(ledger, "turns")
                 .iter()
@@ -107,16 +174,6 @@ impl NativeTranscriptReader {
                 && (codex || Some(at) > ledger["providerOccurredThrough"].as_str())
         };
         self.state.turns.retain(unseen)?;
-        if !source.path.try_exists()? {
-            return Err(StoreError::Invalid("NATIVE_SOURCE_MISSING"));
-        }
-        if codex {
-            let meta = read_codex_metadata(&source.path)?
-                .ok_or(StoreError::Invalid("NATIVE_BINDING_CONFLICT"))?;
-            if meta["id"] != source.native_session_id || meta["cwd"] != source.cwd {
-                return Err(StoreError::Invalid("NATIVE_BINDING_CONFLICT"));
-            }
-        }
         self.reader.scan(
             &source.path,
             &mut self.state,
@@ -125,22 +182,10 @@ impl NativeTranscriptReader {
                 if wire::trim(line).is_empty() {
                     return Ok(());
                 }
-                let frame: Value = serde_json::from_str(line)
+                let frame = crate::jsjson::document(line)
                     .map_err(|_| StoreError::Invalid("NATIVE_FRAME_INVALID"))?;
                 let payload = &frame["payload"];
-                if codex
-                    && frame["type"] == "session_meta"
-                    && (payload["id"] != source.native_session_id
-                        || payload["cwd"] != source.cwd
-                        || payload["originator"] != "codex-tui"
-                        || payload["source"].get("subagent").is_some())
-                {
-                    return Err(StoreError::Invalid("NATIVE_BINDING_CONFLICT"));
-                }
-                if !codex && clear(&frame) {
-                    state.cleared = true;
-                    return Ok(());
-                }
+                check_frame(source, &frame)?;
                 let turns = if codex {
                     let turn = parse_codex_turn(line, now)
                         .or_else(|| parse_codex_abort(line, offset, now));
@@ -150,14 +195,10 @@ impl NativeTranscriptReader {
                     {
                         return Err(StoreError::Invalid("NATIVE_FINAL_INVALID"));
                     }
-                    native_telemetry::observe(&frame, now, &mut state.weekly, &mut state.session);
                     turn.into_iter().collect::<Vec<_>>()
                 } else {
                     state.stops.observe(line, now)
                 };
-                if let Some(model) = native_telemetry::model(&frame, codex) {
-                    state.model = Some(model);
-                }
                 if let Some(m) = message(&frame, codex) {
                     if state.messages.len() == 40 {
                         state.messages.pop_front();
@@ -184,27 +225,20 @@ impl NativeTranscriptReader {
                 }
                 Ok(())
             },
-        )?;
-        if self.state.cleared {
-            return Err(StoreError::Invalid("NATIVE_CONVERSATION_CLEARED"));
-        }
-        Ok(())
+        )
     }
 
     pub fn read_transcript_messages(&self) -> Vec<Value> {
-        if self.state.cleared {
-            return vec![];
-        }
         self.state.messages.iter().cloned().collect()
     }
     pub fn read_observed_model(&self) -> Option<Value> {
-        self.state.model.clone()
+        self.observations.model.clone()
     }
     pub fn read_provider_budget_telemetry(&self, weekly: bool) -> Value {
         let result = if weekly {
-            &self.state.weekly
+            &self.observations.weekly
         } else {
-            &self.state.session
+            &self.observations.session
         };
         if result.is_null() {
             json!({})
@@ -269,6 +303,23 @@ impl Projection {
         }
         self.activity = next;
     }
+}
+
+fn check_frame(source: &BoundSource, frame: &Value) -> Result<()> {
+    let payload = &frame["payload"];
+    if source.provider == "codex"
+        && frame["type"] == "session_meta"
+        && (payload["id"] != source.native_session_id
+            || payload["cwd"] != source.cwd
+            || payload["originator"] != "codex-tui"
+            || payload["source"].get("subagent").is_some())
+    {
+        return Err(StoreError::Invalid("NATIVE_BINDING_CONFLICT"));
+    }
+    if source.provider == "claude" && clear(frame) {
+        return Err(StoreError::Invalid("NATIVE_CONVERSATION_CLEARED"));
+    }
+    Ok(())
 }
 
 fn clear(frame: &Value) -> bool {

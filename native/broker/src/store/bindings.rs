@@ -39,11 +39,13 @@ impl Bindings {
 struct Ordinary;
 impl JournalFold for Ordinary {
     type State = Bindings;
-    fn fold(&self, state: &mut Bindings, line: &str, n: usize) -> Result<()> {
+    fn fold(&self, state: &mut Bindings, line: &str, _: usize) -> Result<()> {
         if wire::trim(line).is_empty() {
             return Ok(());
         }
-        let raw: Value = serde_json::from_str(line)?;
+        let raw = crate::jsjson::document(line).map_err(|e| {
+            StoreError::diagnostic("STORE_CORRUPT", super::replay::syntax(line, &e), None)
+        })?;
         if raw["key"] == RESIDENT || raw["kind"] == "resident" {
             state.legacy_resident = true;
         } else if let Ok(reset) = wire::parse("reset", &raw) {
@@ -51,7 +53,13 @@ impl JournalFold for Ordinary {
             state.remove_index(key)?;
             state.latest.shift_remove(key);
         } else {
-            let mut row = wire::parse("binding", &raw).map_err(|e| e.at(n))?;
+            let mut row = wire::parse("binding", &raw).map_err(|_| {
+                StoreError::diagnostic(
+                    "STORE_CORRUPT",
+                    wire::diagnostics("binding", &raw, false),
+                    None,
+                )
+            })?;
             let key = string(&row, "key")?.to_owned();
             let peer = key.ends_with(&format!(":peer:{}", string(&row, "sessionId")?));
             if row.get("kind").is_none() {
@@ -92,7 +100,7 @@ impl JournalFold for ResidentFold {
         if line.is_empty() {
             return Ok(());
         }
-        let mut row = wire::parse("resident", &serde_json::from_str(line)?)?;
+        let mut row = wire::parse("resident", &*crate::jsjson::document(line)?)?;
         let next = row["state"].take();
         let expected = number(&state.state, "revision");
         require(
@@ -148,7 +156,7 @@ fn validate_advance(previous: &Value, next: &Value) -> Result<()> {
             let ids = list(adoption, "handledSourceIds");
             let account = string(adoption, "account")?;
             require(
-                account.len() <= 32768
+                crate::jsjson::node_utf8(account).len() <= 32768
                     && !wire::trim(account).is_empty()
                     && ids
                         .iter()
@@ -224,15 +232,32 @@ impl OrchestratorStore {
                     select(s),
                 )
             })
-            .map_err(|_| StoreError::Invalid("STRIGOI_CORRUPT_STATE"))?;
+            .map_err(|e| {
+                StoreError::diagnostic(
+                    "STRIGOI_CORRUPT_STATE",
+                    match e {
+                        StoreError::Invalid(_) | StoreError::Json(_) => "Invalid resident journal",
+                        _ => "Resident journal unavailable or invalid",
+                    },
+                    None,
+                )
+            })?;
         self.ordinary.read_selected(|b| {
             if b.legacy_resident {
-                return Err(StoreError::Invalid("STRIGOI_CORRUPT_STATE"));
+                return Err(StoreError::diagnostic(
+                    "STRIGOI_CORRUPT_STATE",
+                    "Resident record in legacy binding journal",
+                    None,
+                ));
             }
             if let Some(id) = &active
                 && b.keys_by_session.contains_key(id)
             {
-                return Err(StoreError::Invalid("STRIGOI_SESSION_CONFLICT"));
+                return Err(StoreError::diagnostic(
+                    "STRIGOI_SESSION_CONFLICT",
+                    "Resident session conflicts with ordinary binding",
+                    None,
+                ));
             }
             Ok(value)
         })?
@@ -252,8 +277,15 @@ impl OrchestratorStore {
             .read_selected(|b| b.latest.values().cloned().collect())?;
         match self.resident() {
             Ok(Some(r)) => rows.push(r),
-            Ok(None) | Err(StoreError::Invalid("STRIGOI_CORRUPT_STATE")) => {}
-            Err(StoreError::Invalid("STRIGOI_SESSION_CONFLICT")) => {
+            Ok(None)
+            | Err(StoreError::Diagnostic {
+                code: "STRIGOI_CORRUPT_STATE",
+                ..
+            }) => {}
+            Err(StoreError::Diagnostic {
+                code: "STRIGOI_SESSION_CONFLICT",
+                ..
+            }) => {
                 let id = self
                     .resident
                     .read_selected(|s| s.state["activeBinding"]["sessionId"].clone())?;
@@ -265,11 +297,17 @@ impl OrchestratorStore {
     }
     fn checked(&mut self, ordinary: Value) -> Result<Option<Value>> {
         match self.resident() {
-            Ok(_) | Err(StoreError::Invalid("STRIGOI_CORRUPT_STATE")) => {}
-            Err(StoreError::Invalid("STRIGOI_SESSION_CONFLICT"))
-                if self.resident.read_selected(|s| {
-                    s.state["activeBinding"]["sessionId"] != ordinary["sessionId"]
-                })? => {}
+            Ok(_)
+            | Err(StoreError::Diagnostic {
+                code: "STRIGOI_CORRUPT_STATE",
+                ..
+            }) => {}
+            Err(StoreError::Diagnostic {
+                code: "STRIGOI_SESSION_CONFLICT",
+                ..
+            }) if self.resident.read_selected(|s| {
+                s.state["activeBinding"]["sessionId"] != ordinary["sessionId"]
+            })? => {}
             Err(e) => return Err(e),
         }
         Ok(Some(ordinary))

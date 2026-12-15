@@ -18,7 +18,7 @@ fn persist(db: &Connection, turn: &Value) -> Result<()> {
         .execute(params![
             string(turn, "id")?,
             string(turn, "occurredAt")?,
-            serde_json::to_string(turn)?
+            crate::jsjson::stringify(turn)?
         ])?;
     Ok(())
 }
@@ -98,7 +98,7 @@ impl PendingTurns {
         let mut rows = scan.query([])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
-            result.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+            result.push(crate::jsjson::parse(&row.get::<_, String>(0)?)?);
         }
         Ok(result)
     }

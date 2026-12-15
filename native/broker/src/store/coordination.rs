@@ -1,24 +1,12 @@
-use super::{Result, StoreError, append_synced, files, number, replay, require, string, wire};
+use super::{
+    JournalFold, Result, append_synced, files, number, replay::Log, require, string, wire,
+};
+use crate::jsjson::{self, Document};
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-
-pub(super) fn version_one(row: &Value) -> Result<()> {
-    if row["schemaVersion"].as_f64().is_some_and(|v| v != 1.0) {
-        return Err(StoreError::Invalid("SCHEMA_VERSION_UNSUPPORTED"));
-    }
-    Ok(())
-}
-pub(super) fn versions(row: &Value) -> Result<()> {
-    version_one(row)?;
-    match row {
-        Value::Array(a) => a.iter().try_for_each(versions),
-        Value::Object(o) => o.values().try_for_each(versions),
-        _ => Ok(()),
-    }
-}
 
 pub struct LeaseStore(PathBuf);
 impl LeaseStore {
@@ -28,15 +16,8 @@ impl LeaseStore {
     pub fn load(&self) -> Result<Vec<Value>> {
         let mut ids = super::seen_ids::SeenIds::default();
         let mut latest = IndexMap::new();
-        replay(&self.0, false, |raw| {
-            // The lease store checks nested versions only after stripping
-            // unknown fields. Coordination and notification check the raw row.
-            version_one(&raw)?;
-            let mut row = wire::parse("lease", &raw)?;
-            versions(&row)?;
-            if !ids.insert(string(&row, "eventId")?)? {
-                return Err(StoreError::Invalid("DUPLICATE_EVENT_ID"));
-            }
+        super::complete_jsonl_lines(&self.0, |line, n| {
+            let mut row = Log::Lease.record(line, n, &mut ids)?;
             let key = string(&row["state"]["lease"], "leaseId")?.to_owned();
             latest.insert(key, row["state"].take());
             Ok(())
@@ -45,7 +26,7 @@ impl LeaseStore {
     }
     pub fn append(&self, envelope: &Value) -> Result<()> {
         let row = wire::parse("lease", envelope)?;
-        versions(&row)?;
+        Log::Lease.versions(&row, None)?;
         append_synced(&self.0, &row)
     }
 }
@@ -60,6 +41,14 @@ pub struct WorkerCoordinationState {
     pub handoffs: Vec<Value>,
     pub receipts: Vec<Value>,
 }
+impl WorkerCoordinationState {
+    /// Read projections that only need the other six arrays can release
+    /// arbitrary receipt results without serde_json's recursive Value drop.
+    /// Keep the public fields movable independently by avoiding a Drop impl.
+    pub fn discard_receipts(&mut self) {
+        self.receipts.drain(..).for_each(jsjson::discard);
+    }
+}
 #[derive(Default)]
 struct Replay {
     subjects: IndexMap<String, Value>,
@@ -67,7 +56,7 @@ struct Replay {
     checkpoints: IndexMap<String, Value>,
     liveness: IndexMap<String, Value>,
     handoffs: IndexMap<String, Value>,
-    receipts: IndexMap<String, Value>,
+    receipts: IndexMap<String, Document>,
     audits: Vec<Value>,
     audited: HashMap<String, HashSet<String>>,
 }
@@ -83,6 +72,7 @@ impl Replay {
             "receipts",
         ] {
             if evidence_only && !matches!(field, "subjects" | "events" | "audits") {
+                jsjson::discard(row[field].take());
                 continue;
             }
             let Value::Array(entries) = row[field].take() else {
@@ -105,7 +95,11 @@ impl Replay {
                         string(&entry["controller"], "controllerId")?.into(),
                     ),
                     "handoffs" => (&mut self.handoffs, string(&entry, "handoffId")?.into()),
-                    "receipts" => (&mut self.receipts, string(&entry, "mutationId")?.into()),
+                    "receipts" => {
+                        self.receipts
+                            .insert(string(&entry, "mutationId")?.into(), Document(entry));
+                        continue;
+                    }
                     _ => {
                         if evidence_only {
                             for key in ["actor", "priorController", "newController"] {
@@ -183,22 +177,14 @@ impl CoordinationEvidence {
 
 pub struct WorkerCoordinationStore {
     pub path: PathBuf,
-    evidence: parking_lot::Mutex<super::ValidatedJournal<super::FullReplay<CoordinationEvidence>>>,
+    evidence: parking_lot::Mutex<super::ValidatedJournal<EvidenceFold>>,
 }
-fn transactions(file: Option<&std::fs::File>, evidence: bool) -> Result<Replay> {
+fn transactions(path: &Path, file: Option<&std::fs::File>, evidence: bool) -> Result<Replay> {
     let mut ids = super::seen_ids::SeenIds::default();
     let mut state = Replay::default();
     super::lines::visit_committed(file, |line, n| {
-        let mut apply = || -> Result<()> {
-            let raw = serde_json::from_str(line)?;
-            versions(&raw)?;
-            let row = wire::parse("coordination", &raw)?;
-            if !ids.insert(string(&row, "transactionId")?)? {
-                return Err(StoreError::Invalid("DUPLICATE_TRANSACTION_ID"));
-            }
-            state.apply(row, evidence)
-        };
-        apply().map_err(|e| e.at(n))
+        let row = Log::Coordination(path).record(line, n, &mut ids)?;
+        state.apply(row, evidence)
     })?;
     state
         .events
@@ -206,8 +192,18 @@ fn transactions(file: Option<&std::fs::File>, evidence: bool) -> Result<Replay> 
     Ok(state)
 }
 
-fn project_evidence(file: Option<&std::fs::File>) -> Result<CoordinationEvidence> {
-    let r = transactions(file, true)?;
+struct EvidenceFold(PathBuf);
+impl JournalFold for EvidenceFold {
+    type State = CoordinationEvidence;
+    fn project_file(&self, file: Option<&std::fs::File>) -> Option<Result<CoordinationEvidence>> {
+        Some(project_evidence(&self.0, file))
+    }
+    fn fold(&self, _: &mut CoordinationEvidence, _: &str, _: usize) -> Result<()> {
+        Err(super::corrupt())
+    }
+}
+fn project_evidence(path: &Path, file: Option<&std::fs::File>) -> Result<CoordinationEvidence> {
+    let r = transactions(path, file, true)?;
     Ok(CoordinationEvidence {
         subjects: r.subjects.into_values().collect(),
         events: r.events.into_values().collect(),
@@ -220,7 +216,7 @@ impl WorkerCoordinationStore {
         Self {
             evidence: parking_lot::Mutex::new(super::ValidatedJournal::new(
                 &path,
-                super::FullReplay(project_evidence),
+                EvidenceFold(path.clone()),
             )),
             path,
         }
@@ -228,7 +224,7 @@ impl WorkerCoordinationStore {
     /// For an immutable copy, without creating a lock file or running maintenance.
     pub fn replay_copy(&self) -> Result<WorkerCoordinationState> {
         let file = files::optional(std::fs::File::open(&self.path))?;
-        let r = transactions(file.as_ref(), false)?;
+        let r = transactions(&self.path, file.as_ref(), false)?;
         Ok(WorkerCoordinationState {
             subjects: r.subjects.into_values().collect(),
             events: r.events.into_values().collect(),
@@ -236,7 +232,7 @@ impl WorkerCoordinationStore {
             audits: r.audits,
             liveness: r.liveness.into_values().collect(),
             handoffs: r.handoffs.into_values().collect(),
-            receipts: r.receipts.into_values().collect(),
+            receipts: r.receipts.into_values().map(Document::into_value).collect(),
         })
     }
     pub fn load(&self) -> Result<WorkerCoordinationState> {

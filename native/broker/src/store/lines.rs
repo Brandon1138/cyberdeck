@@ -29,7 +29,11 @@ pub(crate) fn version(path: &Path) -> Result<Option<Version>> {
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Boundary {
+    /// Original byte position immediately after the final LF. Repair only here.
     pub committed_bytes: u64,
+    /// TS notification log completeBytes, after lossy UTF-8 decode and
+    /// re-encode. For a positioned read this counts the scanned suffix only.
+    pub complete_bytes: u64,
     pub tail_bytes: u64,
     pub lines: usize,
 }
@@ -75,11 +79,9 @@ pub fn committed_file_lines(
                 fragments.extend_from_slice(line);
                 line = &fragments;
             }
-            visit(
-                &String::from_utf8_lossy(line),
-                result.committed_bytes,
-                line.len() + 1,
-            )?;
+            let decoded = String::from_utf8_lossy(line);
+            result.complete_bytes += decoded.len() as u64 + 1;
+            visit(&decoded, result.committed_bytes, line.len() + 1)?;
             result.lines += 1;
             start = newline + 1;
             result.committed_bytes = pos + start as u64;

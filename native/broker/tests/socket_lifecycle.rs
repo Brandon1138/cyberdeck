@@ -116,6 +116,10 @@ impl Fixture {
 
     fn start(&self) -> (Broker, Client) {
         let broker = Broker::start(self.home.path(), &self.state, &self.socket);
+        self.ready(broker)
+    }
+
+    fn ready(&self, broker: Broker) -> (Broker, Client) {
         let mut client = self.connect();
         let ready = rpc(&mut client, 1, "broker.status");
         assert_eq!(ready["ok"], true);
@@ -151,7 +155,9 @@ fn read(client: &mut Client) -> Value {
 
 fn send(client: &mut Client, id: u64, method: &str) {
     let request = json!({"type":"request","id":id,"method":method,"params":{}});
-    writeln!(client.get_mut(), "{request}").unwrap();
+    let mut line = cyberdeck_broker::jsjson::stringify(&request).unwrap();
+    line.push('\n');
+    client.get_mut().write_all(line.as_bytes()).unwrap();
 }
 
 fn rpc(client: &mut Client, id: u64, method: &str) -> Value {
@@ -211,8 +217,35 @@ fn socket_stale_path_is_reclaimed_and_restart_releases_lock() {
     let fixture = Fixture::new();
     drop(UnixListener::bind(&fixture.socket).unwrap());
     assert!(fixture.socket.exists());
-    for _ in 0..2 {
-        let (mut broker, mut client) = fixture.start();
+    for round in 0..2 {
+        let mut broker = Broker::start(fixture.home.path(), &fixture.state, &fixture.socket);
+        // The socket path already exists before reclaim. Wait for this child's
+        // post-bind marker, never a successful probe against the old path.
+        // Leave the actual status and shutdown RPCs single-shot.
+        let deadline = Instant::now() + LIMIT;
+        let journal = fixture.state.join("events.jsonl");
+        loop {
+            let bytes = match fs::read(&journal) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("read startup journal: {error}"),
+            };
+            if bytes.ends_with(b"\n")
+                && let Some(line) = bytes.split(|&c| c == b'\n').nth(round * 2)
+                && let Ok(event) = serde_json::from_slice::<Value>(line)
+                && event["type"] == "broker.started"
+                && event["data"]["pid"] == broker.0.id()
+            {
+                break;
+            }
+            assert!(
+                broker.0.try_wait().unwrap().is_none(),
+                "broker exited during reclaim"
+            );
+            assert!(Instant::now() < deadline, "missing post-bind startup event");
+            sleep(Duration::from_millis(10));
+        }
+        let (mut broker, mut client) = fixture.ready(broker);
         shutdown(&mut broker, &mut client);
         assert!(!fixture.socket.exists());
     }

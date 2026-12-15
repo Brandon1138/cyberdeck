@@ -43,7 +43,8 @@ pub fn read_complete_lines_from_offset(
     .committed_bytes)
 }
 pub fn claude_project_slug(cwd: &str) -> String {
-    cwd.chars()
+    crate::jsjson::node_utf8(cwd)
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
                 c
@@ -74,7 +75,7 @@ pub fn candidate_day_directories(root: &Path, timestamp_ms: i64) -> Vec<PathBuf>
 pub fn read_codex_metadata(path: &Path) -> Result<Option<Value>> {
     let mut result = None;
     visit_lines(path, |line| {
-        if let Ok(frame) = serde_json::from_str::<Value>(line) {
+        if let Ok(frame) = crate::jsjson::document(line) {
             let p = &frame["payload"];
             if frame["type"] == "session_meta"
                 && p["originator"] == "codex-tui"
@@ -89,30 +90,28 @@ pub fn read_codex_metadata(path: &Path) -> Result<Option<Value>> {
     Ok(result)
 }
 pub fn codex_launch_fingerprint(text: &str) -> String {
-    wire::digest(wire::trim(text))
+    wire::digest(crate::jsjson::node_utf8(wire::trim(text)).as_bytes())
 }
 fn matches(value: &Value, identity: &Value) -> bool {
-    match value {
-        Value::String(s) => {
+    crate::jsjson::walk(value)
+        .filter_map(Value::as_str)
+        .any(|s| {
             identity["text"]
                 .as_str()
                 .is_some_and(|t| wire::trim(t) == wire::trim(s))
                 || identity["textHash"]
                     .as_str()
                     .is_some_and(|h| codex_launch_fingerprint(s) == h)
-                || s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                || crate::jsjson::node_utf8(s)
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
                     .any(|part| identity["id"] == part)
-        }
-        Value::Array(a) => a.iter().any(|v| matches(v, identity)),
-        Value::Object(o) => o.values().any(|v| matches(v, identity)),
-        _ => false,
-    }
+        })
 }
 pub fn codex_launch_matches(path: &Path, identity: &Value) -> Result<bool> {
     let mut matched = false;
     let mut context = false;
     visit_lines(path, |line| {
-        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+        let Ok(frame) = crate::jsjson::document(line) else {
             return Ok(true);
         };
         let p = &frame["payload"];
@@ -170,10 +169,10 @@ fn claude_turn(f: &Value, now: &str) -> Option<Value> {
     Some(json!({"id":id,"occurredAt":f["timestamp"].as_str().unwrap_or(now),"text":text}))
 }
 pub fn parse_claude_turn(line: &str, now: &str) -> Option<Value> {
-    claude_turn(&serde_json::from_str(line).ok()?, now)
+    claude_turn(&*crate::jsjson::document(line).ok()?, now)
 }
 pub fn parse_codex_turn(line: &str, now: &str) -> Option<Value> {
-    let frame: Value = serde_json::from_str(line).ok()?;
+    let frame = crate::jsjson::document(line).ok()?;
     let p = &frame["payload"];
     if frame["type"] != "event_msg"
         || p["type"] != "task_complete"
@@ -194,7 +193,7 @@ pub fn parse_native_activity(
     offset: u64,
     completed: &[Value],
 ) -> Option<Value> {
-    let f: Value = serde_json::from_str(line).ok()?;
+    let f = crate::jsjson::document(line).ok()?;
     if f["isSidechain"] == true || f["isMeta"] == true {
         return None;
     }
@@ -218,7 +217,7 @@ pub fn parse_native_activity(
     };
     let turn = p["turn_id"].as_str();
     let mut evidence = if kind == "turn_duration" {
-        json!({"id":completed.last()?["id"],"kind":kind})
+        json!({"id":completed.last()?["id"]})
     } else {
         let id = f["uuid"].as_str().map(str::to_owned).unwrap_or_else(|| {
             format!(
@@ -227,14 +226,15 @@ pub fn parse_native_activity(
                     .unwrap_or_else(|| offset.to_string())
             )
         });
-        let mut row = json!({"id":id,"kind":kind});
-        if let Some(t) = turn {
-            row["providerTurnId"] = t.into();
-        }
-        row
+        json!({"id":id, "kind":kind})
     };
     if let Some(at) = f["timestamp"].as_str() {
         evidence["occurredAt"] = at.into();
+    }
+    if kind == "turn_duration" {
+        evidence["kind"] = kind.into();
+    } else if let Some(t) = turn {
+        evidence["providerTurnId"] = t.into();
     }
     Some(json!({"state":state,"evidence":evidence}))
 }
@@ -271,7 +271,7 @@ impl ClaudeTurnStops {
         *self = Self::default();
     }
     pub fn observe(&mut self, line: &str, now: &str) -> Vec<Value> {
-        let Ok(f) = serde_json::from_str::<Value>(line) else {
+        let Ok(f) = crate::jsjson::document(line) else {
             return Vec::new();
         };
         if f["isSidechain"] == true {

@@ -9,7 +9,6 @@ use super::{BoundSource, Result, StoreError, ThreadTranscriptStore, files, list,
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::BufReader;
 use std::path::{Component, Path, PathBuf};
 
 const INVALID: StoreError = StoreError::Invalid("NATIVE_BINDING_INVALID");
@@ -45,7 +44,7 @@ fn binding(path: &Path, codex: bool) -> Result<Option<Value>> {
     let Some(file) = files::optional(File::open(path))? else {
         return Ok(None);
     };
-    let raw = serde_json::from_reader(BufReader::new(file)).map_err(|e| {
+    let raw = crate::jsjson::document_reader(file).map_err(|e| {
         if e.is_io() {
             StoreError::Json(e)
         } else {
@@ -114,7 +113,8 @@ impl NativeSources {
     }
 
     fn mapped(&self, path: &str) -> Result<PathBuf> {
-        let relative = Path::new(path)
+        let decoded = crate::jsjson::node_utf8(path);
+        let relative = Path::new(decoded.as_ref())
             .strip_prefix(&self.recorded)
             .map_err(|_| CONFLICT)?;
         let local = child(&self.copy, relative)?;
@@ -340,7 +340,7 @@ fn claims(path: &Path, session: &str) -> Result<Claims> {
         }
     };
     super::complete_jsonl_lines(path, |line, _| {
-        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+        let Ok(frame) = crate::jsjson::document(line) else {
             return Ok(());
         };
         let payload = &frame["payload"];

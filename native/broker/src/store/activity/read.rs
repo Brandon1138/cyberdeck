@@ -93,7 +93,10 @@ impl AgentActivityStore {
             let (_, file) = current.as_ref().ok_or_else(super::super::corrupt)?;
             check(file.read_at(&mut buf, loc.offset)? == loc.bytes, TRUNCATED)?;
             check(Sha256::digest(&buf).as_slice() == loc.hash, CHANGED)?;
-            let row = wire::parse("activity", &serde_json::from_slice(&buf)?)?;
+            let row = wire::parse(
+                "activity",
+                &*crate::jsjson::document(&String::from_utf8_lossy(&buf))?,
+            )?;
             check(row["sequence"] == loc.sequence, "ACTIVITY_INDEX_CONFLICT")?;
             rows.push(row);
         }

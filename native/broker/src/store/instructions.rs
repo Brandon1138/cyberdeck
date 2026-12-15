@@ -1,6 +1,7 @@
 //! Same immutable envelope and continuation prefix as cyberdeck-index.
 //! Zod strips unknown outer keys, keeping strict nested receipt checks.
-use super::{JournalFold, Result, StoreError, ValidatedJournal, list, number, string, wire};
+use super::{JournalFold, Result, StoreError, ValidatedJournal, list, string, wire};
+use crate::jsjson::js_number_to_index;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -67,11 +68,17 @@ impl Mailbox {
     fn select(&self, ids: &BTreeSet<usize>) -> Vec<Value> {
         ids.iter().map(|&i| self.latest[i].clone()).collect()
     }
-    fn apply(&mut self, mut raw: Value) -> Result<()> {
+    fn apply(&mut self, mut raw: crate::jsjson::Document) -> Result<()> {
         if raw["status"] == "delivered" {
             raw["status"] = "rendered".into();
         }
-        let row = wire::parse("instruction", &raw)?;
+        let row = wire::parse("instruction", &raw).map_err(|_| {
+            StoreError::diagnostic(
+                "STORE_CORRUPT",
+                wire::diagnostics("instruction", &raw, false),
+                None,
+            )
+        })?;
         let id = string(&row, "id")?;
         let prior = self.latest.get(id);
         validate(prior, &row)?;
@@ -111,14 +118,14 @@ impl Mailbox {
 struct InstructionFold;
 impl JournalFold for InstructionFold {
     type State = Mailbox;
-    fn fold(&self, state: &mut Mailbox, line: &str, n: usize) -> Result<()> {
+    fn fold(&self, state: &mut Mailbox, line: &str, _: usize) -> Result<()> {
         if wire::trim(line).is_empty() {
             return Ok(());
         }
-        serde_json::from_str(line)
-            .map_err(StoreError::from)
-            .and_then(|row| state.apply(row))
-            .map_err(|e| e.at(n))
+        let row = crate::jsjson::document(line).map_err(|e| {
+            StoreError::diagnostic("STORE_CORRUPT", super::replay::syntax(line, &e), None)
+        })?;
+        state.apply(row)
     }
 }
 pub struct InstructionStore(ValidatedJournal<InstructionFold>);
@@ -149,7 +156,7 @@ impl InstructionStore {
 
 #[derive(Default)]
 pub struct InstructionTargetIndex {
-    sessions: IndexMap<String, IndexMap<u64, Value>>,
+    sessions: IndexMap<String, IndexMap<u64, crate::jsjson::Document>>,
 }
 impl InstructionTargetIndex {
     pub fn observe(&mut self, event: &Value) {
@@ -158,17 +165,31 @@ impl InstructionTargetIndex {
         };
         let data = &event["data"];
         self.restore(id, list(data, "instructionTargets"));
-        if event["kind"] == "instruction" && data["instructionState"] == "rendered" {
-            self.restore(id,&[json!({"instructionId":data["instructionId"],"expectedTurn":data["expectedTurn"],
-                "renderedAt":data.get("renderedAt").filter(|v|!v.is_null()).unwrap_or(&event["occurredAt"])})]);
+        // Avoid recursively copying arbitrary event.data for malformed fences.
+        if event["kind"] == "instruction"
+            && data["instructionState"] == "rendered"
+            && let Some(instruction) = data["instructionId"].as_str()
+            && let Some(turn) = js_number_to_index(&data["expectedTurn"])
+            && let Some(at) = data
+                .get("renderedAt")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&event["occurredAt"])
+                .as_str()
+        {
+            self.restore(
+                id,
+                &[json!({
+                    "instructionId":instruction, "expectedTurn":turn, "renderedAt":at
+                })],
+            );
         }
     }
     pub fn restore(&mut self, id: &str, candidates: &[Value]) {
         for item in candidates {
-            let turn = number(item, "expectedTurn");
-            if !(1..=9_007_199_254_740_991).contains(&turn)
-                || item["instructionId"].as_str().is_none_or(str::is_empty)
-            {
+            let Some(turn) = js_number_to_index(&item["expectedTurn"]) else {
+                continue;
+            };
+            if turn == 0 || item["instructionId"].as_str().is_none_or(str::is_empty) {
                 continue;
             }
             let Some(at) = item["renderedAt"].as_str().and_then(wire::millis) else {
@@ -181,7 +202,9 @@ impl InstructionTargetIndex {
                 .and_then(wire::millis)
                 .is_none_or(|old| old <= at)
             {
-                targets.insert(turn, item.clone());
+                let mut candidate = crate::jsjson::clone_value(item);
+                candidate["expectedTurn"] = turn.into();
+                targets.insert(turn, crate::jsjson::Document(candidate));
             }
             if targets.len() > 64
                 && let Some(smallest) = targets.keys().min().copied()
@@ -193,7 +216,7 @@ impl InstructionTargetIndex {
     pub fn read(&self, id: &str) -> Vec<Value> {
         self.sessions
             .get(id)
-            .map(|m| m.values().cloned().collect())
+            .map(|m| m.values().map(|v| crate::jsjson::clone_value(v)).collect())
             .unwrap_or_default()
     }
     pub fn remove(&mut self, id: &str) {
@@ -208,13 +231,18 @@ pub fn indexed_instruction_receipt(row: &Value, ledger: &Value) -> Option<Value>
     let target = list(ledger, "instructionTargets")
         .iter()
         .find(|t| t["instructionId"] == row["id"])?;
+    let expected = js_number_to_index(&target["expectedTurn"]).filter(|n| *n > 0)?;
     let turn = list(ledger, "turns")
         .iter()
-        .find(|t| t["data"]["turnNumber"] == target["expectedTurn"]);
-    let mut result = json!({"status":"rendered","expectedTurn":target["expectedTurn"],"renderedAt":target["renderedAt"]});
+        .find(|t| js_number_to_index(&t["data"]["turnNumber"]) == Some(expected));
+    let mut result =
+        json!({"status":"rendered","expectedTurn":expected,"renderedAt":target["renderedAt"]});
     if turn.is_some_and(|t| t["data"]["outcome"] == "cancelled") {
         result["status"] = "cancelled".into();
-    } else if number(ledger, "canonicalTurns") >= number(target, "expectedTurn") {
+    } else if ledger["canonicalTurns"]
+        .as_f64()
+        .is_some_and(|n| n >= expected as f64)
+    {
         result["status"] = "completed".into();
         result["submittedAt"] = row
             .get("submittedAt")

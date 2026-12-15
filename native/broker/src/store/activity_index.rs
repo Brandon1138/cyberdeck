@@ -74,7 +74,7 @@ impl ActivityDiskIndex {
         line: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let key = string(event, "sourceKey")?;
-        let source = Sha256::digest(key);
+        let source = Sha256::digest(crate::jsjson::node_utf8(key).as_bytes());
         let proof = if key.starts_with("coordination:") {
             if self
                 .0
@@ -106,7 +106,7 @@ impl ActivityDiskIndex {
     }
     pub fn source(&self, input: &Value) -> Result<Option<&'static str>> {
         let key = string(input, "sourceKey")?;
-        let source = Sha256::digest(key);
+        let source = Sha256::digest(crate::jsjson::node_utf8(key).as_bytes());
         let select = |sql| -> Result<Option<Option<Vec<u8>>>> {
             Ok(self
                 .0
