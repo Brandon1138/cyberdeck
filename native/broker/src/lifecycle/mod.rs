@@ -87,8 +87,7 @@ impl Startup {
         // under .lock.sqlite, release, then project before migrating any worker.
         // P2-MERGE(p2-coord): include maybeCheckpoint under the load lock.
         let mut uri_gap = false;
-        let mut state = WorkerCoordinationStore::new(root).load()?;
-        state.discard_receipts();
+        let state = WorkerCoordinationStore::new(root).load_for_activity()?;
         if let Some(writer) = &mut recorder {
             writer.reconcile_startup(&state, &mut uri_gap);
         }
@@ -96,20 +95,22 @@ impl Startup {
         // Only migration sees the original retained records. Session liveness
         // needs the recovered exit codes already available in the registry.
         let sessions = retained;
-        let migration = crate::methods::leases::run_startup_migration(root, &sessions)
-            .map_err(|e| std::io::Error::other(e.message))?;
+        // Migration and the liveness pass share the registry's writer session,
+        // so the journal is replayed (and a checkpoint considered) once.
+        let recovered = methods.reads(Arc::new(ReadContext {
+            state_dir: root.clone(),
+        }));
+        let migration =
+            crate::methods::leases::run_startup_migration_on(recovered.clone(), &sessions)
+                .map_err(|e| std::io::Error::other(e.message))?;
         // A no-op migration has no new transactions to project. Replaying a
         // failed snapshot twice would publish two unkeyed gaps for one load.
         if migration["migrated"].as_u64().unwrap_or_default() > 0
             && let Some(writer) = &mut recorder
         {
-            let mut state = WorkerCoordinationStore::new(root).load()?;
-            state.discard_receipts();
+            let state = WorkerCoordinationStore::new(root).load_for_activity()?;
             writer.reconcile_startup(&state, &mut uri_gap);
         }
-        let recovered = methods.reads(Arc::new(ReadContext {
-            state_dir: root.clone(),
-        }));
         crate::methods::leases::lifecycle::observe_recovered(recovered)
             .map_err(|e| std::io::Error::other(e.message))?;
         // P2-MERGE(p2-orch): attach relevance, start orchestrator liveness with

@@ -7,6 +7,15 @@ pub fn run_startup_migration(state_dir: &Path, sessions: &[Value]) -> MethodResu
     Service::startup(state_dir).run(Vec::new(), |cx| migrate(cx, sessions))
 }
 
+/// Broker startup: migrate through the registry's shared writer session so
+/// the following liveness pass and lease methods reuse its validated replay.
+pub(crate) fn run_startup_migration_on(
+    shared: std::sync::Arc<crate::projection::shared::Shared>,
+    sessions: &[Value],
+) -> MethodResult {
+    Service::new(shared).run(Vec::new(), |cx| migrate(cx, sessions))
+}
+
 pub(super) fn migrate(cx: &mut Context<'_>, sessions: &[Value]) -> MethodResult {
     // The existing migration port borrows get_subject(). Only expired copies
     // change the migration's orphan counter. Keep those observations local.

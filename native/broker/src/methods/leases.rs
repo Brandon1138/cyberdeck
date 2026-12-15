@@ -22,7 +22,7 @@ use crate::{
     server::{Method, MethodRegistry},
     store::{
         self,
-        coordination_write::{Error, Journal, State, Writer, zod_len},
+        coordination_write::{Error, Journal, State, zod_len},
     },
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 pub use lifecycle::{expire_leases, run_startup_liveness};
 pub use registration::run_startup_migration;
+pub(crate) use registration::run_startup_migration_on;
 
 const LEASE: &str = "agent.lease.control";
 const SUBMIT: &str = "worker.event.submit";
@@ -78,7 +79,6 @@ pub(crate) fn register(
 
 struct Service {
     shared: Arc<Shared>,
-    writer: Writer,
     queue: batch::Queue,
     local: Mutex<Local>,
     hooks: Box<dyn Hooks>,
@@ -126,7 +126,6 @@ impl Service {
         Self {
             pages: Agents::new(shared.clone()),
             shared,
-            writer: Writer::default(),
             queue: Default::default(),
             local: Mutex::default(),
             hooks: Box::new(Offline),
@@ -217,7 +216,8 @@ impl Service {
         operation: impl FnOnce(&mut Context<'_>) -> MethodResult,
     ) -> MethodResult {
         let mut local = self.local.lock();
-        self.writer
+        self.shared
+            .coordination
             .locked(&self.shared.ctx.state_dir, &self.shared, |journal| {
                 Ok(operation(&mut self.context(journal, &mut local, records)))
             })

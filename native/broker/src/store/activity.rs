@@ -275,7 +275,7 @@ impl AgentActivityStore {
         store.chain.saved = None;
         store.check_layout(false)?;
         store.verify_stamps()?;
-        store.index.commit()?;
+        store.index.commit_rebuild()?;
         Ok(store)
     }
 

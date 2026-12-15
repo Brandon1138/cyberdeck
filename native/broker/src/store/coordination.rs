@@ -50,6 +50,58 @@ impl WorkerCoordinationState {
         self.receipts.drain(..).for_each(jsjson::discard);
     }
 }
+/// What a replay keeps. `Activity` holds only the fields the startup activity
+/// reconcile reads, so recovery never materializes receipts or full audits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Full,
+    Evidence,
+    Activity,
+}
+
+const ACTIVITY_AUDIT: &[&str] = &["auditId", "subjectId", "operation", "actor", "occurredAt"];
+const ACTIVITY_EVENT: &[&str] = &[
+    "eventId",
+    "workerId",
+    "ordinal",
+    "submissionHash",
+    "timestamp",
+    "controllerLeaseVersion",
+    "state",
+    "resolvedAt",
+    "resolvedBy",
+];
+
+/// Move the named top-level keys (only those present) into a new object.
+fn pick(mut entry: Value, keys: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(map) = entry.as_object_mut() {
+        for key in keys {
+            if let Some(value) = map.remove(*key) {
+                out.insert((*key).to_owned(), value);
+            }
+        }
+    }
+    jsjson::discard(entry);
+    Value::Object(out)
+}
+
+/// A subject reduced to its id, kind, session and budget unit.
+fn activity_subject(mut entry: Value) -> Value {
+    let session = entry.pointer_mut("/resources/sessionId").map(Value::take);
+    let unit = entry
+        .pointer_mut("/budget/declaration/allocation/unit")
+        .map(Value::take);
+    let mut out = pick(entry, &["subjectId", "subjectKind"]);
+    if let Some(id) = session {
+        out["resources"] = json!({ "sessionId": id });
+    }
+    if let Some(unit) = unit {
+        out["budget"] = json!({ "declaration": { "allocation": { "unit": unit } } });
+    }
+    out
+}
+
 #[derive(Default)]
 struct Replay {
     subjects: IndexMap<String, Value>,
@@ -62,7 +114,8 @@ struct Replay {
     audited: HashMap<String, HashSet<String>>,
 }
 impl Replay {
-    fn apply(&mut self, mut row: Value, evidence_only: bool) -> Result<()> {
+    fn apply(&mut self, mut row: Value, mode: Mode) -> Result<()> {
+        let evidence_only = mode == Mode::Evidence;
         for field in [
             "subjects",
             "events",
@@ -72,7 +125,10 @@ impl Replay {
             "handoffs",
             "receipts",
         ] {
-            if evidence_only && !matches!(field, "subjects" | "events" | "audits") {
+            if (evidence_only && !matches!(field, "subjects" | "events" | "audits"))
+                || (mode == Mode::Activity
+                    && !matches!(field, "subjects" | "events" | "audits" | "handoffs"))
+            {
                 jsjson::discard(row[field].take());
                 continue;
             }
@@ -80,6 +136,12 @@ impl Replay {
                 return Err(super::corrupt());
             };
             for entry in entries {
+                let entry = match (mode, field) {
+                    (Mode::Activity, "subjects") => activity_subject(entry),
+                    (Mode::Activity, "events") => pick(entry, ACTIVITY_EVENT),
+                    (Mode::Activity, "audits") => pick(entry, ACTIVITY_AUDIT),
+                    _ => entry,
+                };
                 let (map, key) = match field {
                     "subjects" => (&mut self.subjects, string(&entry, "subjectId")?.into()),
                     "events" => (&mut self.events, string(&entry, "eventId")?.into()),
@@ -180,12 +242,12 @@ pub struct WorkerCoordinationStore {
     pub path: PathBuf,
     evidence: parking_lot::Mutex<super::ValidatedJournal<EvidenceFold>>,
 }
-fn transactions(path: &Path, file: Option<&std::fs::File>, evidence: bool) -> Result<Replay> {
+fn transactions(path: &Path, file: Option<&std::fs::File>, mode: Mode) -> Result<Replay> {
     let mut ids = super::seen_ids::SeenIds::default();
     let mut state = Replay::default();
     super::lines::visit_committed(file, |line, n| {
         let row = Log::Coordination(path).record(line, n, &mut ids)?;
-        state.apply(row, evidence)
+        state.apply(row, mode)
     })?;
     state
         .events
@@ -210,7 +272,7 @@ thread_local! {
 fn project_evidence(path: &Path, file: Option<&std::fs::File>) -> Result<CoordinationEvidence> {
     #[cfg(test)]
     EVIDENCE_REPLAYS.set(EVIDENCE_REPLAYS.get() + 1);
-    let r = transactions(path, file, true)?;
+    let r = transactions(path, file, Mode::Evidence)?;
     Ok(CoordinationEvidence {
         subjects: r.subjects.into_values().collect(),
         events: r.events.into_values().collect(),
@@ -230,8 +292,11 @@ impl WorkerCoordinationStore {
     }
     /// For an immutable copy, without creating a lock file or running maintenance.
     pub fn replay_copy(&self) -> Result<WorkerCoordinationState> {
+        self.replay_mode(Mode::Full)
+    }
+    fn replay_mode(&self, mode: Mode) -> Result<WorkerCoordinationState> {
         let file = files::optional(std::fs::File::open(&self.path))?;
-        let r = transactions(&self.path, file.as_ref(), false)?;
+        let r = transactions(&self.path, file.as_ref(), mode)?;
         Ok(WorkerCoordinationState {
             subjects: r.subjects.into_values().collect(),
             events: r.events.into_values().collect(),
@@ -244,6 +309,12 @@ impl WorkerCoordinationStore {
     }
     pub fn load(&self) -> Result<WorkerCoordinationState> {
         files::with_journal_exclusivity(&self.path, || self.replay_copy())
+    }
+    /// Startup activity reconcile: subjects, events and audits reduced to the
+    /// fields it reads, handoffs whole, no receipts, checkpoints or liveness.
+    /// Same validation and ordering as [`Self::load`] at a fraction of its peak.
+    pub fn load_for_activity(&self) -> Result<WorkerCoordinationState> {
+        files::with_journal_exclusivity(&self.path, || self.replay_mode(Mode::Activity))
     }
     pub fn read_evidence(&self) -> Result<CoordinationEvidence> {
         files::with_journal_exclusivity(&self.path, || self.evidence.lock().read())
@@ -355,4 +426,79 @@ pub fn migrate_legacy_worker_sessions(
         }
     }
     Ok(json!({"migrated":migrated,"alreadyMigrated":already,"orphaned":orphaned}))
+}
+
+#[cfg(test)]
+mod activity_mode_tests {
+    use super::*;
+
+    /// Every field the startup activity projection reads, per row kind.
+    fn projected(state: &WorkerCoordinationState) -> Value {
+        let subjects: Vec<_> = state
+            .subjects
+            .iter()
+            .map(|s| {
+                json!([
+                    s["subjectId"],
+                    s["subjectKind"],
+                    s["resources"]["sessionId"],
+                    s["budget"]["declaration"]["allocation"]["unit"]
+                ])
+            })
+            .collect();
+        let audits: Vec<_> = state
+            .audits
+            .iter()
+            .map(|a| {
+                json!([
+                    a["auditId"],
+                    a["subjectId"],
+                    a["operation"],
+                    a["actor"],
+                    a["occurredAt"]
+                ])
+            })
+            .collect();
+        let events: Vec<_> = state
+            .events
+            .iter()
+            .map(|e| {
+                json!([
+                    e["eventId"],
+                    e["workerId"],
+                    e["submissionHash"],
+                    e["timestamp"],
+                    e["controllerLeaseVersion"],
+                    e["state"],
+                    e["resolvedAt"],
+                    e.get("resolvedBy").is_some(),
+                    e["resolvedBy"]
+                ])
+            })
+            .collect();
+        json!({"subjects":subjects,"audits":audits,"events":events,"handoffs":state.handoffs})
+    }
+
+    #[test]
+    fn activity_mode_keeps_every_projected_field_and_drops_the_rest() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store/ts/orchestration");
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("orchestration");
+        std::fs::create_dir_all(&journal).unwrap();
+        std::fs::copy(
+            fixture.join("worker-coordination-v1.jsonl"),
+            journal.join("worker-coordination-v1.jsonl"),
+        )
+        .unwrap();
+        let store = WorkerCoordinationStore::new(dir.path());
+        let full = store.replay_copy().unwrap();
+        let slim = store.replay_mode(Mode::Activity).unwrap();
+        assert!(!full.audits.is_empty() && !full.events.is_empty() && !full.handoffs.is_empty());
+        assert_eq!(projected(&full), projected(&slim));
+        assert!(
+            slim.receipts.is_empty() && slim.checkpoints.is_empty() && slim.liveness.is_empty()
+        );
+        assert!(!full.receipts.is_empty());
+    }
 }

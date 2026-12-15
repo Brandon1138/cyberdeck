@@ -43,22 +43,24 @@ impl Service {
             };
             // P2-MERGE(p2-orch): hold canonical binding authority across lookup,
             // Strigoi admission and the complete mutation before releasing the permit.
-            let selected =
-                self.writer
-                    .locked(&self.shared.ctx.state_dir, &self.shared, |journal| {
-                        let first_reply = self.decide(&first, journal, &mut local);
-                        for _ in 1..MAX_BATCH {
-                            if self.queue.lock().is_empty() || !journal.can_continue() {
-                                break;
-                            }
-                            let Some(next) = self.queue.lock().pop_front() else {
-                                break;
-                            };
-                            let reply = self.decide(&next, journal, &mut local);
-                            let _ = next.reply.send(reply);
+            let selected = self.shared.coordination.locked(
+                &self.shared.ctx.state_dir,
+                &self.shared,
+                |journal| {
+                    let first_reply = self.decide(&first, journal, &mut local);
+                    for _ in 1..MAX_BATCH {
+                        if self.queue.lock().is_empty() || !journal.can_continue() {
+                            break;
                         }
-                        Ok(first_reply)
-                    });
+                        let Some(next) = self.queue.lock().pop_front() else {
+                            break;
+                        };
+                        let reply = self.decide(&next, journal, &mut local);
+                        let _ = next.reply.send(reply);
+                    }
+                    Ok(first_reply)
+                },
+            );
             let reply = selected.unwrap_or_else(|e| Err(journal_error(e)));
             let _ = first.reply.send(reply);
         }
