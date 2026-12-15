@@ -1,0 +1,8 @@
+{
+  "phase": 2,
+  "seed": "reserved",
+  "requests": [
+    {"method":"strigoi.resume","params":{"mutationId":"parity-resume"},"expect":{"state.desired":"enabled","state.transition.phase":"launching"}},
+    {"method":"strigoi.inspect","params":{},"waitForHold":true,"expect":{"state.hold.code":"launch-ownership-unresolved"}}
+  ]
+}

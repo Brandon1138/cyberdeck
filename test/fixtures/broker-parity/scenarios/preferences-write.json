@@ -1,0 +1,11 @@
+{
+  "phase": 2,
+  "seed": "small",
+  "crash": true,
+  "requests": [
+    {"method":"fleet.nvimLayout.set","params":{"enabled":true},"expect":{"saved":true}},
+    {"method":"fleet.nvimLayout","params":{},"expect":{"":true}},
+    {"method":"fleet.nvimLayout.set","params":{"enabled":1},"error":"INVALID_REQUEST"},
+    {"method":"fleet.nvimLayout","params":{},"expect":{"":true}}
+  ]
+}

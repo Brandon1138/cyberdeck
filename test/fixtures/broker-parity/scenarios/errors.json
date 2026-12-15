@@ -1,0 +1,17 @@
+{
+  "phase": 1,
+  "seed": "small",
+  "requests": [
+    {"method":"broker.noSuchMethod","params":{},"error":"METHOD_NOT_FOUND"},
+    {"method":"toString","params":{},"error":"METHOD_NOT_FOUND"},
+    {"method":"thread.read","params":{"sessionId":"bad","limit":0},"error":"INVALID_REQUEST"},
+    {"method":"session.snapshot","params":{"sessionId":"00000000-0000-4000-8000-000000000002","extra":1},"error":"INVALID_REQUEST"},
+    {"method":"thread.read","params":{"sessionId":"00000000-0000-4000-8000-0000000181cd"},"error":"SESSION_NOT_FOUND"},
+    {"method":"session.launchRecord","params":{"sessionId":"00000000-0000-4000-8000-0000000181cd"},"error":"SESSION_NOT_FOUND"},
+    {"method":"agent.thread.list","params":{"actorSessionId":"00000000-0000-4000-8000-0000000181cd"},"error":"ACTOR_NOT_AUTHORIZED"},
+    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-0000000181cd"},"error":"ACTOR_NOT_AUTHORIZED"},
+    {"method":"agent.worker.events","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","limit":51},"error":"INVALID_REQUEST"},
+    {"method":"local.worker.v1.snapshot","params":{"schemaVersion":2},"error":"INVALID_REQUEST"},
+    {"method":"broker.status","params":{},"concurrency":4}
+  ]
+}

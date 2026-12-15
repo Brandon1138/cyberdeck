@@ -1,0 +1,1 @@
+{"key":"fleet","kind":"primary","sessionId":"10000000-0000-4000-8000-000000000002","provider":"codex","cwd":"/work","sandbox":"read-only","scope":{"kind":"fleet"},"grant":{"subjectSessionId":"10000000-0000-4000-8000-000000000002","capabilities":["thread.read"],"scope":{"kind":"fleet"}},"createdAt":"2026-12-15T01:02:03.456Z","updatedAt":"2026-12-15T01:02:03.456Z"}

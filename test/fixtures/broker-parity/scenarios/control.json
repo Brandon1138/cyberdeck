@@ -1,0 +1,15 @@
+{
+  "phase": 1,
+  "seed": "small",
+  "requests": [
+    {"method":"job.list","params":{}},
+    {"method":"job.get","params":{"jobId":"00000000-0000-4000-8000-0000000181cd"},"error":"JOB_NOT_FOUND"},
+    {"method":"job.reportBacks","params":{}},
+    {"method":"control.queue","params":{}},
+    {"method":"control.budget","params":{}},
+    {"method":"control.reconciliation","params":{}},
+    {"method":"strigoi.inspect","params":{}},
+    {"method":"strigoi.legacyRetirementInspect","params":{},"error":"STRIGOI_LEGACY_TARGET_REQUIRED"},
+    {"method":"agent.strigoi.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","packet":{"artifactId":"missing","sha256":"0000000000000000000000000000000000000000000000000000000000000000","coverageId":"unknown"}},"error":"STRIGOI_STALE_INCARNATION"}
+  ]
+}

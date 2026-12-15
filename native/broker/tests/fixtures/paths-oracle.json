@@ -1,0 +1,305 @@
+[
+  {
+    "input": {
+      "platform": "darwin",
+      "homeDirectory": "/Users/operator",
+      "environment": {
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "TMPDIR": "/other/tmp",
+        "XDG_STATE_HOME": "/state"
+      },
+      "uid": 501
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-501.sock",
+      "appStateDirectory": "/Users/operator/Library/Application Support/Cyberdeck",
+      "brokerConfigPath": "/Users/operator/Library/Application Support/Cyberdeck/config.json",
+      "brokerLogPath": "/Users/operator/Library/Application Support/Cyberdeck/broker.log",
+      "brokerLockPath": "/Users/operator/Library/Application Support/Cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/Users/operator/Library/Application Support/Cyberdeck/events.jsonl",
+      "activityDirectory": "/Users/operator/Library/Application Support/Cyberdeck/activity",
+      "nativeCursorsDirectory": "/Users/operator/Library/Application Support/Cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/Users/operator/Library/Application Support/Cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/Users/operator/Library/Application Support/Cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "darwin",
+      "homeDirectory": "/Users/./operator//../other/",
+      "environment": {}
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-user.sock",
+      "appStateDirectory": "/Users/other/Library/Application Support/Cyberdeck",
+      "brokerConfigPath": "/Users/other/Library/Application Support/Cyberdeck/config.json",
+      "brokerLogPath": "/Users/other/Library/Application Support/Cyberdeck/broker.log",
+      "brokerLockPath": "/Users/other/Library/Application Support/Cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/Users/other/Library/Application Support/Cyberdeck/events.jsonl",
+      "activityDirectory": "/Users/other/Library/Application Support/Cyberdeck/activity",
+      "nativeCursorsDirectory": "/Users/other/Library/Application Support/Cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/Users/other/Library/Application Support/Cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/Users/other/Library/Application Support/Cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "TMPDIR": "/other/tmp"
+      },
+      "uid": 1000
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-1000.sock",
+      "appStateDirectory": "/home/operator/.local/state/cyberdeck",
+      "brokerConfigPath": "/home/operator/.local/state/cyberdeck/config.json",
+      "brokerLogPath": "/home/operator/.local/state/cyberdeck/broker.log",
+      "brokerLockPath": "/home/operator/.local/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/home/operator/.local/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/home/operator/.local/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/home/operator/.local/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/home/operator/.local/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/home/operator/.local/state/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "/private/state"
+      },
+      "uid": 0
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-0.sock",
+      "appStateDirectory": "/private/state/cyberdeck",
+      "brokerConfigPath": "/private/state/cyberdeck/config.json",
+      "brokerLogPath": "/private/state/cyberdeck/broker.log",
+      "brokerLockPath": "/private/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/private/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/private/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/private/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/private/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/private/state/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "/private/state/"
+      },
+      "uid": 0
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-0.sock",
+      "appStateDirectory": "/private/state/cyberdeck",
+      "brokerConfigPath": "/private/state/cyberdeck/config.json",
+      "brokerLogPath": "/private/state/cyberdeck/broker.log",
+      "brokerLockPath": "/private/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/private/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/private/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/private/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/private/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/private/state/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "/state with spaces"
+      },
+      "uid": 0
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-0.sock",
+      "appStateDirectory": "/state with spaces/cyberdeck",
+      "brokerConfigPath": "/state with spaces/cyberdeck/config.json",
+      "brokerLogPath": "/state with spaces/cyberdeck/broker.log",
+      "brokerLockPath": "/state with spaces/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/state with spaces/cyberdeck/events.jsonl",
+      "activityDirectory": "/state with spaces/cyberdeck/activity",
+      "nativeCursorsDirectory": "/state with spaces/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/state with spaces/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/state with spaces/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "/"
+      },
+      "uid": 0
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-0.sock",
+      "appStateDirectory": "/cyberdeck",
+      "brokerConfigPath": "/cyberdeck/config.json",
+      "brokerLogPath": "/cyberdeck/broker.log",
+      "brokerLockPath": "/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/cyberdeck/events.jsonl",
+      "activityDirectory": "/cyberdeck/activity",
+      "nativeCursorsDirectory": "/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "/private/state/../other"
+      },
+      "uid": 0
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-0.sock",
+      "appStateDirectory": "/private/other/cyberdeck",
+      "brokerConfigPath": "/private/other/cyberdeck/config.json",
+      "brokerLogPath": "/private/other/cyberdeck/broker.log",
+      "brokerLockPath": "/private/other/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/private/other/cyberdeck/events.jsonl",
+      "activityDirectory": "/private/other/cyberdeck/activity",
+      "nativeCursorsDirectory": "/private/other/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/private/other/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/private/other/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "//a/../../b/./c"
+      },
+      "uid": 0
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-0.sock",
+      "appStateDirectory": "/b/c/cyberdeck",
+      "brokerConfigPath": "/b/c/cyberdeck/config.json",
+      "brokerLogPath": "/b/c/cyberdeck/broker.log",
+      "brokerLockPath": "/b/c/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/b/c/cyberdeck/events.jsonl",
+      "activityDirectory": "/b/c/cyberdeck/activity",
+      "nativeCursorsDirectory": "/b/c/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/b/c/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/b/c/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": ""
+      }
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-user.sock",
+      "appStateDirectory": "/home/operator/.local/state/cyberdeck",
+      "brokerConfigPath": "/home/operator/.local/state/cyberdeck/config.json",
+      "brokerLogPath": "/home/operator/.local/state/cyberdeck/broker.log",
+      "brokerLockPath": "/home/operator/.local/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/home/operator/.local/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/home/operator/.local/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/home/operator/.local/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/home/operator/.local/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/home/operator/.local/state/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "relative/state"
+      }
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-user.sock",
+      "appStateDirectory": "/home/operator/.local/state/cyberdeck",
+      "brokerConfigPath": "/home/operator/.local/state/cyberdeck/config.json",
+      "brokerLogPath": "/home/operator/.local/state/cyberdeck/broker.log",
+      "brokerLockPath": "/home/operator/.local/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/home/operator/.local/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/home/operator/.local/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/home/operator/.local/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/home/operator/.local/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/home/operator/.local/state/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "~/state"
+      }
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-user.sock",
+      "appStateDirectory": "/home/operator/.local/state/cyberdeck",
+      "brokerConfigPath": "/home/operator/.local/state/cyberdeck/config.json",
+      "brokerLogPath": "/home/operator/.local/state/cyberdeck/broker.log",
+      "brokerLockPath": "/home/operator/.local/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/home/operator/.local/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/home/operator/.local/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/home/operator/.local/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/home/operator/.local/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/home/operator/.local/state/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "../state"
+      }
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-user.sock",
+      "appStateDirectory": "/home/operator/.local/state/cyberdeck",
+      "brokerConfigPath": "/home/operator/.local/state/cyberdeck/config.json",
+      "brokerLogPath": "/home/operator/.local/state/cyberdeck/broker.log",
+      "brokerLockPath": "/home/operator/.local/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/home/operator/.local/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/home/operator/.local/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/home/operator/.local/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/home/operator/.local/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/home/operator/.local/state/cyberdeck/containers"
+    }
+  },
+  {
+    "input": {
+      "platform": "linux",
+      "homeDirectory": "/home/operator",
+      "environment": {
+        "XDG_STATE_HOME": "C:\\state"
+      }
+    },
+    "expected": {
+      "brokerSocketPath": "/tmp/cyberdeck-user.sock",
+      "appStateDirectory": "/home/operator/.local/state/cyberdeck",
+      "brokerConfigPath": "/home/operator/.local/state/cyberdeck/config.json",
+      "brokerLogPath": "/home/operator/.local/state/cyberdeck/broker.log",
+      "brokerLockPath": "/home/operator/.local/state/cyberdeck/broker.lock.sqlite",
+      "eventsPath": "/home/operator/.local/state/cyberdeck/events.jsonl",
+      "activityDirectory": "/home/operator/.local/state/cyberdeck/activity",
+      "nativeCursorsDirectory": "/home/operator/.local/state/cyberdeck/activity/native-cursors",
+      "telemetryBudgetPath": "/home/operator/.local/state/cyberdeck/activity/telemetry-budget.json",
+      "containersDirectory": "/home/operator/.local/state/cyberdeck/containers"
+    }
+  }
+]

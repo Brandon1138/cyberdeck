@@ -1,0 +1,14 @@
+{
+  "phase": 1,
+  "seed": "small",
+  "requests": [
+    {"method":"broker.status","params":{}},
+    {"method":"session.list","params":{}},
+    {"method":"thread.list","params":{}},
+    {"method":"session.launchRecord","params":{"sessionId":"00000000-0000-4000-8000-000000000002"}},
+    {"method":"session.snapshot","params":{"sessionId":"00000000-0000-4000-8000-000000000002"}},
+    {"method":"thread.read","params":{"sessionId":"00000000-0000-4000-8000-000000000002","limit":1}},
+    {"method":"thread.read","params":{"sessionId":"00000000-0000-4000-8000-000000000002","afterCursor":1}},
+    {"method":"thread.changes","params":{"afterCursor":1,"limit":2}}
+  ]
+}

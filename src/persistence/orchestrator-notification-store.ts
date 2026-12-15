@@ -114,7 +114,7 @@ export class OrchestratorNotificationStore {
       }
       this.state = states;
       this.recordIds = new Set(log.records.map((record) => record.recordId));
-      this.crashTailBytes = log.hasCrashTail ? log.completeBytes : undefined;
+      this.crashTailBytes = log.hasCrashTail ? log.committedBytes : undefined;
       this.loaded = true;
     });
   }

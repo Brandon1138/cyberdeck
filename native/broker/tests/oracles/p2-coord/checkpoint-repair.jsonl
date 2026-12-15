@@ -1,0 +1,2 @@
+{"schemaVersion":1,"recordType":"worker-coordination.transaction","transactionId":"10000000-0000-4000-8000-000000000001","persistedAt":"2026-12-15T00:00:00.000Z","subjects":[],"events":[],"checkpoints":[],"audits":[],"liveness":[],"handoffs":[],"receipts":[]}
+{"schemaVersion":1,"recordType":"worker-coordination.transaction","transactionId":"10000000-0000-4000-8000-000000000002","persistedAt":"2026-12-15T00:00:00.000Z","subjects":[],"events":[],"checkpoints":[],"audits":[],"liveness":[],"handoffs":[],"receipts":[]}

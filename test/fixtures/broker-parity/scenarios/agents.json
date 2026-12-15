@@ -1,0 +1,22 @@
+{
+  "phase": 1,
+  "seed": "small",
+  "requests": [
+    {"method":"agent.actor.describe","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}},
+    {"method":"agent.actor.describe","params":{"actorSessionId":"00000000-0000-4000-8000-000000000002"}},
+    {"method":"agent.actor.describe","params":{"actorSessionId":"00000000-0000-4000-8000-0000000181cd"}},
+    {"method":"agent.thread.list","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","limit":2}},
+    {"method":"agent.thread.list","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","view":"full","cursor":2,"limit":1}},
+    {"method":"agent.thread.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","sessionId":"00000000-0000-4000-8000-000000000002","limit":1}},
+    {"method":"agent.thread.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","sessionId":"00000000-0000-4000-8000-000000000002","afterCursor":1}},
+    {"method":"agent.instruction.list","params":{"targetSessionId":"00000000-0000-4000-8000-000000000002"}},
+    {"method":"agent.workflow.list","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}},
+    {"method":"agent.workflow.changes","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","runId":"00000000-0000-4000-8000-000000000002"},"error":"WORKFLOW_NOT_FOUND"},
+    {"method":"agent.orchestrator.inspect","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","targetSessionId":"00000000-0000-4000-8000-000000000001"},"error":"ACTOR_NOT_ACTIVE"},
+    {"method":"agent.scout.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","sessionId":"00000000-0000-4000-8000-000000000002","artifact":"card"},"error":"INVALID_WORKER_PROFILE"},
+    {"method":"orchestrator.peerCreate","params":{"cwd":"/fixture/project"}},
+    {"method":"orchestrator.fableWorkers","params":{"cwd":"/fixture/project"}},
+    {"method":"orchestrator.cavemanWorkers","params":{}},
+    {"method":"orchestrator.get","params":{"cwd":"/fixture/project","scope":"workspace"}}
+  ]
+}

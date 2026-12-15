@@ -1,0 +1,16 @@
+{
+  "phase": 2,
+  "seed": "jobs",
+  "requests": [
+    {"method":"job.report","params":{"report":{"schemaVersion":1,"jobId":"00000000-0000-4000-8000-000000000063","correlationId":"00000000-0000-4000-800d-000000000002","reportedAt":"2026-12-12T00:00:01.000Z","result":{"outcome":"completed","summary":"Recovered report","artifacts":[]}}},"expect":{"status":"unknown-job"}},
+    {"method":"job.report","params":{},"error":"INVALID_REQUEST"},
+    {"method":"job.report","params":{"report":{"schemaVersion":1,"jobId":"00000000-0000-4000-800d-000000000001","correlationId":"00000000-0000-4000-800d-000000000002","reportedAt":"2026-12-12T00:00:01.000Z","result":{"outcome":"completed","summary":"Recovered report","artifacts":[]}}},"expect":{"status":"settled"}},
+    {"method":"job.get","params":{"jobId":"00000000-0000-4000-800d-000000000001"},"expect":{"record.lifecycle.status":"settled"}},
+    {"method":"job.report","params":{"report":{"schemaVersion":1,"jobId":"00000000-0000-4000-800d-000000000001","correlationId":"00000000-0000-4000-800d-000000000002","reportedAt":"2026-12-12T00:00:01.000Z","result":{"outcome":"completed","summary":"Recovered report","artifacts":[]}}},"expect":{"status":"already-settled"}},
+    {"method":"job.reportBacks","params":{},"expect":{"0.state":"pending"}},
+    {"method":"job.acknowledgeReport","params":{"jobId":"00000000-0000-4000-800d-000000000001"},"expect":{"state":"delivered"}},
+    {"method":"job.reportBacks","params":{},"expect":{"0.state":"delivered"}},
+    {"method":"job.acknowledgeReport","params":{"jobId":"00000000-0000-4000-8000-000000000063"},"error":"JOB_NOT_FOUND"},
+    {"method":"job.list","params":{}}
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "phase": 2,
+  "seed": "small",
+  "requests": [
+    {"method":"orchestrator.fableWorkers","params":{"cwd":"/fixture/project","scope":"fleet","enabled":true},"expect":{"configured":true,"enabled":true}},
+    {"method":"agent.actor.describe","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"},"expect":{"capabilities.8":"worker.start.fable"}},
+    {"method":"orchestrator.fableWorkers","params":{"cwd":"/fixture/project","scope":"fleet"},"expect":{"enabled":true}},
+    {"method":"orchestrator.fableWorkers","params":{"cwd":"/fixture/project","scope":"workspace","enabled":true},"error":"ORCHESTRATOR_NOT_CONFIGURED"},
+    {"method":"fleet.orchestratorOwnership","params":{}}
+  ]
+}

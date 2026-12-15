@@ -1,0 +1,1 @@
+{"id":"20000000-0000-4000-8000-000000000006","cursor":1,"sessionId":"10000000-0000-4000-8000-000000000001","occurredAt":"2026-12-15T01:02:03.456Z","kind":"turn","source":"provider","text":"done","data":{"turnNumber":1,"semanticTurnId":"codex:t1","transport":"provider-native","providerOccurredAt":"2026-12-15T01:02:03.456Z"}}

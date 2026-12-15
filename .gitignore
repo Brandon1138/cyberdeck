@@ -13,3 +13,4 @@ nvim.log
 
 native/core/target/
 native/bin/
+native/target/
