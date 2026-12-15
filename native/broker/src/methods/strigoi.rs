@@ -87,10 +87,7 @@ fn internal(message: impl ToString) -> RpcError {
     RpcError::new("INTERNAL_ERROR", message.to_string())
 }
 fn store_error(e: StoreError) -> RpcError {
-    match e.code() {
-        "NATIVE_SOURCE_MISSING" | "STORE_CORRUPT" | "JOURNAL_CHANGED" => internal(e),
-        _ => RpcError::new(e.code(), e.to_string()),
-    }
+    RpcError::new(crate::store::strigoi::rpc_code(&e), e.to_string())
 }
 fn array(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
@@ -137,6 +134,7 @@ impl Control {
         let catalog = shared.clone();
         let store = StrigoiStore::with_environment(&shared.ctx.state_dir, env.clone())
             .on_pins_changed(move || catalog.invalidate(Cache::Catalog));
+        store.attach_relevance(&shared);
         Self {
             shared,
             store,

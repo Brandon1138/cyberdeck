@@ -15,6 +15,7 @@ type SyncHook = Box<dyn Fn() -> Result<()> + Send>;
 
 #[derive(Default)]
 pub(crate) struct Publication {
+    ownership: Mutex<Option<Ownership>>,
     pub(super) pending: Mutex<Option<Uncertain>>,
     #[cfg(test)]
     pub(crate) selections: std::sync::atomic::AtomicUsize,
@@ -138,5 +139,106 @@ impl Publication {
             files::with_journal_exclusivity(&path, || self.recover(shared, &path, &mut pending))?;
         }
         Ok(pending)
+    }
+}
+
+// A projection of the validated writer snapshot, retained even when the
+// startup writer drops. Like TS, include creators and expired controllers.
+// Writers take this out under pending and publish only after a successful
+// selection/append. Uncertain writes and external edits force a disk lookup.
+#[derive(Default)]
+pub(super) struct Ownership {
+    version: Option<Version>,
+    sessions:
+        std::collections::HashMap<String, std::collections::HashMap<String, [Option<String>; 2]>>,
+}
+impl Ownership {
+    fn insert(&mut self, subject: &serde_json::Value) {
+        let Some(id) = subject["resources"]["sessionId"].as_str() else {
+            return;
+        };
+        let Some(key) = subject["subjectId"].as_str() else {
+            return;
+        };
+        let controllers = [
+            &subject["origin"]["creatorControllerId"],
+            &subject["lease"]["controller"]["controllerId"],
+        ]
+        .map(|v| v.as_str().map(str::to_owned));
+        self.sessions
+            .entry(id.to_owned())
+            .or_default()
+            .insert(key.to_owned(), controllers);
+    }
+
+    pub(super) fn update(&mut self, before: &super::State, changes: &[serde_json::Value]) {
+        for subject in changes {
+            let Some(key) = subject["subjectId"].as_str() else {
+                continue;
+            };
+            if let Some(old) = before.subjects.get(key)
+                && let Some(id) = old["resources"]["sessionId"].as_str()
+                && let Some(entries) = self.sessions.get_mut(id)
+            {
+                entries.remove(key);
+                if entries.is_empty() {
+                    self.sessions.remove(id);
+                }
+            }
+        }
+        // A transaction may contain more than one revision of a subject.
+        // Match the writer's last-wins projection.
+        let mut seen = std::collections::HashSet::new();
+        for subject in changes.iter().rev() {
+            if seen.insert(subject["subjectId"].as_str()) {
+                self.insert(subject);
+            }
+        }
+    }
+}
+
+impl Publication {
+    pub(super) fn take_ownership(&self, stamp: Option<Version>, state: &super::State) -> Ownership {
+        self.ownership
+            .lock()
+            .take()
+            .filter(|o| o.version == stamp)
+            .unwrap_or_else(|| {
+                let mut ownership = Ownership::default();
+                for subject in state.subjects.values() {
+                    ownership.insert(subject);
+                }
+                ownership
+            })
+    }
+
+    pub(super) fn publish_ownership(&self, mut index: Ownership, stamp: Option<Version>) {
+        index.version = stamp;
+        *self.ownership.lock() = Some(index);
+    }
+
+    pub(crate) fn evidence_ownership(
+        &self,
+        shared: &Shared,
+        ids: &[String],
+        controller: &str,
+    ) -> Option<bool> {
+        let pending = self.pending.lock();
+        if pending.is_some() {
+            return None;
+        }
+        let index = self.ownership.lock();
+        let ownership = index.as_ref()?;
+        if version(&path(shared)).ok()? != ownership.version {
+            return None;
+        }
+        Some(ids.iter().any(|id| {
+            ownership.sessions.get(id).is_some_and(|subjects| {
+                subjects
+                    .values()
+                    .flatten()
+                    .any(|s| s.as_deref() == Some(controller))
+            })
+        }))
     }
 }

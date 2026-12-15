@@ -1,10 +1,10 @@
 //! Private extension of the phase-1 Zod parser for Strigoi refinements.
 use super::*;
 use crate::jsjson;
+use crate::store::jobs::schema::uuid;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::LazyLock;
-use uuid::{Uuid, Variant};
 
 static SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
     let contract = jsjson::parse(include_str!(
@@ -118,6 +118,13 @@ fn validate(
             return out;
         }
         Value::Array(items) => {
+            if schema["maxItems"]
+                .as_u64()
+                .is_some_and(|max| items.len() as u64 > max)
+            {
+                bounds(schema, items.len() as i64, "array", path, issues);
+                return Value::Null;
+            }
             let mut checked = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 path.push(json!(i));
@@ -141,14 +148,7 @@ fn validate(
         Value::String(s) => {
             if let Some(pattern) = schema["pattern"].as_str() {
                 if schema["format"] == "uuid" {
-                    let valid = s.len() == 36
-                        && Uuid::parse_str(s).is_ok_and(|id| {
-                            id.is_nil()
-                                || s == "ffffffff-ffff-ffff-ffff-ffffffffffff"
-                                || (id.get_variant() == Variant::RFC4122
-                                    && (1..=8).contains(&id.get_version_num()))
-                        });
-                    if !valid {
+                    if !uuid(s) {
                         issues.push(json!({"origin":"string","code":"invalid_format","format":"uuid","pattern":format!("/{pattern}/"),"path":path,"message":"Invalid UUID"}))
                     }
                 } else if s.len() != 64

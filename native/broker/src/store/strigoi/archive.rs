@@ -34,9 +34,9 @@ pub(super) fn source(s: &Value) -> Result<Value> {
             && digest_string(&s["sha256"])
             && digest_string(&s["coverageSourceId"])
             && strict(copy, 2)
-            && wire::uuid(string(copy, "artifactId")?)
+            && valid_uuid(string(copy, "artifactId")?)
             && digest_string(&copy["sha256"])
-            && ids.iter().all(|id| id.as_str().is_some_and(wire::uuid))
+            && ids.iter().all(|id| id.as_str().is_some_and(valid_uuid))
             && s.get("text").is_none(),
     )?;
     Ok(
@@ -157,7 +157,7 @@ impl Archive {
     }
     fn load<T>(&mut self, select: impl Fn(&Index) -> T) -> Result<Loaded<T>> {
         let base = self.base.read_selected(|i| i.as_ref().map(&select))?;
-        let optional = |name: &str| files::optional(std::fs::read(self.dir.join(name)));
+        let optional = |name: &str| errors::optional(&self.dir.join(name));
         let marker = optional("sources.json.initialized")?;
         if base.is_some() != marker.is_some() {
             return Err(missing());
@@ -300,6 +300,21 @@ impl StrigoiStore {
             Ok(rows)
         })
     }
+    pub(super) fn has_source_pin(&self, ids: &[String]) -> Result<bool> {
+        self.with_authority(|| {
+            let safety = self.evidence_safety()?;
+            let loaded = self
+                .archive
+                .lock()
+                .load(|index| ids.iter().any(|id| index.pins.contains(id)))?;
+            Ok(loaded.base == Some(true)
+                || loaded.increment
+                || list(&safety, "retainedSessionIds")
+                    .iter()
+                    .any(|id| ids.iter().any(|s| id == s)))
+        })
+    }
+
     pub fn source_pins(&self) -> Result<IndexSet<String>> {
         self.with_authority(|| {
             let mut ids: IndexSet<_> = list(&self.evidence_safety()?, "retainedSessionIds")

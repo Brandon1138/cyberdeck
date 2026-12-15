@@ -1,4 +1,4 @@
-//! Ordered Zod inputs for immutable artifacts, workflow and attention evidence.
+//! Ordered Zod inputs for packets, adoption and attention evidence.
 //! R2's wire::normalize is private. Keep this subset local until integration.
 use super::*;
 static RECORDS: LazyLock<Value> = LazyLock::new(|| {
@@ -16,15 +16,12 @@ pub(super) fn parse(name: &str, v: &Value) -> Result<Value> {
     } else {
         &RECORDS[name]
     };
-    normalize(schema, v, "", name)
-        .ok_or_else(|| diagnostic("STORE_CORRUPT", format!("Invalid {name} record")))
+    normalize(schema, v, "")
+        .ok_or_else(|| diagnostic("INTERNAL_ERROR", format!("Invalid {name} record")))
 }
-fn normalize(s: &Value, v: &Value, key: &str, name: &str) -> Option<Value> {
+fn normalize(s: &Value, v: &Value, key: &str) -> Option<Value> {
     if let Some(alts) = s.get("anyOf").or_else(|| s.get("oneOf")) {
-        return alts
-            .as_array()?
-            .iter()
-            .find_map(|a| normalize(a, v, key, name));
+        return alts.as_array()?.iter().find_map(|a| normalize(a, v, key));
     }
     if s.get("const").is_some_and(|c| c != v)
         || s.get("enum").is_some_and(|_| !list(s, "enum").contains(v))
@@ -41,7 +38,7 @@ fn normalize(s: &Value, v: &Value, key: &str, name: &str) -> Option<Value> {
             let mut out = json!({});
             for (k, field) in props {
                 if let Some(child) = v.get(k).or_else(|| field.get("default")) {
-                    out[k] = normalize(field, child, k, name)?
+                    out[k] = normalize(field, child, k)?
                 } else if list(s, "required").iter().any(|f| f == k) {
                     return None;
                 }
@@ -57,30 +54,21 @@ fn normalize(s: &Value, v: &Value, key: &str, name: &str) -> Option<Value> {
             }
             Some(Value::Array(
                 a.iter()
-                    .map(|x| normalize(&s["items"], x, key, name))
+                    .map(|x| normalize(&s["items"], x, key))
                     .collect::<Option<_>>()?,
             ))
         }
         "string" => {
             let mut text = v.as_str()?;
-            if matches!(key, "objective" | "nextAction" | "cancelReason")
-                || (matches!(name, "run" | "message") && matches!(key, "name" | "text"))
-            {
+            if matches!(key, "objective" | "nextAction" | "cancelReason") {
                 text = wire::trim(text)
             }
-            let len = jsjson::utf16_len(text) as u64;
+            let len = wire::zod_len(text) as u64;
             if len < number(s, "minLength")
                 || s["maxLength"].as_u64().is_some_and(|m| len > m)
                 || (key == "path" && !text.starts_with('/'))
-                || (s["format"] == "uuid" && !wire::uuid(text))
-                || (s["format"] == "date-time"
-                    && (!text.ends_with('Z')
-                        || text.len() < 20
-                        || time::OffsetDateTime::parse(
-                            text,
-                            &time::format_description::well_known::Rfc3339,
-                        )
-                        .is_err()))
+                || (s["format"] == "uuid" && !valid_uuid(text))
+                || (s["format"] == "date-time" && !super::super::jobs::schema::datetime(text))
                 || (s["pattern"] == "^[a-f0-9]{64}$" && !archive::digest_string(v))
             {
                 return None;

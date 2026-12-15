@@ -1,8 +1,5 @@
-use super::super::{
-    InstructionStore, SessionStore, ThreadTranscriptStore, WorkerCoordinationStore,
-};
+use super::super::workflows::WorkflowStore;
 use super::*;
-use indexmap::IndexMap;
 use std::fs;
 
 pub fn instruction_session_ids(r: &Value) -> Vec<String> {
@@ -136,37 +133,29 @@ pub(super) fn attention(root: &Path) -> Result<Vec<Value>> {
     }
     Ok(rows)
 }
-fn workflow(root: &Path, name: &str) -> Result<Vec<Value>> {
-    let path = root.join(format!("orchestration/workflow-{name}s.jsonl"));
-    let mut rows = Vec::new();
-    super::super::complete_jsonl_lines(&path, |line, _| {
-        if !wire::trim(line).is_empty() {
-            rows.push(schema::parse(name, &*jsjson::document(line)?)?)
-        }
-        Ok(())
-    })?;
-    Ok(rows)
-}
-
 impl StrigoiStore {
     pub fn relevant(&self, ids: &[String], controller: Option<&str>) -> Result<bool> {
+        self.relevance(ids, controller, true)
+    }
+    pub(super) fn relevance(
+        &self,
+        ids: &[String],
+        controller: Option<&str>,
+        live: bool,
+    ) -> Result<bool> {
         let residents = self.pins()?;
         if residents.is_empty() {
             return Ok(false);
         }
-        let archived = self.source_pins()?;
-        if ids
-            .iter()
-            .any(|id| residents.contains(id) || archived.contains(id))
-        {
+        let archived = self.has_source_pin(ids)?;
+        if archived || ids.iter().any(|id| residents.contains(id)) {
             return Ok(true);
         }
         if self.read()?.get("activeBinding").is_none() {
             return Ok(false);
         }
         let controller = controller.ok_or_else(|| plain("AUTHORITY_UNAVAILABLE"))?;
-        WorkerCoordinationStore::new(&self.root)
-            .has_evidence_ownership(&ids.iter().cloned().collect(), controller)
+        self.ownership(ids, controller, live)
     }
     /// P2-MERGE(p2-notify): reserve actor, target, sender and continuation
     /// IDs before appending an instruction, or actor and targets for attention.
@@ -214,10 +203,8 @@ impl StrigoiStore {
         )
     }
     fn capture_workflows(&self, ids: &mut HashSet<String>) -> Result<()> {
-        let mut runs = IndexMap::new();
-        for run in workflow(&self.root, "run")? {
-            runs.insert(string(&run, "id")?.to_owned(), run);
-        }
+        let workflows = WorkflowStore::new(&self.root, Default::default());
+        let runs = workflows.runs()?;
         for (id, run) in runs {
             let session_ids: Vec<_> = std::iter::once(&run["ownerSessionId"])
                 .chain(list(&run, "participantSessionIds"))
@@ -229,18 +216,16 @@ impl StrigoiStore {
             }
             ids.extend(session_ids.iter().cloned());
             self.capture("workflow", &id, &run, &session_ids)?;
-            for msg in workflow(&self.root, "message")? {
-                if msg["runId"] == id {
-                    self.capture(
-                        "workflow",
-                        string(&msg, "id")?,
-                        &msg,
-                        &[
-                            string(&msg, "fromSessionId")?.into(),
-                            string(&msg, "toSessionId")?.into(),
-                        ],
-                    )?;
-                }
+            for msg in workflows.messages(&id)? {
+                self.capture(
+                    "workflow",
+                    string(&msg, "id")?,
+                    &msg,
+                    &[
+                        string(&msg, "fromSessionId")?.into(),
+                        string(&msg, "toSessionId")?.into(),
+                    ],
+                )?;
             }
         }
         Ok(())
@@ -252,7 +237,9 @@ impl StrigoiStore {
         }
         let mut ids = residents.clone();
         ids.extend(self.source_pins()?);
-        let evidence = WorkerCoordinationStore::new(&self.root)
+        let evidence = self
+            .readers
+            .coordination
             .read_evidence_for(&ids, &residents, controller)?;
         let mut by_subject = HashMap::new();
         for subject in list(&evidence, "subjects") {
@@ -271,7 +258,13 @@ impl StrigoiStore {
             )?;
             by_subject.insert(id, sessions);
         }
-        for r in InstructionStore::new(&self.root).list(None)? {
+        let instructions = self
+            .readers
+            .instructions
+            .lock()
+            .list(None)
+            .map_err(errors::ordinary)?;
+        for r in instructions {
             let sessions = instruction_session_ids(&r);
             if sessions.iter().any(|id| ids.contains(id)) {
                 ids.extend(sessions.iter().cloned());
@@ -306,8 +299,7 @@ impl StrigoiStore {
             self.capture("attention", string(&wait, "epoch")?, &wait, &sessions)?;
         }
         self.capture_workflows(&mut ids)?;
-        let mut transcripts = ThreadTranscriptStore::new(&self.root);
-        for session in SessionStore::new(&self.root).load()? {
+        for session in self.sessions()? {
             let id = string(&session, "id")?;
             if !ids.contains(id) {
                 continue;
@@ -316,7 +308,7 @@ impl StrigoiStore {
             self.capture("artifact", &format!("session:{id}"), &session, &sessions)?;
             let mut cursor = 0;
             loop {
-                let page = jsjson::Document(transcripts.read(id, cursor, 1000)?);
+                let page = jsjson::Document(self.transcript(|t| t.read(id, cursor, 1000))?);
                 for event in list(&page, "events") {
                     let kind = if event["kind"] == "instruction" {
                         "instruction"

@@ -1,10 +1,11 @@
 // Run from the repository root with node --import tsx. No broker, provider or socket.
+import { fixes, mutate } from "./fixes.js";
 import crypto from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import { mock } from "node:test";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, lstat, readlink, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import { OrchestratorAttentionSchema } from "../../../../../src/domain/orchestrator-attention.js";
 import { composeStrigoiEvidence } from "../../../../../src/persistence/strigoi-evidence-runtime.js";
@@ -41,16 +42,17 @@ const active: StrigoiState = { ...configured, activeGeneration: 3, incarnation: 
 const json = JSON.stringify;
 const line = (v: unknown) => json(v) + "\n";
 const sha = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
-type Entry = { mode: number, body?: string, base64?: string };
+type Entry = { mode: number, link?: string, body?: string, base64?: string };
 async function tree(root: string) {
   const result: Record<string,Entry> = {};
   async function walk(prefix: string) {
     for (const name of (await readdir(join(root,prefix))).sort()) {
       const file = join(prefix,name), full = join(root,file);
-      const info = await stat(full);
+      const info = await lstat(full);
       const entry: Entry = { mode: info.mode & 0o777 };
       result[file] = entry;
-      if (info.isDirectory()) await walk(file);
+      if (info.isSymbolicLink()) entry.link=await readlink(full);
+      else if (info.isDirectory()) await walk(file);
       else {
         const bytes = await readFile(full), text = bytes.toString("utf8");
         if (Buffer.from(text).equals(bytes)) entry.body = text.replaceAll(root,"$ROOT");
@@ -128,7 +130,7 @@ async function scenario(name: string, initial?: StrigoiState) {
         event(12,"prompt","human input",{},"human"),
       ].map(line).join(""));
     }
-    if(name==="legacy"){
+    if(name==="legacy"||name.startsWith("legacy_")){
       const write=async(kind:string,value:unknown)=>{
         const content=json(value);
         const artifact=await evidence.artifactStore.write({name:kind+".json",logicalKind:kind,mediaType:"application/json",content});
@@ -194,6 +196,10 @@ async function scenario(name: string, initial?: StrigoiState) {
     const succession=new StrigoiSuccession({...options,lifecycle,continuity,packets,sources,turns:{} as never});
     const control=new StrigoiControl({...options,lifecycle,continuity,succession,
       legacyRetirement:new StrigoiLegacyRetirement(options),delivery:{} as never,validateSelection:async()=>{}});
+    if(fixes.includes(name)){
+      await mutate(root,name,actor,at,uuid);
+      if(name==="ordinals") await transcripts.init();
+    }
     const before=await tree(root), steps:unknown[]=[];
     sequence=100;
     async function run(method:string,params:Record<string,unknown>,unchanged=false) {
@@ -211,16 +217,28 @@ async function scenario(name: string, initial?: StrigoiState) {
         outcome={result:result??null};
       }catch(error){
         const e=error as Error & {code?:string};
-        outcome={error:{code:e instanceof z.ZodError?"INVALID_REQUEST":e.code??"INTERNAL_ERROR",message:e.message}};
+        outcome={error:{code:e instanceof z.ZodError?"INVALID_REQUEST":e.code??"INTERNAL_ERROR",message:e.message.replaceAll(root,"$ROOT")}};
       }
       if(unchanged && old!==json(await tree(root))) throw new Error(method+" wrote unexpected bytes");
       steps.push({method,params,...outcome,...unchanged?{unchanged}:{}});
       return outcome;
     }
-    if(name==="startup"){
+    if(name==="ordinals"){
+      for(let i=0;i<7;i++) await run("observe",{id:String(i)},true);
+    }else if(name.startsWith("legacy_")){
+      const ack=JSON.parse(await readFile(join(import.meta.dirname,"legacy.json"),"utf8")).steps[0].params;
+      await run(acknowledge,ack,name==="legacy_time"||name==="legacy_uuid");
+    }else if(["bad_retained","bad_deleting","bad_binding","safety_directory"].includes(name)){
+      await run("strigoi.suspend",{mutationId:"pause"},true);
+    }else if(name==="bad_catalog"){
+      await run("strigoi.resume",{mutationId:"resume"});
+    }else if(fixes.includes(name)&&!name.endsWith("_startup")){
+      await run(checkpoint,{actorSessionId:actor,mutationId:"probe",prose:"never"});
+    }
+    if(["active_startup","pending_startup","bad_coordination","bad_instruction","instruction_syntax","run_invalid","startup"].includes(name)){
       const quiet=mock.method(console,"error",()=>{});
       try{await run("startup",{})}finally{quiet.mock.restore()}
-      await run("strigoi.resume",{mutationId:"cannot-verify"},true);
+      if(name==="startup")await run("strigoi.resume",{mutationId:"cannot-verify"},true);
     }else if(name==="native"){
       await run(checkpoint,{actorSessionId:actor,mutationId:"cannot-prove",prose:"never published"});
       await run("strigoi.resume",{mutationId:"no-launch"},true);
@@ -338,11 +356,23 @@ async function scenario(name: string, initial?: StrigoiState) {
       await run("strigoi.suspend",{unknown:"key"},true);
       await run("agent.strigoi.renew",{actorSessionId:actor,reason:"ok",mutationId:"x"},true);
       await run(checkpoint,{sources:[{part:-1,copy:{extra:1}}]},true);
+      const oversized={actorSessionId:actor,prose:"test",mutationId:"probe",sources:Array(65).fill(null)};
+      await run(checkpoint,oversized,true);
+      await run(checkpoint,{...oversized,mutationId:""},true);
       await run(acknowledge,{coverageId:"?",account:" ",handledSourceIds:["x","x"],recovery:{version:2}},true);
     }else if(name==="resume"){
       await run("strigoi.resume",{mutationId:"revive"});
     }
     const after=await tree(root);
+    if(name==="bad_coordination"){
+      // The detail includes the absolute path. Re-key the oracle row for its portable root token.
+      const rows=after[records]!.body!.trimEnd().split("\n").map(row=>JSON.parse(row));
+      const last=rows.at(-1);
+      const key=(next:unknown)=>sha(json({expected:last.revision-1,next}));
+      if(key(JSON.parse(json(last.state).replaceAll("$ROOT",root)))!==last.requestHash)throw new Error("hold hash");
+      last.requestHash=key(last.state);
+      after[records]!.body=rows.map(line).join("");
+    }
     await writeFile(join(import.meta.dirname,name+".json"),line({before,steps,after}));
     console.log(name,steps.map((s:any)=>s.error?.code??"ok").join(" "),Object.keys(after).length);
   }finally{await rm(root,{recursive:true,force:true})}
@@ -351,6 +381,7 @@ try{
   await scenario("invalid");
   for(const name of ["desired","cas","torn"])await scenario(name,configured);
   for(const name of ["operator","agent","continuity","legacy","cutover","barriers"])await scenario(name,active);
+  for(const name of fixes)await scenario(name,active);
   await scenario("resume",{...active,desired:"enabled",hold:{code:"retry",detail:"unavailable",sourceIds:[]},
     transition:{id:"episode",expectedIncarnation:1,phase:"launching",reason:"test",attempts:2,recoveryAttempts:2,
       predecessor:{sessionId:actor,generation:3,incarnation:1},nextAttemptAt:at,launchStartedAt:at}});

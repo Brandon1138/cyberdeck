@@ -36,82 +36,9 @@ impl Environment for Fixed {
         format!("10000000-0000-4000-8000-{n:012}")
     }
 }
-type Tree = BTreeMap<String, (u32, Option<Vec<u8>>)>;
-fn expected(root: &Path, entries: &Value) -> Tree {
-    let mut files = Tree::new();
-    for (name, row) in entries.as_object().unwrap() {
-        let bytes = if let Some(body) = row["body"].as_str() {
-            Some(body.replace("$ROOT", root.to_str().unwrap()).into_bytes())
-        } else {
-            row["base64"].as_str().map(|s| STANDARD.decode(s).unwrap())
-        };
-        files.insert(name.clone(), (row["mode"].as_u64().unwrap() as u32, bytes));
-    }
-    files
-}
-fn snapshot(root: &Path) -> Tree {
-    fn walk(root: &Path, path: &Path, files: &mut Tree) {
-        for entry in fs::read_dir(path).unwrap() {
-            let file = entry.unwrap().path();
-            let meta = fs::symlink_metadata(&file).unwrap();
-            assert!(meta.is_dir() || meta.is_file());
-            files.insert(
-                file.strip_prefix(root)
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_owned(),
-                (
-                    meta.permissions().mode() & 0o777,
-                    meta.is_file().then(|| fs::read(&file).unwrap()),
-                ),
-            );
-            if meta.is_dir() {
-                walk(root, &file, files)
-            }
-        }
-    }
-    let mut files = Tree::new();
-    walk(root, root, &mut files);
-    files
-}
-fn compare(actual: &Tree, want: &Tree) {
-    assert_eq!(
-        actual.keys().collect::<Vec<_>>(),
-        want.keys().collect::<Vec<_>>()
-    );
-    for (name, (mode, body)) in want {
-        assert_eq!(actual[name].0, *mode, "mode {name}");
-        let got = &actual[name].1;
-        if got != body {
-            let show =
-                |v: &Option<Vec<u8>>| v.as_ref().map(|b| String::from_utf8_lossy(b).into_owned());
-            panic!(
-                "bytes at {name}\nactual {:?}\nexpected {:?}",
-                show(got),
-                show(body)
-            );
-        }
-    }
-}
-fn fixture(name: &str) -> Value {
-    let body = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/oracles/p2-strigoi/{name}.json")),
-    )
-    .unwrap();
-    jsjson::parse(&body).unwrap()
-}
-fn seed(root: &Path, entries: &Value) {
-    for (name, (mode, body)) in expected(root, entries) {
-        let file = root.join(name);
-        if let Some(bytes) = body {
-            fs::write(&file, bytes).unwrap()
-        } else {
-            fs::create_dir(&file).unwrap()
-        }
-        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-    }
-}
+#[path = "oracles/p2-strigoi/tree.rs"]
+mod tree;
+use tree::*;
 fn strings(v: &Value) -> Vec<String> {
     v.as_array()
         .unwrap()
@@ -156,8 +83,11 @@ fn run(name: &str) {
                 }
             }
             "startup" => {
-                let proof = store.startup_evidence(|_| panic!("no active binding"));
-                assert!(proof.error.is_some() && store.held());
+                let proof = store.startup_evidence(|_| "orchestrator:resident:strigoi".into());
+                assert_eq!(proof.error.is_some(), store.held());
+                if !store.held() {
+                    assert!(proof.protected_session_ids.contains(ACTOR));
+                }
                 json!({"result":proof.skip_destructive_retention})
             }
             "prompt" => {
@@ -171,7 +101,7 @@ fn run(name: &str) {
                 store_outcome(
                     store
                         .turn_prompt(kind, &who, Some(&packet["latestPacket"]), None)
-                        .map(|s| s.replace(root.to_str().unwrap(), "$ROOT").into()),
+                        .map(Value::from),
                 )
             }
             "cas" => store_outcome(store.compare_and_swap(
@@ -203,7 +133,9 @@ fn run(name: &str) {
         };
         assert_eq!(
             jsjson::stringify(&actual).unwrap(),
-            jsjson::stringify(&want).unwrap(),
+            jsjson::stringify(&want)
+                .unwrap()
+                .replace("$ROOT", root.to_str().unwrap()),
             "{name} step {i} {method}"
         );
         if let Some(old) = before {
@@ -239,7 +171,29 @@ oracle!(
     barriers,
     gates,
     observations,
-    native
+    native,
+    legacy_time,
+    legacy_alias,
+    legacy_link,
+    legacy_uuid,
+    run_time,
+    run_leap,
+    run_invalid,
+    bad_retained,
+    bad_deleting,
+    bad_archive,
+    bad_coordination,
+    bad_instruction,
+    instruction_syntax,
+    changed_instruction,
+    bad_binding,
+    bad_catalog,
+    source_directory,
+    safety_directory,
+    source_loop,
+    active_startup,
+    pending_startup,
+    ordinals
 );
 
 #[test]
