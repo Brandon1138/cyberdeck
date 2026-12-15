@@ -65,7 +65,7 @@ impl Startup {
         execution_id::open(root)?;
         runtime(RuntimeStep::Execution);
         let mut methods =
-            MethodRegistry::for_state(&paths, config["maxConcurrentWorkers"].as_u64())?;
+            MethodRegistry::for_state_mode(&paths, config["maxConcurrentWorkers"].as_u64(), true)?;
         runtime(RuntimeStep::SeedFleetProjects);
 
         // WorkerCoordinationRuntime.start first initializes the service. Replay

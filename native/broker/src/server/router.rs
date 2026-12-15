@@ -77,6 +77,16 @@ impl MethodRegistry {
     /// Load the catalog from paths.app_state_directory, pass its active worker
     /// count to broker(), then register the store-backed handlers here.
     pub(crate) fn for_state(paths: &AppPaths, ceiling: Option<u64>) -> Result<Self, BrokerError> {
+        Self::for_state_mode(paths, ceiling, false)
+    }
+
+    /// `writable` registers the Phase 2 write methods. The `--shadow` broker
+    /// never obtains a writer (P2-COMMON: read-only shadow stays reachable).
+    pub(crate) fn for_state_mode(
+        paths: &AppPaths,
+        ceiling: Option<u64>,
+        writable: bool,
+    ) -> Result<Self, BrokerError> {
         let ctx = Arc::new(ReadContext {
             state_dir: paths.app_state_directory.clone(),
         });
@@ -87,9 +97,13 @@ impl MethodRegistry {
         let status = sessions.clone();
         let mut registry = Self::broker(ceiling, move || status.active_workers());
         registry.reads = Some(sessions.shared.clone());
-        crate::methods::orchestrators::register(&mut registry, ctx.clone(), sessions.clone());
+        if writable {
+            crate::methods::orchestrators::register(&mut registry, ctx.clone(), sessions.clone());
+        }
         crate::methods::sessions::register_loaded(&mut registry, sessions);
-        crate::methods::control::register(&mut registry, ctx.clone());
+        if writable {
+            crate::methods::control::register(&mut registry, ctx.clone());
+        }
         crate::methods::agents::register(&mut registry, ctx);
         Ok(registry)
     }
