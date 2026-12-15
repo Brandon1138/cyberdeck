@@ -1,0 +1,4 @@
+{"type":"user","message":{"role":"user","content":"hello"}}
+{"type":"assistant","timestamp":"2026-12-15T00:00:00.000Z","effort":"high","message":{"model":"demo","role":"assistant","stop_reason":"end_turn","id":"answer","content":[{"type":"text","text":" yes "}]}}
+{"type":"system","subtype":"turn_duration","uuid":"closed","timestamp":"2026-12-15T00:00:00.000Z"}
+{"x":"ðŸ

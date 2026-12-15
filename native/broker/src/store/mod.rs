@@ -1,1 +1,124 @@
-//! Placeholder; owned per lib.rs.
+//! Synchronous persistence boundary. Use on a blocking worker, passing the state
+//! directory explicitly. Journal instances own their projections, never global state.
+use serde_json::Value;
+use std::path::Path;
+use thiserror::Error;
+
+pub mod files;
+pub mod journal;
+pub mod lines;
+mod wire;
+pub use journal::{FullReplay, Journal, JournalFold, JournalSnapshot, ValidatedJournal};
+pub use lines::{JsonlOffsetReader, complete_jsonl_lines};
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("{code} at line {line}")]
+    Record { code: &'static str, line: usize },
+    #[error("{0}")]
+    Changed(&'static str),
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("Timed out acquiring journal exclusivity for {0}")]
+    LockTimeout(std::path::PathBuf),
+}
+
+impl StoreError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Record { code, .. } | Self::Invalid(code) => code,
+            Self::Changed(_) => "JOURNAL_CHANGED",
+            Self::Json(_) => "STORE_CORRUPT",
+            Self::Io(_) => "IO",
+            Self::Sqlite(_) => "SQLITE",
+            Self::LockTimeout(_) => "LOCK_TIMEOUT",
+        }
+    }
+    fn at(self, line: usize) -> Self {
+        match self {
+            Self::Invalid(_) | Self::Json(_) => Self::Record {
+                code: self.code(),
+                line,
+            },
+            other => other,
+        }
+    }
+}
+
+fn corrupt() -> StoreError {
+    StoreError::Invalid("STORE_CORRUPT")
+}
+
+fn require(condition: bool) -> Result<()> {
+    if condition { Ok(()) } else { Err(corrupt()) }
+}
+
+fn string<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
+    row[key].as_str().ok_or_else(corrupt)
+}
+fn number(row: &Value, key: &str) -> u64 {
+    row[key].as_u64().unwrap_or_default()
+}
+fn list<'a>(row: &'a Value, key: &str) -> &'a [Value] {
+    row[key].as_array().map_or(&[], Vec::as_slice)
+}
+fn replay(
+    path: &Path,
+    skip_blank: bool,
+    mut apply: impl FnMut(Value) -> Result<()>,
+) -> Result<lines::Boundary> {
+    complete_jsonl_lines(path, |line, n| {
+        if skip_blank && wire::trim(line).is_empty() {
+            return Ok(());
+        }
+        serde_json::from_str(line)
+            .map_err(StoreError::from)
+            .and_then(&mut apply)
+            .map_err(|e| e.at(n))
+    })
+}
+
+mod fleet;
+mod sessions;
+pub use fleet::{FleetDetachStore, FleetPreferenceStore, FleetPreferences};
+pub use sessions::SessionStore;
+pub use wire::stringify;
+
+fn append_synced(path: &Path, row: &Value) -> Result<()> {
+    use std::io::Write;
+    let bytes = wire::line(row)?;
+    let mut file = files::open_private_append_file(path)?;
+    file.write_all(&bytes)?;
+    files::sync_and_close(file)
+}
+mod instructions;
+mod ledger;
+pub use instructions::{InstructionStore, InstructionTargetIndex, indexed_instruction_receipt};
+pub use ledger::{WorkerLedgerStore, merge_worker_ledgers};
+pub mod coordination;
+pub use coordination::{LeaseStore, WorkerCoordinationState, WorkerCoordinationStore};
+pub mod notifications;
+pub use notifications::OrchestratorNotificationStore;
+mod bindings;
+pub use bindings::OrchestratorStore;
+mod activity;
+mod activity_index;
+pub use activity::AgentActivityStore;
+pub mod threads;
+pub mod transcript_lines;
+pub use threads::{ThreadSegmentIndex, ThreadTranscriptStore};
+mod native_sources;
+mod native_telemetry;
+pub use native_sources::NativeSources;
+mod native_transcript;
+mod native_turns;
+pub use native_transcript::{BoundSource, NativeTranscriptReader};
+mod seen_ids;
