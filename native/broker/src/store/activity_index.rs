@@ -41,10 +41,8 @@ impl ActivityDiskIndex {
                 ))?;
             }
             let path = dir.join("activity-index.sqlite");
-            let db = Connection::open(&path)?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            db
+            // TS `new DatabaseSync(path)` leaves SQLite's umask-derived mode.
+            Connection::open(&path)?
         } else {
             Connection::open("")?
         };

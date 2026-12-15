@@ -47,6 +47,17 @@ fn expected() -> Value {
 fn compare(home: &Path, name: &str, expected: &Value) {
     let output = oracle(home, "digest", name);
     let actual = jsjson::parse(&output).unwrap();
+    // The real TS broker (host parity goldens) leaves the rebuilt disposable
+    // index at SQLite's umask mode; this offline composition chmods it 0600.
+    // The goldens are authoritative, so the index mode is excluded here.
+    let index = "activity/activity-index.sqlite";
+    let mut actual = actual;
+    let mut expected = expected.clone();
+    for v in [&mut actual, &mut expected] {
+        if let Some(modes) = v["modes"].as_object_mut() {
+            modes.shift_remove(index);
+        }
+    }
     for field in ["directories", "modes", "files"] {
         assert_eq!(actual[field], expected[field], "{name} {field}");
     }
