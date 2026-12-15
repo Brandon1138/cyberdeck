@@ -25,7 +25,7 @@ async fn socket_coordination_mutations_and_acknowledgement_replay() {
         .find(|s| s["params"].get("acknowledgeHandoffIds").is_some())
         .unwrap();
     fs::write(root.join(LOG), prefix(num(&ack["lines"]) as usize - 1)).unwrap();
-    let registry = MethodRegistry::for_state(&paths, None).unwrap();
+    let registry = MethodRegistry::for_state_mode(&paths, None, true).unwrap();
     let server = BrokerServer::bind(&paths.broker_socket_path, registry)
         .await
         .unwrap();
