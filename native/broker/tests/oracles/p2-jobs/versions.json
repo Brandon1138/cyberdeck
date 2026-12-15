@@ -1,0 +1,11 @@
+{
+"before":[{"path":"config.json","mode":384,"body":"{\"budget\":{\"maxJobs\":3,\"schemaVersion\":2},\"concurrency\":{\"maxConcurrentJobs\":2,\"schemaVersion\":3}}"}],
+"calls":[
+{"method":"control.budget","params":{},"result":{"declaration":{"schemaVersion":2,"maxJobs":3},"scopes":[]}},
+{"method":"control.queue","params":{},"result":{"limits":{"schemaVersion":3,"maxConcurrentJobs":2},"admissionOpen":true,"reservations":[],"queued":[]}},
+{"method":"job.report","params":{"report":{"jobId":"10000000-0000-4000-8000-000000000003","correlationId":"10000000-0000-4000-8000-000000000004","reportedAt":"2026-12-15T00:00:00.123Z","result":{"outcome":"completed","summary":"ok\ud800","artifacts":[{"id":"10000000-0000-4000-8000-000000000006","name":"note","mediaType":"text/plain","byteLength":3,"content":{"kind":"inline","text":"abc","mediaType":"text/plain"},"createdAt":"2026-12-15T00:00:00.123Z"}]},"usage":{"costUsd":1e-7,"inputTokens":4,"outputTokens":6}}},"result":{"status":"unknown-job","jobId":"10000000-0000-4000-8000-000000000003"}},
+{"method":"control.budget","params":{},"result":{"declaration":{"schemaVersion":2,"maxJobs":3},"scopes":[]}},
+{"method":"control.queue","params":{},"result":{"limits":{"schemaVersion":3,"maxConcurrentJobs":2},"admissionOpen":true,"reservations":[],"queued":[]}}
+],
+"after":[{"path":"config.json","mode":384,"body":"{\"budget\":{\"maxJobs\":3,\"schemaVersion\":2},\"concurrency\":{\"maxConcurrentJobs\":2,\"schemaVersion\":3}}"}]
+}

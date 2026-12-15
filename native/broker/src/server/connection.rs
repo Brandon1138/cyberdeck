@@ -155,19 +155,54 @@ impl Drop for Shutdown<'_> {
     }
 }
 
-async fn dispatch(
-    registry: &MethodRegistry,
+// Reserve in the synchronous admission loop, before FuturesUnordered can
+// poll requests out of order. Only the job plane shares this sequencing.
+fn dispatch(
+    registry: &Arc<MethodRegistry>,
     context: &Connection,
     frame: ClientFrame,
-    _budget: Option<SemaphorePermit<'static>>,
-) -> (ServerFrame, bool) {
+    budget: Option<SemaphorePermit<'static>>,
+) -> impl Future<Output = (ServerFrame, bool)> {
     let shutdown =
         matches!(&frame, ClientFrame::Request(request) if request.method == "broker.shutdown");
-    let response = registry.dispatch(context, frame).await;
-    let stop = shutdown && matches!(&response, ServerFrame::Response { outcome: Ok(_), .. });
-    (response, stop)
+    if let ClientFrame::Request(request) = &frame
+        && (request.method.starts_with("job.") || request.method.starts_with("control."))
+    {
+        let id = request.id;
+        let (done, next) = tokio::sync::oneshot::channel();
+        let previous = registry.job_order.lock().replace(next);
+        let registry = registry.clone();
+        let context = context.clone();
+        // A dropped reply must not release the next operation while this
+        // one's blocking task is still running. Wait outside the worker pool.
+        let task = tokio::spawn(async move {
+            let _budget = budget;
+            let _done = done;
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            registry.dispatch(&context, frame).await
+        });
+        return futures::future::Either::Left(async move {
+            let response = task.await.unwrap_or_else(|e| ServerFrame::Response {
+                id,
+                outcome: Err(RpcError::new("INTERNAL_ERROR", e.to_string())),
+            });
+            (response, false)
+        });
+    }
+    futures::future::Either::Right(async move {
+        let _budget = budget;
+        let response = registry.dispatch(context, frame).await;
+        let stop = shutdown && matches!(&response, ServerFrame::Response { outcome: Ok(_), .. });
+        (response, stop)
+    })
 }
 
 #[cfg(test)]
 #[path = "connection_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/p2_jobs/dispatch.rs"]
+mod jobs_tests;

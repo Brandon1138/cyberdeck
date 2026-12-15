@@ -60,6 +60,8 @@ where
 
 pub struct MethodRegistry {
     reads: Option<Arc<Shared>>,
+    pub(super) job_order: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    pub(crate) fleet_clients: crate::methods::sessions::Clients,
     methods: HashMap<&'static str, Box<dyn Method>>,
     /// Writable mode only: the notification feed the lifecycle starts and stops.
     pub(crate) feed: Option<Arc<crate::methods::notify::Feed>>,
@@ -135,6 +137,8 @@ impl MethodRegistry {
         let mut registry = Self {
             methods: HashMap::new(),
             reads: None,
+            job_order: Default::default(),
+            fleet_clients: Default::default(),
             feed: None,
         };
         registry.register("broker.status", move |_, _| {

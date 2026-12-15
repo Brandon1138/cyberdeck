@@ -1,6 +1,6 @@
 // From repo root, node --import tsx native/broker/tests/oracles/p2-jobs/generate.ts
 // Only temporary state. No broker, socket, providers or git.
-import { mkdtemp, mkdir, writeFile, readFile, readdir, stat, rm, realpath } from "node:fs/promises";
+import { rename, symlink, mkdtemp, mkdir, writeFile, readFile, readdir, stat, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
@@ -23,6 +23,8 @@ import { WorktreeLeaseManager } from "../../../../../src/control-plane/worktree-
 import { AdmissionScheduler } from "../../../../../src/control-plane/admission-scheduler.js";
 import { BudgetLedger } from "../../../../../src/control-plane/budget-ledger.js";
 import { JobControlPlane } from "../../../../../src/control-plane/job-control-plane.js";
+import { BrokerRuntimeConfigSchema } from "../../../../../src/config.js";
+import { ControlPlaneReconciler } from "../../../../../src/control-plane/reconciler.js";
 import { defaultProviderRegistry } from "../../../../../src/control-plane/provider-registry.js";
 
 const now = () => "2026-12-15T00:00:00.123Z";
@@ -48,26 +50,45 @@ async function fixture(name: string, prepare: (root: string) => Promise<void>, e
     await prepare(root);
     const before = await tree(root);
     serial = 100;
-    const scheduler = new AdmissionScheduler({ limits: config.concurrency, ...sources });
-    const budgets = new BudgetLedger({ declaration: config.budget, now });
-    const controlPlane = new JobControlPlane({ registry: defaultProviderRegistry(), journal: new Journal(root),
+    const declarations = name === "versions" ? BrokerRuntimeConfigSchema.parse(versions) : config;
+    const scheduler = new AdmissionScheduler({ limits: declarations.concurrency, ...sources });
+    const budgets = new BudgetLedger({ declaration: declarations.budget, now });
+    const newPlane = () => new JobControlPlane({ registry: defaultProviderRegistry(), journal: new Journal(root),
       store: new JobStore(root, sources), scheduler, budgets, ...sources });
-    if (name === "measured") {
+    let controlPlane = newPlane();
+    let cancellation: unknown;
+    if (name === "measured" || name === "cancellation" || name === "rejected") {
       controlPlane.registerAdapter({
         provider: "codex",
         dispatch: async ({ jobId }) => ({ schemaVersion: 1, jobId, acceptedAt: now() }),
-        cancel: async ({ jobId }) => ({ accepted: true, jobId }),
+        cancel: async ({ jobId }) => (cancellation ?? { accepted: true, jobId }) as never,
         onReport: () => () => {},
       });
     }
     await controlPlane.recover();
-    scheduler.openAdmission();
+    if (name !== "quarantine") scheduler.openAdmission();
     const workflows = new WorkflowService({ get: session }, new OrchestratorStore(root), new WorkflowStore(root),
       { enqueue: async () => { throw Error("unexpected wake"); } });
     const handlers = { ...agentMethods, ...jobMethods };
     const server = { options: { workflows, controlPlane } };
     const run: Run = async (method, params, apply) => {
       try {
+        if (method === "restart") {
+          controlPlane = newPlane();
+          await controlPlane.recover();
+          server.options.controlPlane = controlPlane;
+          apply = async () => controlPlane.listJobs();
+        }
+        if (method === "adapter.cancel") {
+          cancellation = params;
+          apply = () => controlPlane.cancel(id(100));
+        }
+        if (method === "reconcile") {
+          if (name === "quarantine") scheduler.openAdmission();
+          const reconciler = new ControlPlaneReconciler({ controlPlane, now, artifacts: new ArtifactStore(root),
+            leases: new WorktreeLeaseManager({ store: new LeaseStore(root, sources), ...sources }) });
+          apply = () => reconciler.reconcile();
+        }
         const result = await (apply ? apply() : handlers[method]!(server as never, {} as never, { type: "request", id: 1, method, params }));
         calls.push({ method, params, result });
       } catch (e) {
@@ -91,7 +112,7 @@ function session(sessionId: string) {
 }
 const create = { actorSessionId: actor, name: " \ufeff demo \ud800 🦀 ", participantSessionIds: [other, actor, other], limits: { maxHops: 0 } };
 const noSeed = async () => {};
-await fixture("workflows", async root => {
+async function workflowSeed(root: string) {
   const scope = { kind: "workspace" as const, cwd: "/work" };
   await new OrchestratorStore(root).put({ key: "workspace:/work", kind: "primary", sessionId: actor, provider: "codex", cwd: "/work",
     sandbox: "read-only", scope, grant: { subjectSessionId: actor, capabilities: ["workflow.run"], scope }, createdAt: now(), updatedAt: now() });
@@ -100,7 +121,8 @@ await fixture("workflows", async root => {
   await writeFile(join(root, "sessions/catalog.jsonl"), catalog, { mode: 0o600 });
   await new WorkflowStore(root).putRun(WorkflowRunSchema.parse({ id: id(9), ownerSessionId: actor, name: "done", participantSessionIds: [actor],
     limits: {}, status: "completed", messageCount: 0, turnCount: 0, createdAt: now(), updatedAt: now() }));
-}, async (_, run) => {
+}
+await fixture("workflows", workflowSeed, async (_, run) => {
   mock.timers.enable({ apis: ["Date"], now: Date.parse(now()) });
   mock.method(crypto, "randomUUID", sources.idFactory);
   syncBuiltinESMExports();
@@ -137,6 +159,12 @@ await fixture("jobs", seed, async (_, run) => {
 });
 await fixture("validation", noSeed, async (_, run) => {
   await run("agent.workflow.create", { actorSessionId: "bad", name: " ", participantSessionIds: [], limits: { maxMessages: 0, maxTurns: 201, maxHops: 1.5 } });
+  await run("agent.workflow.create", { ...create, participantSessionIds: "" });
+  await run("agent.workflow.create", { ...create, name: [] });
+  await run("agent.workflow.create", { ...create, name: { length: 0 }, participantSessionIds: { length: "2" } });
+  await run("job.report", { report: { ...report, result: { outcome: "completed", artifacts: [
+    { ...artifact, name: [], mediaType: [], content: { ...artifact.content, mediaType: [] } }
+  ] } } });
   await run("agent.workflow.cancel", {});
   await run("workflow.cancel", { runId: actor, reason: null });
   await run("job.acknowledgeReport", { jobId: "x" });
@@ -146,6 +174,12 @@ await fixture("validation", noSeed, async (_, run) => {
 await fixture("replay", seed, async (_, run) => {
   await run("job.submit", { request, idempotencyKey: "stable-key", correlationId });
   await run("job.report", { report: { ...report, usage: { schemaVersion: 2 } } });
+  await run("job.report", { report });
+  await run("job.get", { jobId });
+  await run("job.acknowledgeReport", { jobId });
+  await run("job.acknowledgeReport", { jobId });
+  await run("restart", {});
+  await run("job.acknowledgeReport", { jobId });
 });
 await fixture("admission", noSeed, async (_, run) => {
   await run("job.submit", { request, idempotencyKey: "key", correlationId });
@@ -197,4 +231,71 @@ await fixture("leases", noSeed, async (root, run) => {
   await run("conflict", p, () => manager.acquire(p));
   await run("resolve", grant, () => manager.resolveOrphan(grant, { operatorConfirmed: true }));
   await run("acquire", p, () => manager.acquire(p));
+});
+
+await fixture("rejected", noSeed, async (_, run) => {
+  const invalid = { request: { ...request, schemaVersion: 2 }, idempotencyKey: "bad", correlationId };
+  await run("job.submit", invalid);
+  await run("job.submit", { ...invalid, request });
+  await run("job.submit", { request, idempotencyKey: "good", correlationId });
+  await run("control.queue", {});
+  await run("job.report", { report: { ...report, jobId: id(101), usage: { schemaVersion: 2 } } });
+  await run("control.queue", {});
+  await run("control.budget", {});
+});
+await fixture("cancellation", noSeed, async (_, run) => {
+  const jobId = id(100);
+  await run("job.submit", { request, idempotencyKey: "key", correlationId });
+  for (const reply of [{ accepted: true }, { accepted: false, jobId }, { accepted: false, jobId, code: "bad" },
+    { accepted: true, jobId: "bad" }, {}, { extra: 1, code: "CANCELLATION_NOT_SUPPORTED", jobId, accepted: false }]) {
+    await run("adapter.cancel", reply);
+    await run("control.queue", {});
+    await run("control.budget", {});
+  }
+  await run("adapter.cancel", { extra: 1, jobId, accepted: true });
+  await run("control.queue", {});
+});
+const versions = { budget: { maxJobs: 3, schemaVersion: 2 }, concurrency: { maxConcurrentJobs: 2, schemaVersion: 3 } };
+await fixture("versions", async root => writeFile(join(root, "config.json"), JSON.stringify(versions), { mode: 0o600 }), async (_, run) => {
+  await run("control.budget", {});
+  await run("control.queue", {});
+  await run("job.report", { report });
+  await run("control.budget", {});
+  await run("control.queue", {});
+});
+await fixture("workflow_io", async root => {
+  await workflowSeed(root);
+  const path = join(root, "orchestration/workflow-runs.jsonl");
+  await rm(path);
+  await mkdir(path, { mode: 0o700 });
+}, async (_, run) => {
+  await run("workflow.cancel", { runId: actor });
+  await run("workflow.list", {});
+  await run("agent.workflow.create", create);
+});
+await fixture("alias", seed, async (root, run) => {
+  const artifacts = new ArtifactStore(root, sources);
+  const meta = { name: "alias", mediaType: "text/plain", logicalKind: "report", content: "confined" };
+  await run("put", meta, () => artifacts.write(meta));
+  const path = join(root, "artifacts/sha256");
+  await rename(path, join(root, "blobs"));
+  await symlink("../blobs", path);
+  try {
+    await run("reconcile", {});
+    await run("get", id(101), async () => {
+      const value = await artifacts.read(id(101));
+      return { ...value, content: value.content.toString() };
+    });
+  } finally {
+    await rm(path);
+    await rename(join(root, "blobs"), path);
+  }
+});
+
+// Quarantine releases the first queued job's slot and pumps the second job.
+// Reconciliation must still report both original queued statuses, in order.
+await fixture("quarantine", noSeed, async (_, run) => {
+  for (const idempotencyKey of ["first", "second"]) await run("job.submit", { request, idempotencyKey, correlationId });
+  await run("reconcile", {});
+  await run("job.list", {});
 });

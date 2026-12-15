@@ -55,18 +55,18 @@ impl Client {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Clients(Arc<Mutex<HashMap<Uuid, Arc<Client>>>>);
+pub(crate) struct Clients(Arc<Mutex<HashMap<Uuid, Arc<Client>>>>);
 impl Clients {
     // Successful matching RPCs invalidate Fleet only. They are not session
     // bus updates and must not increment the local-worker telemetry cursor.
-    pub(super) fn invalidate(&self) {
+    pub(crate) fn invalidate(&self) {
         for client in self.0.lock().values() {
             if let Some(generation) = client.fleet.lock().current() {
                 client.rpc.send_replace(generation);
             }
         }
     }
-    pub fn model(
+    pub(super) fn model(
         &self,
         sessions: Arc<Sessions>,
         connection: Connection,

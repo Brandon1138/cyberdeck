@@ -161,45 +161,48 @@ pub struct JobControlPlane {
     adapters: HashMap<String, Box<dyn Adapter>>,
     max_depth: usize,
 }
+// Shared with the pre-start and shadow projections. The config cache holds
+// raw JSON, so strip extensions and insert fields in declaration schema order.
+fn declaration(input: &Value, fields: &[&str]) -> Value {
+    let mut out = json!({"schemaVersion":1});
+    for key in std::iter::once("schemaVersion").chain(fields.iter().copied()) {
+        if let Some(value) = input.get(key) {
+            out[key] = jsjson::clone_value(value);
+        }
+    }
+    out
+}
+pub(crate) fn budget_declaration(config: &Value) -> Value {
+    declaration(
+        &config["budget"],
+        &[
+            "maxJobs",
+            "maxWallClockMs",
+            "maxTotalTokens",
+            "maxArtifactBytes",
+        ],
+    )
+}
+pub(crate) fn concurrency_declaration(config: &Value) -> Value {
+    declaration(
+        &config["concurrency"],
+        &[
+            "maxConcurrentJobs",
+            "maxConcurrentPerProvider",
+            "maxConcurrentPerRepository",
+        ],
+    )
+}
+
 impl JobControlPlane {
     pub fn new(root: &Path, config: &Value, sources: Sources) -> Self {
-        let declaration = |key: &str, fields: &[&str]| {
-            let mut v = json!({"schemaVersion":1});
-            for &k in fields {
-                if let Some(value) = config[key].get(k) {
-                    v[k] = jsjson::clone_value(value)
-                }
-            }
-            v
-        };
         Self {
             jobs: IndexMap::new(),
             keys: HashMap::new(),
             store: JobStore::new(root, sources.clone()),
             journal: Journal::new(root),
-            budgets: BudgetLedger::new(
-                declaration(
-                    "budget",
-                    &[
-                        "maxJobs",
-                        "maxWallClockMs",
-                        "maxTotalTokens",
-                        "maxArtifactBytes",
-                    ],
-                ),
-                sources.clone(),
-            ),
-            scheduler: AdmissionScheduler::new(
-                declaration(
-                    "concurrency",
-                    &[
-                        "maxConcurrentJobs",
-                        "maxConcurrentPerProvider",
-                        "maxConcurrentPerRepository",
-                    ],
-                ),
-                sources.clone(),
-            ),
+            budgets: BudgetLedger::new(budget_declaration(config), sources.clone()),
+            scheduler: AdmissionScheduler::new(concurrency_declaration(config), sources.clone()),
             sources,
             adapters: HashMap::new(),
             max_depth: config["maxDelegationDepth"].as_u64().unwrap_or(1) as usize,
@@ -244,9 +247,10 @@ impl JobControlPlane {
             .collect()
     }
     fn persist(&mut self, id: &str, entry: Value) -> Result<()> {
-        self.store.append(&entry)?;
+        // TS mutates the process-local entry before append validation. A
+        // rejection leaves it visible to retries until recovery from disk.
         self.jobs.insert(id.into(), entry);
-        Ok(())
+        self.store.append(&self.jobs[id])
     }
     fn emit(&self, kind: &str, data: Value) -> Result<()> {
         self.journal.append(&json!({"id":self.sources.id(),"type":kind,"occurredAt":self.sources.now(),"data":data}))

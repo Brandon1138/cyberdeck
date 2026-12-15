@@ -35,12 +35,18 @@ const METHODS: [&str; 5] = [
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) -> Arc<ControlMethods> {
     let service = Arc::new(ControlMethods::new(registry.reads(ctx), Sources::default()));
     for name in METHODS {
+        let clients = registry.fleet_clients.clone();
         let service = service.clone();
         registry.register(name, move |_, params: Box<RawValue>| {
             let service = service.clone();
+            let clients = clients.clone();
             async move {
                 tokio::task::spawn_blocking(move || {
-                    service.call(name, params.as_ref()).map(jsjson::Document)
+                    let result = service.call(name, params.as_ref())?;
+                    if name == "agent.workflow.create" {
+                        clients.invalidate();
+                    }
+                    Ok(jsjson::Document(result))
                 })
                 .await
                 .map_err(|e| RpcError::new("INTERNAL_ERROR", e.to_string()))?

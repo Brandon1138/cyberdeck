@@ -55,12 +55,8 @@ impl ArtifactStore {
     fn content_path(&self, digest: &str) -> PathBuf {
         self.root.join("sha256").join(digest)
     }
-    fn check_dirs(&self) -> Result<()> {
-        for dir in [
-            self.root.clone(),
-            self.root.join("metadata"),
-            self.root.join("sha256"),
-        ] {
+    fn check_metadata_dirs(&self) -> Result<()> {
+        for dir in [self.root.clone(), self.root.join("metadata")] {
             if files::optional(dir.symlink_metadata())?.is_some_and(|m| m.is_symlink()) {
                 return Err(escape(&dir));
             }
@@ -102,8 +98,12 @@ impl ArtifactStore {
         }
         let hash = wire::digest(bytes);
         let path = self.content_path(&hash);
-        self.check_dirs()?;
-        files::ensure_private_directory(&self.root.join("sha256"))?;
+        self.check_metadata_dirs()?;
+        let dir = self.root.join("sha256");
+        if files::optional(dir.symlink_metadata())?.is_some_and(|m| m.is_symlink()) {
+            return Err(escape(&dir));
+        }
+        files::ensure_private_directory(&dir)?;
         files::ensure_private_directory(&self.root.join("metadata"))?;
         if let Some(file) = open(&path)? {
             let mut existing = Vec::new();
@@ -148,7 +148,7 @@ impl ArtifactStore {
                 format!("Invalid artifact id {id}"),
             ));
         }
-        self.check_dirs()?;
+        self.check_metadata_dirs()?;
         let mut file = open(&self.metadata_path(id))?
             .ok_or_else(|| error("ARTIFACT_MISSING", format!("Artifact {id} does not exist")))?;
         let mut bytes = Vec::new();
@@ -206,7 +206,7 @@ impl ArtifactStore {
                 format!("Artifact {id} references an unexpected path"),
             ));
         }
-        let file = open(&expected)?.ok_or_else(|| {
+        let file = self.open_content(hex)?.ok_or_else(|| {
             error(
                 "ARTIFACT_MISSING",
                 format!("Artifact content {id} does not exist"),
@@ -244,6 +244,45 @@ impl ArtifactStore {
             logical_kind: row["logicalKind"].as_str().map(str::to_owned),
             content,
         })
+    }
+    // Metadata always names the lexical sha256 path. Reads can follow a
+    // relocated blob directory inside this state copy. Walk its resolved
+    // components from the state descriptor, refusing a subsequent symlink
+    // substitution and never following a symlink at the digest itself.
+    fn open_content(&self, hex: &str) -> Result<Option<File>> {
+        use nix::{
+            errno::Errno,
+            fcntl::{OFlag, openat},
+            sys::stat::Mode,
+        };
+        let state = self
+            .root
+            .parent()
+            .ok_or_else(super::corrupt)?
+            .canonicalize()?;
+        let dir = self.root.join("sha256");
+        let Some(resolved) = files::optional(dir.canonicalize())? else {
+            return Ok(None);
+        };
+        let relative = resolved.strip_prefix(&state).map_err(|_| escape(&dir))?;
+        let mut fd = File::open(state)?;
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+        let path = relative.join(hex);
+        let mut components = path.iter().peekable();
+        while let Some(part) = components.next() {
+            let mode = if components.peek().is_some() {
+                flags | OFlag::O_DIRECTORY
+            } else {
+                flags
+            };
+            fd = match openat(&fd, part, mode, Mode::empty()) {
+                Ok(next) => File::from(next),
+                Err(Errno::ENOENT) => return Ok(None),
+                Err(Errno::ELOOP | Errno::ENOTDIR) => return Err(escape(&dir)),
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            };
+        }
+        Ok(Some(fd))
     }
     fn inside(&self, d: &Value) -> Result<PathBuf> {
         let decoded = jsjson::node_utf8(d["content"]["path"].as_str().unwrap_or_default());
@@ -291,7 +330,7 @@ impl ArtifactStore {
         }
     }
     pub fn list_ids(&self) -> Result<Vec<String>> {
-        self.check_dirs()?;
+        self.check_metadata_dirs()?;
         let mut ids = vec![];
         if let Some(entries) = files::optional(fs::read_dir(self.root.join("metadata")))? {
             for entry in entries {

@@ -1,14 +1,15 @@
 //! Workflow records have no envelope. Ignore the final fragment on read,
 //! but never repair it on append (WorkflowStore uses openPrivateAppendFile).
 use super::{
-    Result, append_synced, complete_jsonl_lines,
+    Result, StoreError, files,
     jobs::{Sources, error, schema},
-    replay, string, wire,
+    lines, replay, string, wire,
 };
 use crate::jsjson;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::{fs::File, io::Write};
 
 pub struct WorkflowStore {
     dir: PathBuf,
@@ -27,14 +28,18 @@ impl WorkflowStore {
         name: &str,
         mut visit: impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        complete_jsonl_lines(&self.dir.join(file), |line, _| {
+        let path = self.dir.join(file);
+        let handle = files::optional(File::open(&path))
+            .map_err(|e| node_error(e.into(), "open", Some(&path)))?;
+        lines::visit_committed(handle.as_ref(), |line, _| {
             if wire::trim(line).is_empty() {
                 return Ok(());
             }
             let raw = jsjson::document(line)
                 .map_err(|e| error("INTERNAL_ERROR", replay::syntax(line, &e)))?;
             visit(schema::parse(name, &raw)?)
-        })?;
+        })
+        .map_err(|e| node_error(e, "read", None))?;
         Ok(())
     }
     pub fn runs(&self) -> Result<IndexMap<String, Value>> {
@@ -45,9 +50,12 @@ impl WorkflowStore {
         })?;
         Ok(runs)
     }
+    pub(crate) fn visit_messages(&self, visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        self.read("workflow-messages.jsonl", "message", visit)
+    }
     pub fn messages(&self, id: &str) -> Result<Vec<Value>> {
         let mut messages = vec![];
-        self.read("workflow-messages.jsonl", "message", |row| {
+        self.visit_messages(|row| {
             if row["runId"] == id {
                 messages.push(row)
             }
@@ -110,4 +118,66 @@ impl WorkflowStore {
         self.put_run(&run)?;
         Ok(run)
     }
+}
+
+// Keep the syscall name until RPC mapping. Node includes the path for open
+// failures but omits it for operations on an already-open descriptor.
+fn append_synced(path: &Path, row: &Value) -> Result<()> {
+    let bytes = wire::line(row)?;
+    let mut file = files::open_private_append_file(path).map_err(|e| {
+        if let StoreError::Io(io) = &e
+            && io.kind() == std::io::ErrorKind::AlreadyExists
+        {
+            node_error(e, "mkdir", path.parent())
+        } else {
+            node_error(e, "open", Some(path))
+        }
+    })?;
+    let result = file
+        .write_all(&bytes)
+        .map_err(|e| node_error(e.into(), "write", None))
+        .and_then(|_| {
+            file.sync_all()
+                .map_err(|e| node_error(e.into(), "fsync", None))
+        });
+    files::close(file).map_err(|e| node_error(e, "close", None))?;
+    result
+}
+fn node_error(err: StoreError, operation: &str, path: Option<&Path>) -> StoreError {
+    let StoreError::Io(io) = &err else { return err };
+    let (code, detail) = match io.raw_os_error() {
+        Some(libc::EISDIR) => ("EISDIR", "illegal operation on a directory"),
+        Some(libc::ENOTDIR) => ("ENOTDIR", "not a directory"),
+        Some(libc::EEXIST) => ("EEXIST", "file already exists"),
+        Some(libc::ENOENT) => ("ENOENT", "no such file or directory"),
+        Some(libc::EACCES) => ("EACCES", "permission denied"),
+        Some(libc::EPERM) => ("EPERM", "operation not permitted"),
+        Some(libc::EROFS) => ("EROFS", "read-only file system"),
+        Some(libc::ENOSPC) => ("ENOSPC", "no space left on device"),
+        Some(libc::EIO) => ("EIO", "i/o error"),
+        Some(libc::EINVAL) => ("EINVAL", "invalid argument"),
+        Some(libc::ELOOP) => ("ELOOP", "too many symbolic links encountered"),
+        Some(libc::EMFILE) => ("EMFILE", "too many open files"),
+        Some(libc::ENFILE) => ("ENFILE", "file table overflow"),
+        Some(libc::ENAMETOOLONG) => ("ENAMETOOLONG", "name too long"),
+        Some(libc::EFBIG) => ("EFBIG", "file too large"),
+        Some(libc::EBADF) => ("EBADF", "bad file descriptor"),
+        Some(libc::ENOMEM) => ("ENOMEM", "not enough memory"),
+        Some(libc::EINTR) => ("EINTR", "interrupted system call"),
+        Some(libc::EAGAIN) => ("EAGAIN", "resource temporarily unavailable"),
+        Some(libc::EBUSY) => ("EBUSY", "resource busy or locked"),
+        Some(libc::ENODEV) => ("ENODEV", "no such device"),
+        Some(libc::ENXIO) => ("ENXIO", "no such device or address"),
+        Some(libc::ENOSYS) => ("ENOSYS", "function not implemented"),
+        Some(libc::ENOTSUP) => ("ENOTSUP", "operation not supported on socket"),
+        Some(libc::EOVERFLOW) => ("EOVERFLOW", "value too large for defined data type"),
+        Some(libc::EPIPE) => ("EPIPE", "broken pipe"),
+        Some(libc::ETIMEDOUT) => ("ETIMEDOUT", "connection timed out"),
+        Some(libc::ETXTBSY) => ("ETXTBSY", "text file is busy"),
+        _ => return err,
+    };
+    let suffix = path
+        .map(|p| format!(" '{}'", p.display()))
+        .unwrap_or_default();
+    error(code, format!("{code}: {detail}, {operation}{suffix}"))
 }

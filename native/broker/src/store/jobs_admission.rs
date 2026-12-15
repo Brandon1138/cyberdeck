@@ -94,8 +94,8 @@ impl JobControlPlane {
         copy_fields(&mut record, &params, &["parentJobId", "sessionId"]);
         let mut entry = json!({"record":record,"idempotencyKey":key});
         copy_fields(&mut entry, &params, &["parentSessionId"]);
-        self.persist(&id, entry)?;
         self.keys.insert(key.into(), id.clone());
+        self.persist(&id, entry)?;
         self.emit("job.submitted",json!({"jobId":id,"provider":provider,"correlationId":correlation,"parentJobId":parent}))?;
         if delegate {
             self.emit("delegation.created",json!({"delegationId":key,"jobId":id,"correlationId":correlation,"parentJobId":parent,"parentSessionId":params["parentSessionId"]}))?;
@@ -168,7 +168,7 @@ impl JobControlPlane {
             let mut request =
                 json!({"schemaVersion":1,"jobId":id,"correlationId":record["correlationId"]});
             copy_fields(&mut request, &result, &["reason"]);
-            reply = adapter.cancel(&request)?;
+            reply = schema::cancellation(&adapter.cancel(&request)?)?;
         }
         if reply["accepted"] == true {
             self.settle(id, &result, None)?;

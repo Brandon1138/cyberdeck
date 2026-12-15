@@ -14,26 +14,28 @@ impl JobControlPlane {
         let mut findings = Vec::new();
         let mut quarantined = Vec::new();
         let mut referenced = HashSet::new();
-        let snapshots = self.snapshots();
-        for (id, job) in &snapshots {
+        // Quarantine can pump the queue. Capture the original statuses and
+        // references first, without cloning retained results or report-backs.
+        let mut unverified = Vec::new();
+        for (id, job) in &self.jobs {
             let lifecycle = &job["record"]["lifecycle"];
             let status = string(lifecycle, "status")?;
             if status == "settled" {
                 for artifact in crate::store::list(&lifecycle["result"], "artifacts") {
-                    referenced.insert(string(artifact, "id")?);
+                    referenced.insert(string(artifact, "id")?.to_owned());
                 }
-                continue;
+            } else if status == "interrupted" || !claimed.contains(id) {
+                unverified.push((id.clone(), status.to_owned()));
             }
-            if status != "interrupted" {
-                if claimed.contains(id) {
-                    continue;
-                }
-                if self.quarantine(
+        }
+        for (id, status) in &unverified {
+            if status != "interrupted"
+                && self.quarantine(
                     id,
                     "Reconciliation could not verify a supervised runtime for this in-flight job",
-                )? {
-                    quarantined.push(id);
-                }
+                )?
+            {
+                quarantined.push(id);
             }
             findings.push(finding("unverifiable-in-flight-job",id,format!("Job {id} was {status} with no runtime able to vouch for it"),true,
                 "Inspect the job and its repository, then explicitly resubmit or abandon it. Cyberdeck will not retry it automatically."));

@@ -236,3 +236,82 @@ fn unknown_usage_and_elapsed_time_fail_closed_but_debits_are_idempotent() {
     advance.store(true, Ordering::Release);
     assert_eq!(ledger.admit(A, B), Err("MAX_WALL_CLOCK_MS"));
 }
+
+#[test]
+fn reconcile_large_delegated_results_preserves_references() {
+    use std::io::Write;
+    let root = tempdir().unwrap();
+    let fixture = jsjson::parse(include_str!("oracles/p2-jobs/jobs.json")).unwrap();
+    let mut row = jsjson::parse(
+        fixture["after"][1]["body"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    let dir = root.path().join("control-plane");
+    fs::create_dir(&dir).unwrap();
+    let mut file = fs::File::create(dir.join("jobs.jsonl")).unwrap();
+    let metadata = root.path().join("artifacts/metadata");
+    fs::create_dir_all(&metadata).unwrap();
+    let count = if std::env::var_os("P2_JOBS_RSS").is_some() {
+        96
+    } else {
+        4
+    };
+    for _ in 0..count {
+        let id = Uuid::new_v4().to_string();
+        row["eventId"] = Uuid::new_v4().to_string().into();
+        let state = &mut row["state"];
+        state["idempotencyKey"] = json!(id);
+        state["record"]["id"] = json!(id);
+        state["reportBack"]["jobId"] = json!(id);
+        let artifact = &mut state["record"]["lifecycle"]["result"]["artifacts"][0];
+        artifact["id"] = json!(id);
+        artifact["content"]["text"] = "a".repeat(256 * 1024).into();
+        artifact["byteLength"] = json!(256 * 1024);
+        state["reportBack"]["result"] = state["record"]["lifecycle"]["result"].clone();
+        fs::write(metadata.join(format!("{id}.json")), "{}").unwrap();
+        writeln!(file, "{}", jsjson::stringify(&row).unwrap()).unwrap();
+    }
+    drop(file);
+    let mut plane = JobControlPlane::new(root.path(), &Value::Null, Sources::default());
+    plane.recover().unwrap();
+    let mut leases = WorktreeLeaseManager::new(root.path(), Sources::default());
+    let artifacts = ArtifactStore::new(root.path());
+    let report = plane
+        .reconcile(&mut leases, &artifacts, &Default::default())
+        .unwrap();
+    assert_eq!(report["findings"], json!([]));
+    assert_eq!(report["quarantinedJobIds"], json!([]));
+    assert!(
+        plane
+            .snapshot(row["state"]["record"]["id"].as_str().unwrap())
+            .is_some()
+    );
+}
+
+#[test]
+fn inventory_ignores_blob_aliases_but_reads_stay_inside_state() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let store = ArtifactStore::new(root.path());
+    let record = store
+        .put(
+            b"verified",
+            &json!({"name":"note","mediaType":"text/plain"}),
+        )
+        .unwrap();
+    let id = record["descriptor"]["id"].as_str().unwrap();
+    let blobs = root.path().join("artifacts/sha256");
+    fs::rename(&blobs, outside.path().join("copy")).unwrap();
+    symlink(outside.path().join("copy"), &blobs).unwrap();
+    assert_eq!(store.list_ids().unwrap(), [id]);
+    assert_eq!(store.get(id).unwrap_err().code(), "ARTIFACT_PATH_ESCAPE");
+    fs::remove_file(&blobs).unwrap();
+    symlink("../missing", &blobs).unwrap();
+    assert_eq!(store.list_ids().unwrap(), [id]);
+    assert_eq!(store.get(id).unwrap_err().code(), "ARTIFACT_MISSING");
+}
