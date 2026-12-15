@@ -1,0 +1,6 @@
+{"recordType":"fleet.detach","eventId":"00000000-0000-4000-8000-000000000151","persistedAt":"2026-12-15T00:00:00.000Z","identity":"operator","sessionId":"00000000-0000-4000-8000-000000000001"}
+{"recordType":"fleet.detach","eventId":"00000000-0000-4000-8000-000000000152","persistedAt":"2026-12-15T00:00:00.000Z","identity":"operator","sessionId":"00000000-0000-4000-8000-000000000002"}
+{"recordType":"fleet.detach.clear","eventId":"00000000-0000-4000-8000-000000000153","persistedAt":"2026-12-15T00:00:00.000Z","identity":"operator","sessionId":"00000000-0000-4000-8000-000000000001"}
+{"recordType":"fleet.detach","eventId":"00000000-0000-4000-8000-000000000154","persistedAt":"2026-12-15T00:00:00.000Z","identity":"peer","sessionId":"00000000-0000-4000-8000-000000000001"}
+{"recordType":"fleet.detach.clear","eventId":"00000000-0000-4000-8000-000000000155","persistedAt":"2026-12-15T00:00:00.000Z","identity":"peer","sessionId":"00000000-0000-4000-8000-000000000001"}
+{"x":"ðŸ

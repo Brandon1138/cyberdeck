@@ -1,0 +1,1 @@
+{"schemaVersion":1,"recordType":"worker-coordination.transaction","transactionId":"20000000-0000-4000-8000-000000000011","persistedAt":"2026-12-15T01:02:03.456Z","receipts":[{"mutationId":"sample","operation":"renew","recordedAt":"2026-12-15T01:02:03.456Z","result":{"ok":true}}]}
