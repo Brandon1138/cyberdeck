@@ -11,6 +11,8 @@ const shapes: Record<"small" | "big", Shape> = {
   big: { threads: 128, snapshots: 1024, coordinationMiB: 1, instructions: 1000, bindings: 500 },
 };
 export type Seed = keyof typeof shapes | "archive" | "empty" | "jobs" | "leases" | "mailbox" | "resident" | "catalog" | "reserved" | "renewal";
+export const reservation = { id: id(1, 18), expectedIncarnation: 0, reason: "passive-start", phase: "launching",
+  successor: { sessionId: id(99), incarnation: 1, generation: 1 }, attempts: 1 };
 
 function residentRecord(revision: number, mutationId: string, state: object) {
   return { revision, mutationId, requestHash: sha256(JSON.stringify({ expected: revision - 1, next: state })), state };
@@ -98,8 +100,7 @@ async function seedState(root: string, seed: Seed) {
     // The existing reservation prevents a duplicate provider launch.
     const state = { schemaVersion: 1, revision: 1, desired: "suspended",
       selection: { provider: "codex", model: "synthetic", cwd: "/fixture/project" }, incarnation: 0,
-      transition: { id: id(1, 18), expectedIncarnation: 0, reason: "passive-start", phase: "launching",
-        successor: { sessionId: id(99), incarnation: 1, generation: 1 }, attempts: 1 },
+      transition: reservation,
       retainedSessionIds: [id(99)], updatedAt: at };
     await write("orchestration/strigoi/records.jsonl", [residentRecord(1, "parity-reserved", state)]);
   }
@@ -180,7 +181,7 @@ async function seedState(root: string, seed: Seed) {
   }) + "\n");
 }
 
-export interface Sandbox { home: string; state: string; socket: string; env: NodeJS.ProcessEnv }
+export interface Sandbox { home: string; state: string; socket: string; env: NodeJS.ProcessEnv; seedTimes: Set<string> }
 
 export async function withSeed<T>(seed: Seed, work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
   const home = await mkdtemp("/tmp/cd-parity-");
@@ -194,6 +195,13 @@ export async function withSeed<T>(seed: Seed, work: (sandbox: Sandbox) => Promis
     };
     await mkdir(state, { recursive: true, mode: 0o700 });
     await seedState(state, seed);
-    return await work({ home, state, socket, env });
+    // All fixture clocks are 'at' except for the coordination history and
+    // synthetic lease grace period. Read their exact values before any writes.
+    const seedTimes = new Set([at]);
+    if (seed !== "empty") {
+      const history = await readFile(join(state, "orchestration/worker-coordination-v1.jsonl"), "utf8");
+      for (const time of history.match(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g) ?? []) seedTimes.add(time);
+    }
+    return await work({ home, state, socket, env, seedTimes });
   } finally { await rm(home, { recursive: true, force: true }); }
 }

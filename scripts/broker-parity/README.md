@@ -96,7 +96,9 @@ includes the cut, recovered reply, recovery pushes and digest after normal shutd
 The interrupted connection's arrival timing is excluded.
 
 * `committed` waits for the expected success reply and requires journal growth.
-  The recovered read must meet the original post-write expectations.
+  Compare the acknowledgement and recovered read together, sharing UUID aliases
+  with state. The recovered read must meet the original post-write expectations.
+  The first recovered workflow must have the exact acknowledged ID before aliasing.
 * `torn` waits for that reply and checks for exactly one complete new JSONL row in
   a regular single-link file. With the child gone, it keeps only the first N bytes
   of that row, then syncs the file. The default four bytes precede any variable
@@ -123,13 +125,17 @@ version before normalization. The golden stores the parsed scenario, including d
 so changing inputs invalidates a stale recording.
 
 Use `"expect":{"results.0.code":"RELEASED"}` to require a scalar at a dotted path
-when recording. An empty path selects the entire result. Use `"$result.0.id"` or
+when recording and in Phase 2 comparison. An empty path selects the entire result.
+`"expectEmpty":true` requires exactly `{}`. The second notice must be suppressed
+while peek still counts four pending items. Use `"$result.0.id"` or
 `"$result.0.epoch"` as a top-level parameter value to reuse an earlier, zero-based
 step's raw string before normalization. References require one non-error request.
-For asynchronous resume the last `strigoi.inspect` can set `waitForHold:true` and
-expect `state.hold.code`. Poll every 25 ms for up to five seconds, retaining the
-final inspection with the first probe's logical ID. Wire correlation applies to
-each probe. Set `crash:true` only for an allowlisted write and independent read.
+For asynchronous resume on the reserved seed the last `strigoi.inspect` can set
+`waitForHold:true` and expect `state.hold.code`. All probes share five seconds,
+including the first call and 25 ms polling intervals. Every probe must preserve
+the absent successor's reservation, unknown ownership and held readiness. Retain
+the final inspection with the first probe's logical ID. Wire correlation applies
+to each probe. Set `crash:true` only for an allowlisted write and independent read.
 
 | Seed | Contents |
 | --- | --- |
@@ -174,13 +180,25 @@ referenced journal frame. Phase 1 keeps the remaining fields including source an
 exception avoids tying equivalence to SQLite page layout or random observation times.
 Symlinks and special files fail the digest.
 
-Phase 2 also compares entry permission bits and normalizes the remaining and segment
-seconds of identified waits. [proofs.ts](proofs.ts) verifies commitments against their
+Phase 2 compares entry permission bits and records the original key lists recursively
+for responses and pushes before sorting. The structural diff includes both the lists
+and normalized frames. Seed and request instants stay literal. Substitute only known
+clock fields in UTC millisecond format and the time in verified instruction keys.
+Check workflow UUIDv4 and UTC millisecond fields in results and complete journal rows.
+Hash an incomplete workflow suffix unchanged. For the fresh wait ticket, check
+integer seconds, request and segment bounds and the rounded deadline, then compare
+the actual elapsed, remaining and segment seconds. A slow run crossing a rounding
+boundary can differ. Investigate it with an isolated TS repeat.
+
+[proofs.ts](proofs.ts) verifies commitments against their
 raw inputs before substitution. These include Strigoi CAS hashes, source chain and
 head, the synthetic progress submission and its activity link, and the attention
 snapshot for a worker with no active intervention, block or backlog. The Phase 2
-SQLite digest omits source and proof only after checking both against the raw frame.
-The journal itself remains byte-compared after substitutions.
+SQLite digest verifies source and proof against the raw frame, omits the proof and
+keeps deterministic source hashes. Rehash volatile keys using journal aliases.
+Each instruction activity must name the persisted ID, status and update time, and
+its occurrence must equal that time. The journal remains byte-compared after substitutions.
+Refresh Phase 2 and crash goldens on the host when adopting these checks.
 
 The strict state comparison includes startup and shutdown writes, empty directories and
 extra files. A Rust implementation missing recovery or lifecycle effects will fail even

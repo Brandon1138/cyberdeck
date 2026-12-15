@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { appendFile, link, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Duplex } from "node:stream";
@@ -74,7 +75,7 @@ test("an acknowledged write without journal growth cannot record a committed rec
   });
 });
 
-test.each(["sent", "append", "committed", "torn"])("%s restarts the same implementation after exit and records only recovery", async point => {
+test.each(["sent", "append", "committed", "torn"])("%s restarts the same implementation and retains committed acknowledgements", async point => {
   const { spec } = (await scenarios(2, "preferences-write", true))[0]!;
   await withSeed(spec.seed, async box => {
     const path = join(box.state, "ui/fleet-preferences.jsonl");
@@ -106,6 +107,25 @@ test.each(["sent", "append", "committed", "torn"])("%s restarts the same impleme
     };
     const result = await recover(box, "rust", "fixture", spec, cutPoint(point), launch);
     expect(calls).toEqual(["fleet.nvimLayout.set", "kill", "exit", "fleet.nvimLayout", "exit"]);
-    expect(result.responses.map(r => r.result)).toEqual([point !== "torn"]);
+    expect(result.responses.map(r => r.result)).toEqual(point === "committed" ? [{ saved: true }, true] : [point !== "torn"]);
   });
+});
+
+test("committed recovery must return the acknowledged workflow UUID", async () => {
+  const { spec } = (await scenarios(2, "p2-workflow", true))[0]!;
+  const run = { id: randomUUID(), status: "active", name: "Parity run",
+    createdAt: "2026-12-15T00:00:00.123Z", updatedAt: "2026-12-15T00:00:00.123Z" };
+  const attempt = (id: string) => withSeed(spec.seed, async box => {
+    let first = true;
+    const launch: typeof converse = async (_box, _impl, _cmd, work) => {
+      const request = async () => {
+        if (first) await appendFile(join(box.state, "orchestration/workflow-runs.jsonl"), JSON.stringify({ ...run, id }) + "\n");
+        return { type: "response", id: 2, ok: true, result: first ? run : [{ ...run, id }] };
+      };
+      return work({ request, pushes: [] } as unknown as Wire, () => { first = false; });
+    };
+    return recover(box, "rust", "fixture", spec, cutPoint("committed"), launch);
+  });
+  expect((await attempt(run.id)).responses.map(r => r.result)).toEqual([run, [run]]);
+  await expect(attempt(randomUUID())).rejects.toThrow("acknowledged ID");
 });

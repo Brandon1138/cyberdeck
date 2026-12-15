@@ -2,6 +2,19 @@ import { createHash } from "node:crypto";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+export function utcMillis(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
+    && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
+// randomUUID() and Date.toISOString() in WorkflowService.create. Validate the
+// original fields, never serialize a parsed object back into the byte digest.
+export function validateRun(value: unknown) {
+  const { id, createdAt, updatedAt } = (value ?? {}) as Record<string, unknown>;
+  if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+    || !utcMillis(createdAt) || !utcMillis(updatedAt)) throw new Error("Invalid workflow ID or timestamp");
+}
+
 // The isolated wait covers terminal workers with no active intervention,
 // blocked continuation or report backlog. Any different signal needs a new fixture.
 export function snapshot(row: Record<string, unknown>) {
@@ -28,6 +41,8 @@ function completeRows(text: string, convert: (line: string) => string) {
 }
 
 export class WriteProofs {
+  private readonly instructions = new Set<string>();
+  private readonly activityKeys = new Set<string>();
   private readonly reports = new Map<string, string>();
   private readonly projections = new Map<string, string>();
   private head = hash([]);
@@ -36,12 +51,26 @@ export class WriteProofs {
 
   check() {
     if (this.count && !this.sawHead) throw new Error("Missing Strigoi head");
+    // Activity sorts before orchestration in the tree. Resolve the raw links
+    // after reading both journals, before accepting any normalized digest.
+    for (const key of this.activityKeys) {
+      if (!this.instructions.has(key)) throw new Error("Missing instruction for activity source " + key);
+    }
     for (const [id, digest] of this.projections) {
       if (digest !== this.reports.get(id)) throw new Error("Mismatched worker activity source " + id);
     }
   }
 
   disk(name: string, text: string): string {
+    if (name === "orchestration/workflow-runs.jsonl") return completeRows(text, line => {
+      if (line.trim()) validateRun(JSON.parse(line));
+      return line;
+    });
+    if (name === "orchestration/instructions.jsonl") return completeRows(text, line => {
+      const { id, status, updatedAt } = JSON.parse(line);
+      this.instructions.add(`instruction:${id}:${status}:${updatedAt}`);
+      return line;
+    });
     if (name.startsWith("orchestration/attention-v1/") && name.endsWith(".json")) {
       const row = JSON.parse(text);
       return replace(text, "snapshotId", row.snapshotId, snapshot(row));
@@ -76,8 +105,16 @@ export class WriteProofs {
       }
       return line;
     });
-    if (name === "activity/activity.jsonl") return completeRows(text, line => {
-      const { coordination, sourceHash } = JSON.parse(line);
+    if (/^activity\/activity(?:-segment-\d+)?\.jsonl$/.test(name)) return completeRows(text, line => {
+      const { coordination, sourceHash, sourceKey, instructionId, kind, occurredAt } = JSON.parse(line);
+      if (sourceKey?.startsWith("instruction:") || kind?.startsWith("instruction.")) {
+        const status = kind === "instruction.settled" ? "completed" : kind?.slice("instruction.".length);
+        if (!kind?.startsWith("instruction.") || !instructionId || !utcMillis(occurredAt)
+          || sourceKey !== `instruction:${instructionId}:${status}:${occurredAt}`) {
+          throw new Error("Invalid instruction activity source " + sourceKey);
+        }
+        this.activityKeys.add(sourceKey);
+      }
       if (coordination?.reportId !== "parity-progress" || coordination.state !== "received") return line;
       if (!/^[a-f0-9]{64}$/.test(sourceHash) || this.projections.has(coordination.reportId)) {
         throw new Error("Invalid worker report projection");
@@ -90,7 +127,7 @@ export class WriteProofs {
 }
 
 // Phase 2 source keys can contain generated audit IDs or instruction times.
-// Verify the raw SQLite commitments before omitting them from the logical index.
+// Verify the raw SQLite commitments before normalizing the logical index.
 // The independently compared activity journal retains the entire normalized input.
 export function verifyIndex(event: Record<string, unknown>, source: unknown, proof: unknown) {
   const { sequence, observedAt, ...fields } = event;
