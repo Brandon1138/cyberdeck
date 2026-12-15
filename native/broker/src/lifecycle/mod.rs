@@ -89,8 +89,8 @@ impl Startup {
             writer.reconcile(&state);
         }
         drop(state);
-        // Migration 0001 and liveness (p2-coord) run on the retained original
-        // catalog records before interrupted-process relabeling, in catalog order.
+        // Only migration sees the original retained records. Session liveness
+        // needs the recovered exit codes already available in the registry.
         let sessions = retained;
         crate::methods::leases::run_startup_migration(root, &sessions)
             .map_err(|e| std::io::Error::other(e.message))?;
@@ -100,7 +100,10 @@ impl Startup {
             state.discard_receipts();
             writer.reconcile(&state);
         }
-        crate::methods::leases::run_startup_liveness(root, &sessions)
+        let recovered = methods.reads(Arc::new(ReadContext {
+            state_dir: root.clone(),
+        }));
+        crate::methods::leases::lifecycle::observe_recovered(recovered)
             .map_err(|e| std::io::Error::other(e.message))?;
         // P2-MERGE(p2-orch): attach relevance, start orchestrator liveness with
         // registry + coordination + credential custody before attention recovery.

@@ -157,10 +157,12 @@ async function generate(root: string) {
   assert(second.handoffId);
   assert.equal(second.transferred[0]?.code, "ALREADY_CONTROLLED");
 
-  // The handoff feed is independent of the worker filter. Suppress runtime-dependent worker truth.
-  const poll = { actorSessionId: peer, workerId: primary };
+  // Compare a transferred lease too. The registry has no runtime truth.
+  const poll = { actorSessionId: peer, workerId: manual };
   const read = () => control.events(poll);
   const page = await step("agent.worker.events", poll, read, 0);
+  assert.equal(page.state[0]?.leaseState, "active");
+  assert.equal(page.state[0]?.leaseExpiresAt, "2026-12-15T00:00:30.000Z");
   assert.equal(page.handoffsHaveMore, true);
   assert.equal(page.handoffs?.length, 1);
   assert.equal(page.handoffs[0]?.handoffId, committed.handoffId);
@@ -168,6 +170,7 @@ async function generate(root: string) {
   const ack = { ...poll, acknowledgeHandoffIds: [committed.handoffId] };
   const acknowledge = () => control.events(ack);
   const acknowledged = await step("agent.worker.events", ack, acknowledge, 1);
+  assert.deepEqual(acknowledged.state, page.state);
   assert.equal(acknowledged.handoffs?.[0]?.handoffId, second.handoffId);
   assert.deepEqual(await step("agent.worker.events", ack, acknowledge, 0), acknowledged);
   const last = { ...poll, acknowledgeHandoffIds: [second.handoffId] };
@@ -238,6 +241,15 @@ async function generate(root: string) {
   const ttl = { mutationId: "expire-ttl", reason: "reporting heartbeat overdue" };
   const overdue = await step("expire", ttl, () => coordination.expireLeases(ttl), 1);
   assert.deepEqual(overdue.outcomes.map((o) => o.subjectId), [reporting]);
+
+  const unicode = { ...request, recipientSessionId: primary, mutationId: "unicode",
+    directive: "🙂".repeat(1025) + "\ud800" };
+  const moved = await step("fleet.workerHandoff", unicode, () => handoffs.handoff(unicode), 1);
+  assert(moved.committed && moved.handoffId);
+  const longReport = { workerId, eventId: "unicode", kind: "RISK" as const, summary: "🙂".repeat(513) };
+  assert.equal((await step("worker.event.submit", longReport, () => channel.submit(longReport), 1)).code, "accepted");
+  const seen = { actorSessionId: primary, workerId: manual, acknowledgeHandoffIds: [moved.handoffId] };
+  await step("agent.worker.events", seen, () => control.events(seen), 1);
 
   const reopened = new WorkerCoordinationService({ store, now: clock, idFactory, tokenFactory });
   await reopened.initialize();

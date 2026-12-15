@@ -20,6 +20,12 @@ pub(super) fn trim(s: &str) -> &str {
     s.trim_matches(js_space)
 }
 
+// Zod string bounds count Unicode code points. Each unpaired JS unit
+// contributes one error item, and a surrogate pair contributes one scalar.
+pub(crate) fn zod_len(s: &str) -> usize {
+    char::decode_utf16(crate::jsjson::utf16_units(s)).count()
+}
+
 pub(super) fn uuid(s: &str) -> bool {
     let b = s.as_bytes();
     s == "00000000-0000-0000-0000-000000000000"
@@ -95,13 +101,7 @@ fn normalize_inner(schema: &Value, value: &Value, key: &str, catalog: bool) -> R
                 s = trim(s);
             }
             if schema.get("maxLength").is_some() || schema.get("minLength").is_some() {
-                // Catalog Zod bounds count Unicode code points. Decode JS units to
-                // count lone surrogates and escaped sentinel characters once.
-                let len = if catalog {
-                    char::decode_utf16(crate::jsjson::utf16_units(s)).count()
-                } else {
-                    crate::jsjson::utf16_len(s)
-                } as u64;
+                let len = zod_len(s) as u64;
                 require(
                     len >= number(schema, "minLength")
                         && schema["maxLength"].as_u64().is_none_or(|n| len <= n),

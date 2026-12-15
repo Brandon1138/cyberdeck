@@ -265,11 +265,16 @@ fn rate_uses_inactive_timestamps_and_eviction_skips_pinned_and_other_workers() {
         })
         .collect::<Vec<_>>();
     events[128]["state"] = "closed".into();
-    let history = History::scan(events.iter().take(129).skip(109), WORKER);
+    let indexed = |events: &[Value]| {
+        let mut state = State::default();
+        apply_events(&mut state, events);
+        state.history(WORKER)
+    };
+    let history = indexed(&events[109..129]);
     assert!(history.rate_limited("2026-12-15T00:00:59.999Z"));
     assert!(!history.rate_limited("2026-12-15T00:01:00.000Z"));
     events[128]["state"] = "active".into();
-    let pinned = History::scan(events.iter(), WORKER);
+    let pinned = indexed(&events);
     assert!(
         pinned
             .enqueue(&report("full"), String::new(), NOW, || panic!("no ordinal"))
@@ -278,9 +283,9 @@ fn rate_uses_inactive_timestamps_and_eviction_skips_pinned_and_other_workers() {
     events[100]["kind"] = "RISK".into();
     events[110]["kind"] = "RISK".into();
     events.push(
-        json!({"workerId":"other","ordinal":1,"sequence":500,"state":"active","kind":"RISK"}),
+        json!({"workerId":"other","eventId":"other","ordinal":1,"sequence":500,"state":"active","kind":"RISK"}),
     );
-    let history = History::scan(events.iter(), WORKER);
+    let history = indexed(&events);
     assert_eq!(history.max_sequence, 256);
     let mut ordinal = 256;
     let (changes, _) = history
@@ -292,4 +297,46 @@ fn rate_uses_inactive_timestamps_and_eviction_skips_pinned_and_other_workers() {
     assert_eq!(changes[0]["eventId"], "110");
     assert_eq!(changes[0]["state"], "closed");
     assert_eq!(changes[1]["ordinal"], 258);
+}
+
+fn apply_events(state: &mut State, events: &[Value]) {
+    state
+        .apply(
+            json!({"subjects":[],"events":events,"checkpoints":[],"liveness":[],
+        "handoffs":[], "receipts":[]}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn incremental_history_replaces_active_versions_and_recomputes_changed_submissions() {
+    let mut state = State::default();
+    let mut events = (0..20)
+        .map(|i| {
+            json!({"workerId":WORKER, "eventId":i.to_string(),
+        "kind":"PROGRESS", "state":"active", "sequence":i+1, "ordinal":20-i, "receivedAt":NOW})
+        })
+        .collect::<Vec<_>>();
+    apply_events(&mut state, &events);
+    assert_eq!(state.history(WORKER).progress.unwrap()["eventId"], "19");
+    events[19]["state"] = "superseded".into();
+    events[18]["interventionRequired"] = true.into();
+    apply_events(&mut state, &events[18..]);
+    let history = state.history(WORKER);
+    assert_eq!(history.max_sequence, 20);
+    assert_eq!(history.active, 19);
+    assert_eq!(state.unresolved(WORKER), 1);
+    assert_eq!(history.progress.as_ref().unwrap()["eventId"], "18");
+    assert_eq!(history.evictable.as_ref().unwrap()["eventId"], "17");
+    assert!(history.rate_limited(NOW));
+    events[19]["workerId"] = "other".into();
+    events[18]["sequence"] = 18.into();
+    apply_events(&mut state, &events[18..]);
+    let changed = state.history(WORKER);
+    assert_eq!(changed.max_sequence, 18);
+    assert!(!changed.rate_limited(NOW));
+    // First insertion wins a tied sequence even if its ordinal is later.
+    assert_eq!(changed.progress.unwrap()["eventId"], "17");
+    assert_eq!(state.history("other").max_sequence, 20);
+    assert_eq!(state.history("other").active, 0);
 }

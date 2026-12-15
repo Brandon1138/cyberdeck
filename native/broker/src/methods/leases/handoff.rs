@@ -230,7 +230,7 @@ fn batch(
     // Check registry exits again at the point of the atomic ownership
     // decision. An exit during admission aborts every transfer, including
     // a manual worker whose temporary registration was never published.
-    let fresh = cx.hooks.records(cx.shared)?;
+    let fresh = cx.hooks.records(cx.pages)?;
     let exited: HashSet<_> = fresh
         .iter()
         .filter(|r| !r["exitCode"].is_null())

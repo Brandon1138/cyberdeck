@@ -33,7 +33,11 @@ async function checkpoint(): Promise<void> {
   const seed = new WorkerCoordinationStore(state, {
     now: () => stamp, idFactory: () => id(++n), checkpointBytes: Number.MAX_SAFE_INTEGER,
   });
-  await seed.append(source);
+  await seed.append({
+    ...source,
+    handoffs: [{ ...source.handoffs![0]!, directive: "🙂".repeat(1025) + "\ud800" }],
+    events: [{ ...event, summary: "🙂".repeat(513) }, ...source.events!.slice(1)],
+  });
   for (let i = 0; i < 68; ++i) {
     await seed.append(i === 12 ? { ...source, events } : middle);
   }

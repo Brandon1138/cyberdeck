@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     sync::Barrier,
 };
 use uuid::Uuid;
@@ -83,6 +83,26 @@ fn crash_before_sync_ignores_suffix_and_repairs_only_before_valid_append() {
 }
 
 #[test]
+fn private_mode_repair_is_selected_before_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shared = shared(root);
+    let path = WorkerCoordinationStore::new(root).path;
+    let writer = Writer::default();
+    writer
+        .locked(root, &shared, |j| j.append(envelope(1)))
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    writer.locked(root, &shared, |_| Ok(())).unwrap();
+    assert_eq!(mode(&path), 0o644);
+    writer
+        .locked(root, &shared, |j| j.append(envelope(2)))
+        .unwrap();
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(fs::read(path).unwrap(), CRASH);
+}
+
+#[test]
 fn validates_own_batches_external_edits_and_retries_after_failure() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -117,9 +137,23 @@ fn validates_own_batches_external_edits_and_retries_after_failure() {
     assert_eq!(code(failure), "DUPLICATE_TRANSACTION_ID");
     assert_eq!(fs::read_to_string(&path).unwrap(), duplicate);
     fs::write(&path, &complete).unwrap();
+    writer
+        .locked(root, &shared, |j| {
+            assert!(j.can_continue());
+            fs::write(&path, &duplicate).unwrap();
+            assert!(!j.can_continue(), "same-size overwrite must end a batch");
+            Ok(())
+        })
+        .unwrap();
+    let failure = writer
+        .locked(root, &shared, |j| j.append(envelope(4)))
+        .unwrap_err();
+    assert_eq!(code(failure), "DUPLICATE_TRANSACTION_ID");
+    fs::write(&path, &complete).unwrap();
     let conflict = writer
         .locked(root, &shared, |j| {
             fs::write(&path, b"{}\n").unwrap();
+            assert!(!j.can_continue());
             j.append(envelope(4))
         })
         .unwrap_err();
@@ -180,7 +214,11 @@ fn large_fixture(path: &Path) {
     let mut row = jsjson::document(std::str::from_utf8(line).unwrap()).unwrap();
     let mut output = files::open_private_append_file(path).unwrap();
     row["transactionId"] = id(1).into();
-    output.write_all(&wire::line(&row).unwrap()).unwrap();
+    let mut first = Document(jsjson::clone_value(&row));
+    first["handoffs"][0]["directive"] =
+        jsjson::parse(&format!(r#""{}\ud800""#, "🙂".repeat(1025))).unwrap();
+    first["events"][0]["summary"] = "🙂".repeat(513).into();
+    output.write_all(&wire::line(&first).unwrap()).unwrap();
 
     let mut events = row["events"][0].clone();
     events["structuredFacts"] = json!({});

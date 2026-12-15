@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     jsjson::{self, Document, Js},
-    store::{OrchestratorStore, Result, ThreadTranscriptStore},
+    store::{OrchestratorStore, Result, ThreadTranscriptStore, coordination_write::Publication},
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -31,6 +31,7 @@ pub(crate) struct Shared {
     config: Mutex<Option<Arc<Document>>>,
     catalog: Mutex<Option<Arc<Catalog>>>,
     replay: Mutex<Option<Replay>>,
+    pub(crate) publication: std::sync::OnceLock<Publication>,
     generations: [AtomicU64; 3],
 }
 
@@ -95,6 +96,7 @@ impl Shared {
             config: Mutex::default(),
             catalog: Mutex::default(),
             replay: Mutex::default(),
+            publication: Default::default(),
             generations: Default::default(),
         })
     }
@@ -174,16 +176,19 @@ impl Shared {
     }
 
     pub(super) fn with_replay<T>(&self, read: impl FnOnce(&mut History) -> Result<T>) -> Result<T> {
+        let fence = self.publication.get().map(|p| p.reader(self)).transpose()?;
         let mut cache = self.replay.lock();
         let generation = self.generation(Cache::Replay);
         if cache.as_ref().is_none_or(|r| r.generation != generation) {
             let prior = cache.take().map(|r| r.history);
-            let history = History::refresh(&self.ctx.state_dir, prior)?;
+            let history =
+                Publication::refresh(self, || History::refresh(&self.ctx.state_dir, prior))?;
             *cache = Some(Replay {
                 history,
                 generation,
             });
         }
+        drop(fence);
         let history = &mut cache.as_mut().expect("initialized above").history;
         // Only the sessions closure may add synthetic legacy registrations.
         // Never allow them to escape into agents or the next durable suffix.

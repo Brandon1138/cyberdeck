@@ -164,7 +164,7 @@ fn inspect(schema: &Value, input: Option<&Value>, path: &mut Vec<Value>, issues:
     let size = match value {
         Value::Array(a) => a.len() as f64,
         Value::String(s) => {
-            jsjson::utf16_len(if schema["x-trim"] == true { trim(s) } else { s }) as f64
+            super::zod_len(if schema["x-trim"] == true { trim(s) } else { s }) as f64
         }
         Value::Number(n) => n.as_f64().unwrap_or_default(),
         _ => f64::NAN,

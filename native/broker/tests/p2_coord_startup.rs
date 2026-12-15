@@ -95,3 +95,42 @@ fn controller_scope_does_not_come_from_an_unbound_parent() {
     assert!(state.subjects[0]["lease"].get("controller").is_none());
     assert!(state.subjects[0]["lease"].get("tokenHash").is_none());
 }
+
+#[test]
+fn writable_startup_observes_recovered_exit_once_and_keeps_migration_input() {
+    use cyberdeck_broker::{lifecycle::Startup, paths::AppPaths, store::SessionStore};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let paths = AppPaths {
+        app_state_directory: root.into(),
+        broker_socket_path: root.join("unused.sock"),
+    };
+    let bindings = root.join("orchestration/bindings.jsonl");
+    files::ensure_private_directory(bindings.parent().unwrap()).unwrap();
+    fs::write(&bindings, include_bytes!("oracles/p2-coord/bindings.jsonl")).unwrap();
+    let data = jsjson::document(include_str!("oracles/p2-coord/cases.json")).unwrap();
+    let actor = &data["sessions"][0];
+    let child = &data["sessions"][4];
+    assert_eq!(child["parentSessionId"], actor["id"]);
+    let mut catalog = SessionStore::new(root);
+    for record in [actor, child] {
+        assert!(record["exitCode"].is_null());
+        catalog.put(record).unwrap();
+    }
+    let store = WorkerCoordinationStore::new(root);
+    drop(Startup::shadow(paths.clone()).unwrap());
+    assert!(!store.path.exists());
+    drop(Startup::recover(paths.clone()).unwrap());
+    let state = store.replay_copy().unwrap();
+    assert_eq!(state.subjects.len(), 1);
+    assert_eq!(state.subjects[0]["lifecycle"], "working");
+    let observation = state
+        .liveness
+        .iter()
+        .find(|r| r["session"]["sessionId"] == actor["id"])
+        .unwrap();
+    assert_eq!(observation["state"], "disconnected");
+    let bytes = fs::read(&store.path).unwrap();
+    drop(Startup::recover(paths).unwrap());
+    assert_eq!(fs::read(store.path).unwrap(), bytes);
+}

@@ -25,6 +25,7 @@ async fn socket_coordination_mutations_and_acknowledgement_replay() {
         .find(|s| s["params"].get("acknowledgeHandoffIds").is_some())
         .unwrap();
     fs::write(root.join(LOG), prefix(num(&ack["lines"]) as usize - 1)).unwrap();
+    projection::pending(&Service::startup(root), MANUAL);
     let registry = MethodRegistry::for_state_mode(&paths, None, true).unwrap();
     let server = BrokerServer::bind(&paths.broker_socket_path, registry)
         .await
@@ -42,8 +43,10 @@ async fn socket_coordination_mutations_and_acknowledgement_replay() {
     );
     let request = json!({"actorSessionId":PEER,"workerId":WORKER,"scope":"worker","action":"acquire","reason":"recover","mutationId":"socket-lease"});
     for (i, (method, params)) in [
-        (EVENTS, json!({"actorSessionId":PEER})),
+        ("agent.notifications.peek", json!({"actorSessionId": PEER})),
+        (EVENTS, json!({"actorSessionId":PEER, "workerId":MANUAL})),
         (EVENTS, ack["params"].clone()),
+        ("agent.notifications.peek", json!({"actorSessionId": PEER})),
         (EVENTS, ack["params"].clone()),
         (LEASE, request.clone()),
         (LEASE, request),
@@ -67,18 +70,21 @@ async fn socket_coordination_mutations_and_acknowledgement_replay() {
         .unwrap();
         let response = jsjson::document(&reply).unwrap();
         let result = &response["result"];
+        if method == EVENTS {
+            assert_eq!(result["state"][0]["pendingCheckpoints"], 1);
+        }
         match i {
-            0 => assert_eq!(
+            1 => assert_eq!(
                 result["handoffs"][0]["handoffId"],
                 ack["params"]["acknowledgeHandoffIds"][0]
             ),
-            1 | 2 => assert_eq!(
+            2 | 4 => assert_eq!(
                 result["acknowledgedHandoffIds"],
                 ack["params"]["acknowledgeHandoffIds"]
             ),
-            3 | 4 => assert_eq!(result["idempotentReplay"], i == 4),
-            5 => assert_eq!(response["error"]["code"], "INVALID_REQUEST"),
-            6 => assert_eq!(response["error"]["code"], "RECIPIENT_NOT_LIVE"),
+            5 | 6 => assert_eq!(result["idempotentReplay"], i == 6),
+            7 => assert_eq!(response["error"]["code"], "INVALID_REQUEST"),
+            8 => assert_eq!(response["error"]["code"], "RECIPIENT_NOT_LIVE"),
             _ => assert_eq!(response["ok"], true),
         }
     }

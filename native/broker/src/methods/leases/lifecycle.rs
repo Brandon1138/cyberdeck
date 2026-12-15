@@ -4,40 +4,53 @@ use super::*;
 /// pre-recovery records used for the migration). Session update subscriptions
 /// and in-flight resident replacement belong to the runtime.
 pub fn run_startup_liveness(state_dir: &Path, records: &[Value]) -> MethodResult {
-    Service::startup(state_dir).run(records.iter().cloned().map(Arc::new).collect(), |cx| {
-        let mut current = IndexMap::new();
-        let bindings = cx.shared.bindings.lock().list().map_err(store_error)?;
-        for b in &bindings {
-            let id = text(&b["sessionId"]);
-            let c = controller(b);
-            current.insert(
-                text(&c["controllerId"]).to_owned(),
-                (c, id.to_owned(), b["kind"] == "resident"),
-            );
-        }
-        let removed: Vec<_> = cx
-            .state()
-            .liveness
-            .values()
-            .filter(|o| {
-                o.get("session").is_some()
-                    && !current.contains_key(text(&o["controller"]["controllerId"]))
-            })
-            .cloned()
-            .collect();
-        for obs in removed {
-            cx.observe_session(
-                &obs["controller"],
-                text(&obs["session"]["sessionId"]),
-                true,
-                false,
-            )?;
-        }
-        for (c, id, resident) in current.values() {
-            cx.observe_session(c, id, false, *resident)?;
-        }
-        Ok(Value::Null)
-    })
+    Service::startup(state_dir).run(
+        records.iter().cloned().map(Arc::new).collect(),
+        observe_bindings,
+    )
+}
+
+/// Startup has already recovered interrupted generations. Observe the same
+/// retained records used by the writable registry, never the migration input.
+pub(crate) fn observe_recovered(shared: Arc<Shared>) -> MethodResult {
+    let service = Service::new(shared);
+    let records = service.hooks.records(&service.pages)?;
+    service.run(records, observe_bindings)
+}
+
+fn observe_bindings(cx: &mut Context<'_>) -> MethodResult {
+    let mut current = IndexMap::new();
+    let bindings = cx.shared.bindings.lock().list().map_err(store_error)?;
+    for b in &bindings {
+        let id = text(&b["sessionId"]);
+        let c = controller(b);
+        current.insert(
+            text(&c["controllerId"]).to_owned(),
+            (c, id.to_owned(), b["kind"] == "resident"),
+        );
+    }
+    let removed: Vec<_> = cx
+        .state()
+        .liveness
+        .values()
+        .filter(|o| {
+            o.get("session").is_some()
+                && !current.contains_key(text(&o["controller"]["controllerId"]))
+        })
+        .cloned()
+        .collect();
+    for obs in removed {
+        cx.observe_session(
+            &obs["controller"],
+            text(&obs["session"]["sessionId"]),
+            true,
+            false,
+        )?;
+    }
+    for (c, id, resident) in current.values() {
+        cx.observe_session(c, id, false, *resident)?;
+    }
+    Ok(Value::Null)
 }
 
 /// P2-MERGE(p2-orch): after the binding reset fsync and attention removal,
