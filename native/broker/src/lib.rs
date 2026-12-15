@@ -4,6 +4,7 @@
 //! - `protocol`, `server`, `lifecycle`, `paths`  — track R1 (spine)
 //! - `store`                                     — track R2 (persistence)
 //! - `projection`, `methods`                     — track R3 (read path, Phase 1 wave 2)
+pub mod jsjson;
 pub mod lifecycle;
 pub mod methods;
 pub mod paths;

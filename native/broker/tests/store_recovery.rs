@@ -27,7 +27,8 @@ fn copy_activity(dest: &Path) -> Result<()> {
 
 #[test]
 fn same_rejections_and_line_numbers_as_typescript() -> Result<()> {
-    let ts: Value = serde_json::from_slice(include_bytes!("fixtures/store/ts/expected.json"))?;
+    let ts: Value =
+        cyberdeck_broker::jsjson::parse(include_str!("fixtures/store/ts/expected.json"))?;
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     for case in ts["failures"].as_array().unwrap() {
@@ -37,16 +38,31 @@ fn same_rejections_and_line_numbers_as_typescript() -> Result<()> {
             LeaseStore::new(root).load().map(drop)
         } else if path.contains("coordination") {
             WorkerCoordinationStore::new(root).replay_copy().map(drop)
+        } else if path.contains("instructions") {
+            InstructionStore::new(root).list(None).map(drop)
         } else {
             OrchestratorNotificationStore::load(root).map(drop)
         };
         match result {
             Ok(()) => assert_eq!(case["code"], "OK", "{case}"),
-            Err(StoreError::Record { code, line }) => {
-                assert_eq!(case["code"], code, "{case}");
-                assert_eq!(case["line"], line, "{case}");
+            Err(error) => {
+                if let Some(code) = case.get("code") {
+                    assert_eq!(code, error.code(), "{case}");
+                }
+                assert_eq!(case["line"], json!(error.line()), "{case}");
+                let message = case["message"]
+                    .as_str()
+                    .unwrap()
+                    .replace("<state>", &root.to_string_lossy());
+                assert_eq!(error.to_string(), message, "{path}");
+                if path.contains("coordination") {
+                    let evidence = WorkerCoordinationStore::new(root)
+                        .read_evidence()
+                        .unwrap_err();
+                    assert_eq!(evidence.to_string(), message);
+                    assert_eq!(evidence.code(), error.code());
+                }
             }
-            Err(other) => panic!("{other}: {case}"),
         }
     }
     Ok(())
@@ -363,5 +379,29 @@ fn activity_legacy_migration_resume_and_prepared_prefix() -> Result<()> {
         "ACTIVITY_SEGMENT_CONFLICT"
     );
     assert_eq!(fs::read_to_string(root.join("activity.jsonl"))?, bytes);
+    Ok(())
+}
+
+#[test]
+fn notification_offsets_distinguish_physical_lf_from_ts_decoded_byte_count() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = "orchestration/orchestrator-notifications-v1.jsonl";
+    let ts = cyberdeck_broker::jsjson::parse(include_str!("fixtures/store/ts/expected.json"))?;
+    let mut bytes = rust(path).into_bytes();
+    let at = bytes.windows(4).position(|s| s == b"done").unwrap();
+    bytes[at] = 0xff;
+    assert_eq!(bytes.len(), 464);
+    bytes.extend_from_slice(b"{xyz");
+    write(dir.path(), path, &bytes)?;
+    let store = OrchestratorNotificationStore::load(dir.path())?;
+    assert_eq!(
+        store.list_pending("inbox", 0, 10, None, None)[0]["summary"],
+        "�one"
+    );
+    assert_eq!(store.boundary.committed_bytes, 464);
+    assert_eq!(store.boundary.tail_bytes, 4);
+    assert_eq!(store.boundary.complete_bytes, 466);
+    assert_eq!(ts["damagedBytes"], store.boundary.complete_bytes);
+    assert_eq!(fs::read(dir.path().join(path))?, bytes);
     Ok(())
 }

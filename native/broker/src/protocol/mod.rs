@@ -1,6 +1,5 @@
 //! Server-side wire contract from src/broker/protocol/{frames,jsonl}.ts.
 mod jsonl;
-mod syntax;
 mod validate;
 mod value;
 
@@ -47,14 +46,11 @@ pub enum ClientFrame {
     },
 }
 
-#[derive(Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error, Serialize)]
 #[error("{message}")]
 pub struct RpcError {
     pub code: String,
     pub message: String,
-    // V8 can slice a string in the middle of a surrogate pair. Preserve the
-    // exact JSON string for the wire when Rust's display text is lossy.
-    wire_message: Option<String>,
 }
 
 impl RpcError {
@@ -62,26 +58,11 @@ impl RpcError {
         Self {
             code: code.into(),
             message: message.into(),
-            wire_message: None,
         }
     }
 
     pub fn invalid_frame(message: impl Into<String>) -> Self {
         Self::new("INVALID_FRAME", message)
-    }
-}
-
-impl Serialize for RpcError {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("code", &self.code)?;
-        if let Some(raw) = &self.wire_message {
-            let quoted: &RawValue = serde_json::from_str(raw).map_err(serde::ser::Error::custom)?;
-            map.serialize_entry("message", quoted)?;
-        } else {
-            map.serialize_entry("message", &self.message)?;
-        }
-        map.end()
     }
 }
 

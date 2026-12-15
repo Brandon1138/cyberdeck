@@ -15,7 +15,7 @@ pub(super) fn load(path: &Path) -> Result<Value, BrokerError> {
         Err(error) => return Err(error.into()),
     };
     let text = String::from_utf8_lossy(&source);
-    serde_json::from_str::<&RawValue>(&text)
+    crate::jsjson::raw::<&RawValue>(&text)
         .ok()
         .and_then(config)
         .ok_or_else(|| BrokerError::InvalidConfig(path.to_owned()))
@@ -28,10 +28,10 @@ enum Missing {
 }
 use Missing::{Default, Optional, Required};
 type Parser = fn(&RawValue) -> Option<Value>;
-type Fields<'a> = HashMap<String, &'a RawValue>;
+type Fields<'a> = HashMap<crate::jsjson::Key, &'a RawValue>;
 
 fn object(raw: &RawValue, strict: bool, rules: &[(&str, Missing, Parser)]) -> Option<Value> {
-    let mut fields: Fields = serde_json::from_str(raw.get()).ok()?;
+    let mut fields: Fields = crate::jsjson::raw(raw.get()).ok()?;
     let mut out = Map::new();
     for &(key, ref missing, parse) in rules {
         let value = match fields.remove(key) {
@@ -63,7 +63,7 @@ fn config(raw: &RawValue) -> Option<Value> {
             ("workerStallSeconds", Default(json!(60)), positive_integer),
             (
                 "threadRetention",
-                Default(retention(serde_json::from_str("{}").ok()?)?),
+                Default(retention(crate::jsjson::raw("{}").ok()?)?),
                 retention,
             ),
             (
@@ -77,9 +77,7 @@ fn config(raw: &RawValue) -> Option<Value> {
 }
 
 fn string(raw: &RawValue) -> Option<Value> {
-    serde_json::from_str::<String>(raw.get())
-        .ok()
-        .map(Value::String)
+    crate::jsjson::string(raw.get()).ok().map(Value::String)
 }
 
 fn text_if(raw: &RawValue, check: impl FnOnce(&str) -> bool) -> Option<Value> {
@@ -88,9 +86,7 @@ fn text_if(raw: &RawValue, check: impl FnOnce(&str) -> bool) -> Option<Value> {
 }
 
 fn boolean(raw: &RawValue) -> Option<Value> {
-    serde_json::from_str::<bool>(raw.get())
-        .ok()
-        .map(Value::Bool)
+    crate::jsjson::raw::<bool>(raw.get()).ok().map(Value::Bool)
 }
 
 fn number(raw: &RawValue) -> Option<f64> {
@@ -184,9 +180,9 @@ fn sentry(raw: &RawValue) -> Option<Value> {
 }
 
 fn record(raw: &RawValue, parse: impl Fn(&str, &RawValue) -> Option<Value>) -> Option<Value> {
-    let fields: Fields = serde_json::from_str(raw.get()).ok()?;
+    let fields: Fields = crate::jsjson::raw(raw.get()).ok()?;
     let mut out = Map::new();
-    for (key, raw) in fields {
+    for (crate::jsjson::Key(key), raw) in fields {
         // Zod's record parser skips the prototype setter.
         if key != "__proto__" {
             let value = parse(&key, raw)?;
@@ -201,7 +197,7 @@ fn absolute(raw: &RawValue) -> Option<Value> {
 }
 
 fn authentication(provider: &str, raw: &RawValue) -> Option<Value> {
-    let fields: Fields = serde_json::from_str(raw.get()).ok()?;
+    let fields: Fields = crate::jsjson::raw(raw.get()).ok()?;
     match string(fields.get("kind")?)?.as_str()? {
         "api-key" => object(
             raw,
@@ -346,7 +342,7 @@ mod tests {
     #[test]
     fn matches_load_broker_runtime_config_including_defaults_and_refinements() {
         let cases: Vec<Value> =
-            serde_json::from_str(include_str!("../../tests/fixtures/config-oracle.json")).unwrap();
+            crate::jsjson::raw(include_str!("../../tests/fixtures/config-oracle.json")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         assert!(cases.len() > 100);

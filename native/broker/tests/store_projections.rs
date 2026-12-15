@@ -15,7 +15,7 @@ fn root() -> &'static Path {
     ))
 }
 fn expected() -> Value {
-    serde_json::from_slice(include_bytes!("fixtures/store/ts/expected.json")).unwrap()
+    cyberdeck_broker::jsjson::parse(include_str!("fixtures/store/ts/expected.json")).unwrap()
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn preferences_detaches_and_bindings() -> Result<()> {
     let e = expected();
     let prefs = FleetPreferenceStore::new(root()).load()?;
     assert_eq!(json!(prefs), e["fleet"]);
-    assert_eq!(prefs.list_projects(), vec!["/work"]);
+    assert_eq!(json!(prefs.list_projects()), e["projectOrder"]);
     assert_eq!(json!(FleetDetachStore::new(root()).load()?), e["detaches"]);
     let mut bindings = OrchestratorStore::new(root());
     assert_eq!(bindings.resident_state()?, e["resident"]["state"]);
@@ -129,7 +129,7 @@ fn coordination_leases_and_evidence() -> Result<()> {
 fn notifications_replacement_capacity_selective_ack_and_prefix() -> Result<()> {
     let e = expected();
     let store = OrchestratorNotificationStore::load(root())?;
-    assert_eq!(store.controllers(), ["full", "inbox"]);
+    assert_eq!(store.controllers(), ["full", "inbox", "split"]);
     for id in store.controllers() {
         assert_eq!(
             json!({
@@ -177,15 +177,13 @@ fn native_frames() -> Result<()> {
             .map(|v| vec![v])
             .unwrap_or_else(|| stops.observe(line, now));
         assert_eq!(json!(turns), f["completed"]);
-        assert_eq!(
-            json!(parse_native_activity(
-                f["provider"].as_str().unwrap(),
-                line,
-                i as u64,
-                &turns
-            )),
-            f["activity"]
-        );
+        let actual = json!(parse_native_activity(
+            f["provider"].as_str().unwrap(),
+            line,
+            i as u64,
+            &turns
+        ));
+        assert_eq!(stringify(&actual)?, stringify(&f["activity"])?);
     }
     Ok(())
 }
@@ -266,6 +264,106 @@ fn bound_provider_reads_and_telemetry() -> Result<()> {
             assert_eq!(observed["turns"], sample["turns"]);
             assert_eq!(observed["activity"], sample["activity"]);
             assert_eq!(observed["evidence"], sample["evidence"]);
+            assert_eq!(
+                stringify(&observed["evidence"])?.as_bytes(),
+                sample["evidenceJson"].as_str().unwrap().as_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_emoji_in_real_ts_inbox_and_rotated_receipt_roundtrips_to_the_wire() -> Result<()> {
+    use cyberdeck_broker::jsjson::utf16_len;
+    use cyberdeck_broker::protocol::{ServerFrame, encode_frame};
+    let ts = expected();
+    let inbox = OrchestratorNotificationStore::load(root())?;
+    let split = inbox.list_pending("split", 0, 10, None, None);
+    assert_eq!(split.len(), 1);
+    assert_eq!(utf16_len(split[0]["summary"].as_str().unwrap()), 512);
+    assert!(stringify(&split[0])?.contains(r#"\ud83d"#));
+    let id = "00000000-0000-4000-8000-000000000071";
+    let mut threads = ThreadTranscriptStore::new(root());
+    assert_eq!(threads.read(id, 0, 10)?["events"], json!([]));
+    let ledger = threads.read_completion_ledger(id)?;
+    assert_eq!(ledger, ts["rotated"]);
+    assert!(!threads.rejected_ledgers.contains_key(id));
+    assert_eq!(ledger["completedTurns"], 1);
+    assert_eq!(ledger["instructionTargets"][0]["expectedTurn"], 1);
+    let text = &ledger["turns"][0]["text"];
+    assert_eq!(
+        stringify(text)?,
+        format!(
+            r#""[receipt elision; original length 6001]\n\ude80{}""#,
+            "x".repeat(5999)
+        )
+    );
+    let expected = format!(
+        "{{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{}}}\n",
+        stringify(text)?
+    );
+    let frame = ServerFrame::Response {
+        id: 1,
+        outcome: Ok(text.clone()),
+    };
+    assert_eq!(encode_frame(&frame)?, expected.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn ts_receipt_result_survives_deep_replay_and_evidence() -> Result<()> {
+    let ts = expected();
+    let mut file = WorkerCoordinationStore::new(root()).replay_copy()?;
+    let receipt = file.receipts[0]["result"].take();
+    let body = format!("{}{}{}", "[".repeat(130), r#"{"ok":true}"#, "]".repeat(130));
+    assert_eq!(stringify(&receipt)?, body);
+    assert_eq!(
+        stringify(&ts["coordination"]["receipts"][0]["result"])?,
+        body
+    );
+    // Also cover a much deeper unknown field. No recursive drop in evidence
+    // mode, schema stripping, or the version rejection path.
+    let temp = tempfile::tempdir()?;
+    let store = WorkerCoordinationStore::new(temp.path());
+    fs::create_dir(temp.path().join("orchestration"))?;
+    let bytes = fs::read(root().join("orchestration/worker-coordination-v1.jsonl"))?;
+    let first = String::from_utf8_lossy(&bytes);
+    let first = first.lines().next().unwrap().trim_end_matches('}');
+    let deep = format!("{}null{}", "[".repeat(8192), "]".repeat(8192));
+    let receipt = format!(
+        r#"{{"mutationId":"deep","operation":"handoff","recordedAt":"2026-12-15T00:00:00Z","result":{deep}}}"#
+    );
+    let write = |tail: &str| {
+        fs::write(
+            &store.path,
+            format!("{first},\"receipts\":[{receipt}{tail}]}}\n"),
+        )
+    };
+    write("")?;
+    let mut state = store.replay_copy()?;
+    assert_eq!(stringify(&state.receipts[0]["result"])?, deep);
+    state.discard_receipts();
+    assert!(state.receipts.is_empty());
+    assert!(store.read_evidence()?.events.is_empty());
+    write(",{}")?;
+    assert_eq!(store.replay_copy().unwrap_err().code(), "STORE_CORRUPT");
+    assert_eq!(store.read_evidence().unwrap_err().code(), "STORE_CORRUPT");
+    for (inner, supported) in [("null", true), (r#"{"schemaVersion":8}"#, false)] {
+        let deep = format!("{}{inner}{}", "[".repeat(8192), "]".repeat(8192));
+        fs::write(&store.path, format!("{first},\"extension\":{deep}}}\n"))?;
+        if supported {
+            assert!(store.read_evidence()?.events.is_empty());
+            assert!(store.replay_copy()?.receipts.is_empty());
+        } else {
+            assert_eq!(
+                store.read_evidence().unwrap_err().code(),
+                "SCHEMA_VERSION_UNSUPPORTED"
+            );
+            assert_eq!(
+                store.replay_copy().unwrap_err().code(),
+                "SCHEMA_VERSION_UNSUPPORTED"
+            );
         }
     }
     Ok(())

@@ -222,3 +222,67 @@ fn copied_discovery_requires_unique_launch_evidence_and_never_rebinds() -> Resul
     assert!(!root.join("threads").try_exists()?);
     Ok(())
 }
+
+#[test]
+fn malformed_complete_frames_keep_independent_model_and_usage_observations() -> Result<()> {
+    let ts = cyberdeck_broker::jsjson::parse(include_str!("fixtures/store/ts/expected.json"))?;
+    let dir = tempfile::tempdir()?;
+    for provider in ["codex", "claude"] {
+        let path = dir.path().join(provider);
+        let sample = &ts["native"][provider];
+        let damaged = &ts[format!("{provider}Damaged")];
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/store/ts/samples/{provider}.jsonl")),
+            &path,
+        )?;
+        let mut r = NativeTranscriptReader::new(BoundSource {
+            path: path.clone(),
+            provider: provider.into(),
+            session_id: sample["sessionId"].as_str().unwrap().into(),
+            native_session_id: sample["nativeSessionId"].as_str().unwrap().into(),
+            cwd: "/work".into(),
+        });
+        r.refresh_observations(AT)?;
+        assert_eq!(r.read_observed_model().as_ref(), Some(&sample["model"]));
+        let mut out = files::open_private_append_file(&path)?;
+        out.write_all(damaged["suffix"].as_str().unwrap().as_bytes())?;
+        for _ in 0..2 {
+            assert_eq!(
+                r.refresh(&Value::Null, AT).unwrap_err().code(),
+                "NATIVE_FRAME_INVALID"
+            );
+            assert!(r.read_transcript_messages().is_empty());
+            assert!(ids(&r)?.as_array().unwrap().is_empty());
+            assert_eq!(r.read_observed_model().as_ref(), Some(&damaged["model"]));
+            assert_eq!(r.read_provider_budget_telemetry(true), damaged["weekly"]);
+        }
+        if provider == "codex" {
+            writeln!(out, "\n{}", meta())?;
+            assert_eq!(
+                r.refresh_observations(AT).unwrap_err().code(),
+                "NATIVE_BINDING_CONFLICT"
+            );
+            assert!(r.read_observed_model().is_none());
+            assert_eq!(r.read_provider_budget_telemetry(true), json!({}));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_line_after_only_claude_model_does_not_erase_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("claude.jsonl");
+    fs::write(
+        &file,
+        "{\"type\":\"assistant\",\"message\":{\"model\":\"example\"}}\nbad\n",
+    )?;
+    let mut r = reader(&file, "claude");
+    assert_eq!(
+        r.refresh(&Value::Null, AT).unwrap_err().code(),
+        "NATIVE_FRAME_INVALID"
+    );
+    assert_eq!(r.read_observed_model(), Some(json!({"model":"example"})));
+    Ok(())
+}

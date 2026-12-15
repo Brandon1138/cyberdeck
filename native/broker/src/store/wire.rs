@@ -1,14 +1,16 @@
 //! Zod input schemas, generated with write-store-fixtures.ts. The subset
 //! emitted by the generator is deliberately small. Zod object order, defaults,
 //! stripping and strict objects are all significant for persisted hashes.
+mod diagnostics;
 use super::{Result, corrupt, list, number, require, string};
+pub(super) use diagnostics::diagnostics;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 static SCHEMAS: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("schemas.json")).expect("compiled store schemas")
+    crate::jsjson::parse(include_str!("schemas.json")).expect("compiled store schemas")
 });
 
 pub(super) fn js_space(c: char) -> bool {
@@ -34,10 +36,7 @@ pub(super) fn uuid(s: &str) -> bool {
             && b"89abAB".contains(&b[19]))
 }
 
-pub(super) fn millis(s: &str) -> Option<i64> {
-    let parsed = OffsetDateTime::parse(s, &Rfc3339).ok()?;
-    Some(parsed.unix_timestamp_nanos().div_euclid(1_000_000) as i64)
-}
+pub(super) use crate::jsjson::date_parse_ms as millis;
 
 fn timestamp(s: &str, offset: bool) -> bool {
     let b = s.as_bytes();
@@ -46,7 +45,7 @@ fn timestamp(s: &str, offset: bool) -> bool {
         && b[16] == b':'
         && b[17] < b'6'
         && (s.ends_with('Z') || (offset && matches!(b[b.len() - 6], b'+' | b'-')))
-        && millis(s).is_some()
+        && OffsetDateTime::parse(s, &Rfc3339).is_ok()
 }
 
 pub(super) fn parse(name: &str, input: &Value) -> Result<Value> {
@@ -75,13 +74,16 @@ fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
                         .as_u64()
                         .is_none_or(|n| items.len() as u64 <= n),
             )?;
-            Value::Array(
-                items
-                    .iter()
-                    .filter(|item| key != "capabilities" || **item != "worker.start.cursor")
-                    .map(|item| normalize(&schema["items"], item, key))
-                    .collect::<Result<_>>()?,
-            )
+            // If a later child fails validation the partial array may
+            // already own an arbitrarily deep receipt.result.
+            let mut array = crate::jsjson::Document(Value::Array(Vec::with_capacity(items.len())));
+            let out = array.as_array_mut().ok_or_else(corrupt)?;
+            for item in items {
+                if key != "capabilities" || *item != "worker.start.cursor" {
+                    out.push(normalize(&schema["items"], item, key)?);
+                }
+            }
+            array.into_value()
         }
         Some("string") => {
             let mut s = value.as_str().ok_or_else(corrupt)?;
@@ -89,7 +91,7 @@ fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
                 s = trim(s);
             }
             if schema.get("maxLength").is_some() || schema.get("minLength").is_some() {
-                let len = s.encode_utf16().count() as u64;
+                let len = crate::jsjson::utf16_len(s) as u64;
                 require(
                     len >= number(schema, "minLength")
                         && schema["maxLength"].as_u64().is_none_or(|n| len <= n),
@@ -140,21 +142,18 @@ fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
         Some("number" | "integer") => {
             let f = value.as_f64().ok_or_else(corrupt)?;
             require(
-                (ty != "integer" || f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0)
+                (ty != "integer"
+                    || f.fract() == 0.0 && f.abs() <= crate::jsjson::MAX_SAFE_INTEGER as f64)
                     && schema["minimum"].as_f64().is_none_or(|v| f >= v)
                     && schema["maximum"].as_f64().is_none_or(|v| f <= v)
                     && schema["exclusiveMinimum"].as_f64().is_none_or(|v| f > v)
                     && schema["exclusiveMaximum"].as_f64().is_none_or(|v| f < v),
             )?;
-            if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
-                Value::from(f as i64)
-            } else {
-                value.clone()
-            }
+            crate::jsjson::number(f)
         }
         Some("null") if value.is_null() => Value::Null,
         Some("boolean") if value.is_boolean() => value.clone(),
-        None if schema.as_object().is_some_and(Map::is_empty) => value.clone(),
+        None if schema.as_object().is_some_and(Map::is_empty) => crate::jsjson::clone_value(value),
         _ => return Err(corrupt()),
     };
     require(
@@ -166,7 +165,8 @@ fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
 
 fn object(schema: &Value, input: &Value, key: &str) -> Result<Value> {
     let fields = input.as_object().ok_or_else(corrupt)?;
-    let mut result = Map::new();
+    let mut row = crate::jsjson::Document(Value::Object(Map::new()));
+    let result = row.as_object_mut().ok_or_else(corrupt)?;
     if let Some(properties) = schema["properties"].as_object() {
         for (name, rule) in properties {
             if let Some(value) = fields.get(name) {
@@ -182,9 +182,8 @@ fn object(schema: &Value, input: &Value, key: &str) -> Result<Value> {
         if schema["additionalProperties"] == false {
             require(fields.keys().all(|k| properties.contains_key(k)))?;
         }
-        let row = Value::Object(result);
         refine(&row, key)?;
-        return Ok(row);
+        return Ok(row.into_value());
     }
     if key == "structuredFacts" {
         require(fields.len() <= 32)?;
@@ -204,7 +203,7 @@ fn object(schema: &Value, input: &Value, key: &str) -> Result<Value> {
             normalize(&schema["additionalProperties"], value, "")?,
         );
     }
-    Ok(Value::Object(result))
+    Ok(row.into_value())
 }
 
 // Non-structural domain refinements which are not representable in JSON Schema.
@@ -254,97 +253,6 @@ pub(super) fn line(row: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn array_key(s: &str) -> u32 {
-    if s.starts_with('0') && s.len() > 1 || !s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        return u32::MAX;
-    }
-    s.parse().unwrap_or(u32::MAX)
-}
-
-// serde_json's shortest decimal formatter rounds ties to even, like V8.
-// Rust's Display can choose a different last digit for the same f64.
-fn write_number(buf: &mut String, number: &serde_json::Number) -> Result<()> {
-    let f = number.as_f64().ok_or_else(corrupt)?;
-    if f == 0.0 {
-        buf.push('0');
-        return Ok(());
-    }
-    if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
-        buf.push_str(&(f as i64).to_string());
-        return Ok(());
-    }
-    if f.is_sign_negative() {
-        buf.push('-');
-    }
-    let shortest = serde_json::to_string(&f.abs())?;
-    let Some((mantissa, exponent)) = shortest.split_once('e') else {
-        buf.push_str(shortest.strip_suffix(".0").unwrap_or(&shortest));
-        return Ok(());
-    };
-    let exponent: i32 = exponent.parse().map_err(|_| corrupt())?;
-    if !(-6..21).contains(&exponent) {
-        buf.push_str(mantissa);
-        buf.push('e');
-        if exponent > 0 {
-            buf.push('+');
-        }
-        buf.push_str(&exponent.to_string());
-    } else {
-        let digits = mantissa.replace('.', "");
-        if exponent < 0 {
-            buf.push_str("0.");
-            buf.extend(std::iter::repeat_n('0', (-1 - exponent) as usize));
-            buf.push_str(&digits);
-        } else {
-            let point = exponent as usize + 1;
-            buf.push_str(&digits[..point.min(digits.len())]);
-            buf.extend(std::iter::repeat_n('0', point.saturating_sub(digits.len())));
-            if point < digits.len() {
-                buf.push('.');
-                buf.push_str(&digits[point..]);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// ECMAScript enumerates integer keys first and uses fixed-point notation
-/// for absolute values in [1e-6, 1e21). Preserve insertion order otherwise.
 pub fn stringify(row: &Value) -> Result<String> {
-    fn write(buf: &mut String, v: &Value) -> Result<()> {
-        match v {
-            Value::Object(object) => {
-                buf.push('{');
-                let mut fields: Vec<_> = object.iter().collect();
-                if fields.iter().any(|(k, _)| array_key(k) != u32::MAX) {
-                    fields.sort_by_key(|(k, _)| array_key(k));
-                }
-                for (i, (k, item)) in fields.into_iter().enumerate() {
-                    if i > 0 {
-                        buf.push(',');
-                    }
-                    buf.push_str(&serde_json::to_string(k)?);
-                    buf.push(':');
-                    write(buf, item)?;
-                }
-                buf.push('}');
-            }
-            Value::Array(items) => {
-                buf.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        buf.push(',');
-                    }
-                    write(buf, item)?;
-                }
-                buf.push(']');
-            }
-            Value::Number(n) => write_number(buf, n)?,
-            _ => buf.push_str(&serde_json::to_string(v)?),
-        }
-        Ok(())
-    }
-    let mut buf = String::new();
-    write(&mut buf, row)?;
-    Ok(buf)
+    Ok(crate::jsjson::stringify(row)?)
 }

@@ -10,7 +10,7 @@ import { InstructionRecordSchema } from "../../src/domain/instruction.js";
 import * as C from "../../src/domain/worker-coordination.js";
 import { WorkerHandoffSchema } from "../../src/domain/worker-handoff.js";
 import { schemaVersionField } from "../../src/domain/control-plane.js";
-import { NotificationLogRecordSchema } from "../../src/persistence/orchestrator-notification-log.js";
+import { NotificationLogRecordSchema, readNotificationLog } from "../../src/persistence/orchestrator-notification-log.js";
 import { NotificationPolicySchema } from "../../src/domain/orchestrator-notification.js";
 import { OrchestratorBindingSchema, OrchestratorBindingResetSchema } from "../../src/domain/orchestrator.js";
 import { StrigoiStateSchema } from "../../src/domain/strigoi.js";
@@ -27,7 +27,7 @@ import { WorkerCoordinationStore } from "../../src/persistence/worker-coordinati
 import { DurableLeaseRecordSchema, LeaseStore } from "../../src/persistence/lease-store.js";
 import { WorkerLedgerStore } from "../../src/persistence/worker-ledger-store.js";
 import { InstructionStore } from "../../src/persistence/instruction-store.js";
-import { indexedInstructionReceipt } from "../../src/persistence/instruction-target-index.js";
+import { indexedInstructionReceipt, InstructionTargetIndex } from "../../src/persistence/instruction-target-index.js";
 import { ThreadTranscriptStore } from "../../src/persistence/thread-transcript-store.js";
 import { ClaudeConversationBindingSchema, ClaudeConversationBindingStore } from "../../src/persistence/claude-conversation-bindings.js";
 import { CodexConversationBindingStore } from "../../src/persistence/codex-conversation-bindings.js";
@@ -106,6 +106,8 @@ let counter = 100;
 const options = { now: () => at, idFactory: () => id(++counter) };
 const root = await mkdtemp(join(tmpdir(), "r2-store-"));
 const expected: Record<string, unknown> = {};
+const nested = (value: unknown) => Array.from({ length: 130 }).reduce<unknown>(item => [item], value);
+const receipt = (result: unknown) => ({ mutationId: "mutation", operation: "handoff" as const, recordedAt: at, result });
 const suffix = (file: string) => appendFile(file, Buffer.from([123, 34, 120, 34, 58, 34, 0xf0, 0x9f]));
 const row = (file: string, value: unknown) => appendFile(file, JSON.stringify(value) + "\n");
 const controller = C.ControllerIdentitySchema.parse({ controllerId: "orchestrator:fleet", familyId: "orchestrator:fleet", scope: { kind: "fleet", scopeId: "fleet" } });
@@ -123,7 +125,7 @@ async function catalog() {
   await row(store.path, { eventId: id(21), persistedAt: at, schemaVersion: 1, recordType: "session.snapshot", record: { ...old, id: id(6) } });
   await store.delete(id(6));
   const live = SessionRecordSchema.parse({ ...old, id: worker, executionState: "active", attentionState: "working", pid: 101, exitCode: null,
-    providerInstructions: "  Keep α and 🚀 in order. ", parentSessionId: parent, launchRecord: { mode: "launch", executable: "codex", args: ["--demo"],
+    providerInstructions: "  Keep α and 🚀 in order. \ud83d \ufdd0d83d ", parentSessionId: parent, launchRecord: { mode: "launch", executable: "codex", args: ["--demo"],
       resolvedAt: at, cwd: old.cwd, cyberdeckEnv: { CYBERDECK_WORKER_MODE: "normal" }, inheritedEnvCount: 7, truncated: false } });
   await store.put(live);
   await store.put({ ...live, latestPreview: "ready" });
@@ -156,13 +158,16 @@ async function fleet() {
     replies: { [worker]: { seen: null, latest: "three", generation: 3, canonicalTurns: 1 } } });
   await prefs.setVisitPreferences({ replies: { [worker]: { seen: "two", latest: "two", generation: 2, canonicalTurns: 9 } },
     lifecycle: { [worker]: { generation: 3, acknowledgedGeneration: 2, presence: "present" } } });
+  for (const project of ["/abc-", "/z", "/é", "/abc_", "/A", "/ä", "/a", "/É"]) await prefs.setProject(project, true);
   // This store has no clock/ID injection. Normalize only the generated envelopes.
-  const lines = (await readFile(prefs.path, "utf8")).trim().split("\n").map(line => JSON.stringify({ ...JSON.parse(line), eventId: options.idFactory(), persistedAt: at }));
+  const lines = (await readFile(prefs.path, "utf8")).trim().split("\n")
+    .map((line, i) => JSON.stringify({ ...JSON.parse(line), eventId: i < 8 ? options.idFactory() : id(800 + i), persistedAt: at }));
   await writeFile(prefs.path, lines.join("\n") + "\n");
   for (const view of ["workers", "projects", "runtime", "attention"]) {
     await row(prefs.path, { recordType: "fleet.visit", eventId: options.idFactory(), persistedAt: at, preferences: { view } });
   }
   await suffix(prefs.path);
+  expected.projectOrder = await prefs.listProjects();
   expected.fleet = { projects: Object.fromEntries(await prefs.projectDispositions()), profiles: await prefs.list(),
     folders: await prefs.listFolderDispositions(), enabled: await prefs.nvimLayoutEnabled(), migrated: await prefs.projectMigrationCompleted(),
     visit: await prefs.visitPreferences() };
@@ -224,6 +229,13 @@ async function mailbox() {
   await suffix(threads.path);
   const reopened = new ThreadTranscriptStore(root);
   const ledger = await reopened.readCompletionLedger(worker);
+  // No retained transcript for this session. TS elision cuts the leading emoji in half.
+  const sessionId = id(71);
+  const turn = ThreadEventSchema.parse({ sessionId, id: id(72), kind: "turn", source: "provider", cursor: 1, occurredAt: at,
+    text: "🚀" + "x".repeat(5999), data: { transport: "provider-native", semanticTurnId: "codex:split", turnNumber: 1 } });
+  await new WorkerLedgerStore(root).write(sessionId, { completedTurns: 1, canonicalTurns: 1, turns: [turn], lastNativeTurn: turn,
+    instructionTargets: [{ expectedTurn: 1, renderedAt: at, instructionId: id(7) }] });
+  expected.rotated = await new ThreadTranscriptStore(root).readCompletionLedger(sessionId);
   expected.threads = { all: await reopened.changes(), page: await reopened.read(worker, 1, 3), ledger,
     stored: await new WorkerLedgerStore(root).read(worker), receipt: indexedInstructionReceipt(first, ledger) };
 }
@@ -252,7 +264,7 @@ async function ownership() {
   const checkpoint = C.CheckpointRequestSchema.parse({ correlationId: "checkpoint", workerId: worker, controllerLeaseVersion: 1,
     requestedBy: controller, state: "pending", requestedAt: at });
   await store.append({ subjects: [subject], events, checkpoints: [checkpoint], handoffs: [handoff], audits: [audit],
-    liveness: [{ controller, state: "connected", observedAt: at, reason: "ok" }], receipts: [{ mutationId: "mutation", operation: "handoff", recordedAt: at, result: { ok: true } }] });
+    liveness: [{ controller, state: "connected", observedAt: at, reason: "ok" }], receipts: [receipt(nested({ ok: true }))] });
   await store.append({ subjects: [{ ...subject, lifecycle: "done" }], events: [{ ...events[0]!, state: "closed" }],
     checkpoints: [{ ...checkpoint, state: "answered" }], audits: [audit], handoffs: [{ ...handoff, state: "consumed", consumedAt: at }] });
   await suffix(store.path);
@@ -276,6 +288,10 @@ async function notifications() {
   // Exercise an actual capacity drop followed by a prefix acknowledgement.
   for (let i = 0; i < 201; i++) await store.append({ ...input, controllerId: "full" });
   await store.acknowledgeThrough("full", 199);
+  let splitId = 850;
+  const more = new OrchestratorNotificationStore(root, { ...options, idFactory: () => id(++splitId) });
+  await more.load();
+  await more.append({ ...input, controllerId: "split", summary: ("w: " + "x".repeat(508) + "🚀").slice(0, 512) });
   await suffix(store.path);
   await store.load();
   expected.inboxes = Object.fromEntries(store.controllers().map(c => [c, {
@@ -361,7 +377,18 @@ async function boundNative() {
       observations[provider] = { sessionId, nativeSessionId, cwd, messages: await threads.readTranscriptMessages(input),
         model: await threads.readObservedModel(input), weekly: await threads.readProviderBudgetTelemetry(input, "weekly"),
         session: await threads.readProviderBudgetTelemetry(input, "session"), turns: observed.turns,
-        activity: observed.nativeActivity, evidence: observed.nativeActivityEvidence };
+        activity: observed.nativeActivity, evidence: observed.nativeActivityEvidence,
+        evidenceJson: JSON.stringify(observed.nativeActivityEvidence) };
+      const clean = await readFile(transcriptPath);
+      await appendFile(transcriptPath, "\nbad\n");
+      const next = provider === "claude" ? { type: "assistant", message: { model: "example" } } : { type: "turn_context", payload: { model: "new" } };
+      await row(transcriptPath, next);
+      if (provider === "codex") await row(transcriptPath, { type: "event_msg", timestamp: at,
+        payload: { type: "token_count", info: { total_token_usage: { total_tokens: 321 } } } });
+      await appendFile(transcriptPath, JSON.stringify({ ...next, message: { model: "torn" }, payload: { model: "torn" } }));
+      expected[provider + "Damaged"] = { suffix: (await readFile(transcriptPath)).subarray(clean.length).toString(),
+        model: await threads.readObservedModel(input), weekly: await threads.readProviderBudgetTelemetry(input, "weekly") };
+      await writeFile(transcriptPath, clean);
     }
     expected.native = observations;
   } finally { await rm(scratch, { recursive: true, force: true }); }
@@ -382,18 +409,57 @@ async function failures() {
       await mkdir(join(file, ".."), { recursive: true });
       const first = JSON.parse((await readFile(join(root, relative), "utf8")).split("\n")[0]!);
       for (const lines of [
-        [first, first], [""], ["{"], [{ ...first, schemaVersion: 9 }],
+        [first, first], [""], ["{"], [{}], [{ ...first, schemaVersion: 9 }],
+        [{ ...first, ignored: nested({ ok: true }) }], [{ ...first, ignored: nested({ schemaVersion: 7 }) }],
+        ...(first.transactionId ? [[{ ...first, receipts: [receipt(nested({ schemaVersion: 2 }))] }]] : []),
         [{ ...first, ignored: { schemaVersion: 2 } }], [{ ...first, schemaVersion: "1" }],
         ...(first.state ? [[{ ...first, state: { ...first.state, schemaVersion: 2 } }]] : []),
         ...(first.notification ? [[{ ...first, notification: { ...first.notification, cursor: 2 } }]] : []),
       ]) {
         const body = lines.map(r => typeof r === "string" ? r : JSON.stringify(r)).join("\n") + "\n";
         await writeFile(file, body);
-        const outcome = await read().then(() => ({ code: "OK" }), error => ({ code: error.code, line: error.line }));
+        const outcome = await read().then(() => ({ code: "OK" }), error => ({ code: error.code, line: error.line, message: error.message.replace(scratch, "<state>") }));
         cases.push({ relative, body, ...outcome });
       }
     }
+    const inbox = new OrchestratorNotificationStore(scratch).path;
+    const rust = "native/broker/tests/fixtures/store/rust";
+    const bytes = await readFile(join(rust, inbox.slice(scratch.length + 1)));
+    bytes[bytes.indexOf("done")] = 0xff;
+    await writeFile(inbox, Buffer.concat([bytes, Buffer.from("{xyz")]));
+    expected.damagedBytes = (await readNotificationLog(inbox)).completeBytes;
+    const mailbox = new InstructionStore(scratch);
+    const relative = mailbox.path.slice(scratch.length + 1);
+    const original = JSON.parse(await readFile(join(rust, relative), "utf8"));
+    for (const body of [JSON.stringify(original) + "\n" + JSON.stringify({ ...original, message: "rewrite" }) + "\n", "{\n", "{}\n"]) {
+      await writeFile(mailbox.path, body);
+      await mailbox.list().then(() => { throw Error("accepted bad instruction"); }, error => cases.push({ relative, body, message: error.message }));
+    }
+    mailbox.close();
     expected.failures = cases;
+    const base = JSON.parse(await readFile(join(rust, "threads/semantic-transcript.jsonl"), "utf8"));
+    const rebuilds = [];
+    for (const spelling of ["1", "1.0", "1e0", "1.25", "1e16", "noTransport", "badTime"]) {
+      const sessionId = id(900 + rebuilds.length);
+      const data = { ...base.data, instructionTargets: [{ instructionId: id(7), expectedTurn: 1, renderedAt: at }] };
+      if (spelling === "noTransport") delete data.transport;
+      if (spelling === "badTime") data.providerOccurredAt = "bad";
+      const body = JSON.stringify({ ...base, sessionId, data }).replace(/("(?:turnNumber|expectedTurn)":)1/g, "$1" + (spelling.startsWith("1") ? spelling : "1"));
+      const store = new ThreadTranscriptStore(scratch);
+      await mkdir(join(scratch, "threads"), { recursive: true });
+      await writeFile(store.path, body + "\n");
+      const outcome = await store.readCompletionLedger(sessionId).then(ledger => ({ ledger }), error => ({ message: error.message }));
+      rebuilds.push({ sessionId, body, ...outcome });
+    }
+    expected.rebuilds = rebuilds;
+    const index = new InstructionTargetIndex();
+    const candidates = ["2026-12-15T12:00Z", "2026-12-15T12:59:59+01:00", "2026-12-15"].map((renderedAt, i) =>
+      ({ instructionId: id(7 + i), expectedTurn: 1, renderedAt }));
+    index.restore(worker, candidates);
+    const record = InstructionRecordSchema.parse({ ...original, id: id(7) });
+    const turn = { ...base, data: { ...base.data, providerOccurredAt: "2026-12-15T12:01Z" } };
+    const ledger = { turns: [turn], completedTurns: 1, canonicalTurns: 1, instructionTargets: index.read(worker) };
+    expected.minute = { candidates, record, ledger, receipt: indexedInstructionReceipt(record, ledger) };
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 

@@ -1,6 +1,6 @@
 use super::{
-    Result, StoreError, complete_jsonl_lines, coordination::versions, lines::Boundary, list,
-    number, require, string, wire,
+    Result, StoreError, complete_jsonl_lines, lines::Boundary, list, number, replay::Log, string,
+    wire,
 };
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -16,16 +16,7 @@ pub fn read_notification_log(
     let mut ids = super::seen_ids::SeenIds::default();
     let mut applied = Ok(());
     let boundary = complete_jsonl_lines(path, |line, n| {
-        let mut parse = || -> Result<Value> {
-            let raw = serde_json::from_str(line)?;
-            versions(&raw)?;
-            let row = wire::parse("notification", &raw)?;
-            if !ids.insert(string(&row, "recordId")?)? {
-                return Err(StoreError::Invalid("DUPLICATE_RECORD_ID"));
-            }
-            Ok(row)
-        };
-        let row = parse().map_err(|e| e.at(n))?;
+        let row = Log::Notification.record(line, n, &mut ids)?;
         if applied.is_ok() {
             applied = apply(row).map_err(|e| e.at(n));
         }
@@ -60,31 +51,46 @@ impl Default for Controller {
 fn pending(row: &Value) -> bool {
     row.get("acknowledgedAt").is_none()
 }
+fn invalid(message: &str) -> StoreError {
+    StoreError::diagnostic("STORE_CORRUPT", message, None)
+}
+fn check(condition: bool, message: &str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(invalid(message))
+    }
+}
 impl Controller {
     fn apply(&mut self, mut row: Value) -> Result<()> {
         match string(&row, "recordType")? {
             "orchestrator-notification.append" | "orchestrator-notification.replace" => {
                 let item = row["notification"].take();
                 let id = string(&item, "id")?;
-                require(
+                check(
                     number(&item, "cursor") == self.head + 1
                         && !self.records.contains_key(id)
                         && pending(&item)
                         && item.get("noticedAt").is_none()
                         && list(&item, "deliveredVia").is_empty(),
+                    "Invalid appended notification state",
                 )?;
                 if let Some(replaces) = row["replacesId"].as_str() {
                     let old = self
                         .records
                         .shift_remove(replaces)
-                        .ok_or_else(super::corrupt)?;
-                    require(
+                        .ok_or_else(|| invalid("Invalid notification replacement"))?;
+                    check(
                         pending(&old)
                             && old.get("dedupeKey").is_some()
                             && old["dedupeKey"] == item["dedupeKey"],
+                        "Invalid notification replacement",
                     )?;
                 }
-                require(self.records.values().filter(|r| pending(r)).count() < 200)?;
+                check(
+                    self.records.values().filter(|r| pending(r)).count() < 200,
+                    "Notification capacity exceeded without a drop",
+                )?;
                 self.records.insert(id.into(), item);
                 self.head += 1;
             }
@@ -92,10 +98,11 @@ impl Controller {
                 let cursor = number(&row, "throughCursor");
                 let ids: HashSet<_> = list(&row, "ids").iter().filter_map(Value::as_str).collect();
                 for id in &ids {
-                    require(
+                    check(
                         self.records
                             .get(*id)
                             .is_some_and(|r| number(r, "cursor") <= cursor),
+                        "Selective acknowledgement references an invalid notification",
                     )?;
                 }
                 for (id, item) in &mut self.records {
@@ -128,7 +135,10 @@ impl Controller {
             }
             "orchestrator-notification.deliver" => {
                 for id in list(&row, "ids").iter().filter_map(Value::as_str) {
-                    let item = self.records.get_mut(id).ok_or_else(super::corrupt)?;
+                    let item = self
+                        .records
+                        .get_mut(id)
+                        .ok_or_else(|| invalid("Delivery references an unknown notification"))?;
                     let via = item["deliveredVia"]
                         .as_array_mut()
                         .ok_or_else(super::corrupt)?;
@@ -142,14 +152,20 @@ impl Controller {
             }
             "orchestrator-notification.drop" => {
                 for id in list(&row, "ids").iter().filter_map(Value::as_str) {
-                    require(self.records.shift_remove(id).as_ref().is_some_and(pending))?;
+                    check(
+                        self.records.shift_remove(id).as_ref().is_some_and(pending),
+                        "Drop references a non-pending notification",
+                    )?;
                     self.total += 1;
                     self.since_ack += 1;
                 }
             }
             "orchestrator-notification.notice" => {
                 self.noticed = number(&row, "cursor");
-                require(self.noticed <= self.head)?;
+                check(
+                    self.noticed <= self.head,
+                    "Notice cursor exceeds inbox head",
+                )?;
                 self.at = Some(string(&row, "at")?.to_owned());
             }
             "orchestrator-notification.policy" => self.policy = row["policy"].take(),
@@ -180,7 +196,7 @@ impl OrchestratorNotificationStore {
     }
     pub fn controllers(&self) -> Vec<&str> {
         let mut keys: Vec<_> = self.controllers.keys().map(String::as_str).collect();
-        keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        keys.sort_by(|a, b| crate::jsjson::utf16_units(a).cmp(crate::jsjson::utf16_units(b)));
         keys
     }
     pub fn list_pending(

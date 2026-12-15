@@ -1,6 +1,7 @@
 //! Model and usage fields are provider observations. Never fill from launch
 //! parameters or turn missing usage into zero.
 use super::wire;
+use crate::jsjson::number as numeric;
 use serde_json::{Value, json};
 
 pub(super) fn model(frame: &Value, codex: bool) -> Option<Value> {
@@ -35,45 +36,42 @@ pub(super) fn model(frame: &Value, codex: bool) -> Option<Value> {
 fn nonnegative(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| *n >= 0.0)
 }
-fn numeric(n: f64) -> Value {
-    if n.fract() == 0.0 && n <= 9_007_199_254_740_991.0 {
-        Value::from(n as u64)
-    } else {
-        Value::from(n)
-    }
-}
 struct Rate {
-    label: String,
+    weekly: bool,
+    session: bool,
     used: f64,
     minutes: Option<f64>,
 }
-fn collect(v: &Value, label: &str, out: &mut Vec<Rate>) {
-    if let Some(items) = v.as_array() {
-        for (i, item) in items.iter().enumerate() {
-            collect(item, &format!("{label}.{i}"), out);
-        }
-    } else if let Some(fields) = v.as_object() {
-        let get = |a: &str, b: &str| nonnegative(if v[a].is_null() { &v[b] } else { &v[a] });
-        if let Some(used) = get("used_percent", "usedPercent").filter(|n| *n <= 100.0) {
-            out.push(Rate {
-                label: label.to_lowercase(),
-                used,
-                minutes: get("window_minutes", "windowMinutes"),
-            });
-        }
-        for (k, item) in fields {
-            collect(item, &format!("{label}.{k}"), out);
+
+// Track the two path predicates, not one growing string per nested value.
+fn collect(v: &Value, out: &mut Vec<Rate>) {
+    let mut pending = vec![(v, false, false)];
+    while let Some((v, weekly, session)) = pending.pop() {
+        if let Some(items) = v.as_array() {
+            pending.extend(items.iter().rev().map(|item| (item, weekly, session)));
+        } else if let Some(fields) = v.as_object() {
+            let get = |a: &str, b: &str| nonnegative(if v[a].is_null() { &v[b] } else { &v[a] });
+            if let Some(used) = get("used_percent", "usedPercent").filter(|n| *n <= 100.0) {
+                out.push(Rate {
+                    weekly,
+                    session,
+                    used,
+                    minutes: get("window_minutes", "windowMinutes"),
+                });
+            }
+            for (key, item) in fields.iter().rev() {
+                let name = key.to_lowercase();
+                pending.push((
+                    item,
+                    weekly || name.contains("secondary") || name.contains("week"),
+                    session || name.contains("primary") || name.contains("session"),
+                ));
+            }
         }
     }
 }
 fn select(rates: &[Rate], weekly: bool) -> Option<&Rate> {
-    let named = |r: &Rate| {
-        if weekly {
-            r.label.contains("secondary") || r.label.contains("week")
-        } else {
-            r.label.contains("primary") || r.label.contains("session")
-        }
-    };
+    let named = |r: &Rate| if weekly { r.weekly } else { r.session };
     let has_named = rates.iter().any(named);
     let minutes = |r: &Rate| {
         if weekly {
@@ -110,7 +108,7 @@ pub(super) fn observe(frame: &Value, now: &str, weekly: &mut Value, session: &mu
     });
     let mut rates = Vec::new();
     for row in [payload, info] {
-        collect(&row["rate_limits"], "rate_limits", &mut rates);
+        collect(&row["rate_limits"], &mut rates);
     }
     for (window, target) in [("weekly", weekly), ("session", session)] {
         if let Some(total) = total {

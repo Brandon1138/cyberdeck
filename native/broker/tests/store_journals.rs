@@ -298,3 +298,37 @@ fn shortest_decimal_ties_and_exponents_match_node() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn replacement_after_copy_and_close_is_preserved_by_the_actual_repair_guard() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("log");
+    fs::write(&path, "1\n{")?;
+    let mut journal = ValidatedJournal::new(&path, Fold::default());
+    let (_, token) = journal.read_snapshot(|_| ())?;
+    let mut called = false;
+    let err = journal
+        .repair_tail_with_hook(&token, || {
+            called = true;
+            let pending = fs::read_dir(dir.path())?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|s| s == "pending"))
+                .unwrap();
+            assert_eq!(fs::read(&pending)?, b"1\n");
+            // The copy has already passed both descriptor checks. Change the
+            // directory entry without changing the length of the authority.
+            write_atomic_private_file(&path, b"2\n3")?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(called);
+    assert!(matches!(
+        err,
+        StoreError::Changed("Journal changed before publication")
+    ));
+    assert_eq!(fs::read(&path)?, b"2\n3");
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    assert_eq!(journal.read()?.values, [json!(2)]);
+    Ok(())
+}

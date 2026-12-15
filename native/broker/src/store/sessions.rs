@@ -13,7 +13,7 @@ struct Entry {
 }
 
 impl Catalog {
-    fn apply(&mut self, raw: Value) -> Result<()> {
+    fn apply(&mut self, raw: crate::jsjson::Document) -> Result<()> {
         if raw["recordType"] == "session.deleted" {
             let deletion = wire::parse("deletion", &raw)?;
             self.latest.shift_remove(string(&deletion, "sessionId")?);
@@ -56,7 +56,7 @@ fn catalog(file: Option<&std::fs::File>) -> Result<Catalog> {
         if wire::trim(line).is_empty() {
             return Ok(());
         }
-        serde_json::from_str(line)
+        crate::jsjson::document(line)
             .map_err(StoreError::from)
             .and_then(|row| state.apply(row))
             .map_err(|_| StoreError::Record {

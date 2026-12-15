@@ -20,7 +20,7 @@ impl Journal {
     }
     /// The broker event journal is deliberately *not* fsynced.
     pub fn append(&self, event: &Value) -> Result<()> {
-        let validated = wire::parse("broker", event)?;
+        let validated = crate::jsjson::Document(wire::parse("broker", event)?);
         let mut file = open_private_append_file(&self.path)?;
         file.write_all(&wire::line(&validated)?)?;
         super::files::close(file)
@@ -236,6 +236,17 @@ impl<F: JournalFold> ValidatedJournal<F> {
         Ok(())
     }
     pub fn repair_tail(&mut self, snapshot: &JournalSnapshot) -> Result<()> {
+        self.repair_tail_with_hook(snapshot, || Ok(()))
+    }
+
+    /// Deterministic fault injection after temporary sync and close. The real
+    /// version guard always runs after the hook and cannot be replaced by it.
+    #[doc(hidden)]
+    pub fn repair_tail_with_hook(
+        &mut self,
+        snapshot: &JournalSnapshot,
+        after_close: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let repair = self.cached.as_ref().and_then(|p| p.repair.as_ref());
         if !repair
             .zip(snapshot.repair.as_ref())
@@ -265,7 +276,10 @@ impl<F: JournalFold> ValidatedJournal<F> {
                 check()?;
                 self.assert_current(snapshot)
             },
-            || self.assert_current(snapshot),
+            || {
+                after_close()?;
+                self.assert_current(snapshot)
+            },
         )
     }
 

@@ -7,6 +7,7 @@ use thiserror::Error;
 pub mod files;
 pub mod journal;
 pub mod lines;
+mod replay;
 mod wire;
 pub use journal::{FullReplay, Journal, JournalFold, JournalSnapshot, ValidatedJournal};
 pub use lines::{JsonlOffsetReader, complete_jsonl_lines};
@@ -23,6 +24,12 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("{code} at line {line}")]
     Record { code: &'static str, line: usize },
+    #[error("{message}")]
+    Diagnostic {
+        code: &'static str,
+        message: String,
+        line: Option<usize>,
+    },
     #[error("{0}")]
     Changed(&'static str),
     #[error("{0}")]
@@ -34,7 +41,7 @@ pub enum StoreError {
 impl StoreError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Record { code, .. } | Self::Invalid(code) => code,
+            Self::Record { code, .. } | Self::Diagnostic { code, .. } | Self::Invalid(code) => code,
             Self::Changed(_) => "JOURNAL_CHANGED",
             Self::Json(_) => "STORE_CORRUPT",
             Self::Io(_) => "IO",
@@ -42,12 +49,33 @@ impl StoreError {
             Self::LockTimeout(_) => "LOCK_TIMEOUT",
         }
     }
+    pub fn line(&self) -> Option<usize> {
+        match self {
+            Self::Record { line, .. } => Some(*line),
+            Self::Diagnostic { line, .. } => *line,
+            _ => None,
+        }
+    }
+
+    fn diagnostic(code: &'static str, message: impl Into<String>, line: Option<usize>) -> Self {
+        Self::Diagnostic {
+            code,
+            message: message.into(),
+            line,
+        }
+    }
+
     fn at(self, line: usize) -> Self {
         match self {
             Self::Invalid(_) | Self::Json(_) => Self::Record {
                 code: self.code(),
                 line,
             },
+            Self::Diagnostic {
+                code,
+                message,
+                line: None,
+            } => Self::diagnostic(code, message, Some(line)),
             other => other,
         }
     }
@@ -65,7 +93,7 @@ fn string<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
     row[key].as_str().ok_or_else(corrupt)
 }
 fn number(row: &Value, key: &str) -> u64 {
-    row[key].as_u64().unwrap_or_default()
+    crate::jsjson::js_number_to_index(&row[key]).unwrap_or_default()
 }
 fn list<'a>(row: &'a Value, key: &str) -> &'a [Value] {
     row[key].as_array().map_or(&[], Vec::as_slice)
@@ -73,13 +101,13 @@ fn list<'a>(row: &'a Value, key: &str) -> &'a [Value] {
 fn replay(
     path: &Path,
     skip_blank: bool,
-    mut apply: impl FnMut(Value) -> Result<()>,
+    mut apply: impl FnMut(crate::jsjson::Document) -> Result<()>,
 ) -> Result<lines::Boundary> {
     complete_jsonl_lines(path, |line, n| {
         if skip_blank && wire::trim(line).is_empty() {
             return Ok(());
         }
-        serde_json::from_str(line)
+        crate::jsjson::document(line)
             .map_err(StoreError::from)
             .and_then(&mut apply)
             .map_err(|e| e.at(n))
