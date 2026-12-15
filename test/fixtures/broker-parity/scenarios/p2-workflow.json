@@ -1,0 +1,13 @@
+{
+  "phase": 2,
+  "seed": "small",
+  "crash": true,
+  "requests": [
+    {"method":"agent.workflow.create","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","name":"  Parity run  ","participantSessionIds":["00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000003"]},"expect":{"status":"active"}},
+    {"method":"workflow.list","params":{},"expect":{"0.name":"Parity run"}},
+    {"method":"agent.workflow.create","params":{"actorSessionId":"00000000-0000-4000-8000-000000000002","name":"  Parity run  ","participantSessionIds":["00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000003"]},"error":"ACTOR_NOT_AUTHORIZED"},
+    {"method":"agent.workflow.cancel","params":{"actorSessionId":"00000000-0000-4000-8000-000000000002","runId":"$result.0.id"},"error":"WORKFLOW_OWNER_REQUIRED"},
+    {"method":"agent.workflow.cancel","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","runId":"$result.0.id"},"expect":{"status":"cancelled"}},
+    {"method":"agent.workflow.list","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"},"expect":{"0.status":"cancelled"}}
+  ]
+}

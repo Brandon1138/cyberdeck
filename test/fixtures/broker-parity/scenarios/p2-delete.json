@@ -1,0 +1,11 @@
+{
+  "phase": 2,
+  "seed": "catalog",
+  "requests": [
+    {"method":"session.delete","params":{"sessionId":"00000000-0000-4000-8000-000000000004"},"expect":{"deleted":true}},
+    {"method":"session.list","params":{}},
+    {"method":"session.snapshot","params":{"sessionId":"00000000-0000-4000-8000-000000000004"},"error":"SESSION_NOT_FOUND"},
+    {"method":"session.delete","params":{"sessionId":"00000000-0000-4000-8000-000000000063"},"error":"SESSION_NOT_FOUND"},
+    {"method":"thread.list","params":{}}
+  ]
+}

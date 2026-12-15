@@ -1,0 +1,10 @@
+{
+  "phase": 2,
+  "seed": "resident",
+  "requests": [
+    {"method":"agent.strigoi.acknowledge","params":{"actorSessionId":"00000000-0000-4000-8000-000000000002","mutationId":"parity-adopt","packetHash":"68a5f0f4ddca4d0c9d2e0ddb52e5a03212c22315123bdee19604f10d35eeddc2","coverageId":"00000000-0000-4000-8011-000000000002","handledSourceIds":[],"account":"Accepted empty checkpoint"},"error":"STRIGOI_STALE_INCARNATION"},
+    {"method":"agent.strigoi.acknowledge","params":{"actorSessionId":"00000000-0000-4000-8000-000000000001","mutationId":"parity-adopt","packetHash":"68a5f0f4ddca4d0c9d2e0ddb52e5a03212c22315123bdee19604f10d35eeddc2","coverageId":"00000000-0000-4000-8011-000000000002","handledSourceIds":[],"account":"Accepted empty checkpoint"},"expect":{"acknowledged":true}},
+    {"method":"strigoi.inspect","params":{},"expect":{"state.continuityReceipts.0.mutationId":"parity-adopt"}},
+    {"method":"agent.strigoi.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000001","packet":{"artifactId":"00000000-0000-4000-8011-000000000001","sha256":"68a5f0f4ddca4d0c9d2e0ddb52e5a03212c22315123bdee19604f10d35eeddc2","coverageId":"00000000-0000-4000-8011-000000000002"}}}
+  ]
+}

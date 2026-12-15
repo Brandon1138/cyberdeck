@@ -1,11 +1,11 @@
 {
   "phase": 2,
   "seed": "small",
+  "crash": true,
   "requests": [
-    {"method":"fleet.nvimLayout.set","params":{"enabled":true}},
-    {"method":"fleet.nvimLayout","params":{}},
-    {"method":"session.rename","params":{"sessionId":"00000000-0000-4000-8000-000000000002","name":"  Parity worker  "}},
-    {"method":"session.togglePin","params":{"sessionId":"00000000-0000-4000-8000-000000000002"}},
-    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","acknowledgeThrough":1,"limit":1}}
+    {"method":"fleet.nvimLayout.set","params":{"enabled":true},"expect":{"saved":true}},
+    {"method":"fleet.nvimLayout","params":{},"expect":{"":true}},
+    {"method":"fleet.nvimLayout.set","params":{"enabled":1},"error":"INVALID_REQUEST"},
+    {"method":"fleet.nvimLayout","params":{},"expect":{"":true}}
   ]
 }

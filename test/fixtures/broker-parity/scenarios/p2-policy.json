@@ -1,0 +1,11 @@
+{
+  "phase": 2,
+  "seed": "small",
+  "crash": true,
+  "requests": [
+    {"method":"agent.notifications.configure","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","policy":{"wake":"off","quietMinutes":17}},"expect":{"policy.wake":"off"}},
+    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"},"expect":{"policy.quietMinutes":17}},
+    {"method":"agent.notifications.configure","params":{"actorSessionId":"00000000-0000-4000-8000-000000000002","policy":{"wake":"all"}},"error":"ACTOR_NOT_AUTHORIZED"},
+    {"method":"agent.notifications.peek","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}}
+  ]
+}

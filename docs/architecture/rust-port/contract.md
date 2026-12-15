@@ -206,3 +206,43 @@ gives host commands, fixture conventions, digest coverage and interpretation. Th
 is a TS observation of both the wire and the post-exit state directory. A successful dry
 run checks only scenario loading and deterministic fixture construction. A passing host
 comparison is required for parity.
+
+## Phase 2 writes and crash recovery
+
+The [write scenarios](../../../test/fixtures/broker-parity/scenarios) exercise all 36
+Phase 2 methods across 27 isolated cases. Each method has a refusal and a subsequent
+Phase 1 read. Recording checks expected error codes, successful responses and selected
+domain outcomes before accepting TS as the oracle. Comparison includes error prose,
+ordered replies, pushes, post-shutdown files, directories and entry permission bits.
+New references use the real workflow ID or attention epoch returned on this connection.
+The [runner guide](../../../scripts/broker-parity/README.md) lists the verified hash
+substitutions and the separate Phase 2 activity index checks.
+
+Read after writing on the same connection to expose stale projections. Examples include
+session display order, grant capabilities, workflow cancellation, policy and notification
+counts, report delivery, lease release and worker event visibility. Some mutations have
+limited public visibility. Check the stale detach twice to see it disappear, query the
+caveman setting through its mixed handler and compare persisted pin state in the digest.
+Activity reads and health alone cannot establish retention pinning.
+
+The offline cases exercise terminal host session deletion, late job settlement without
+dispatch, replay of an existing suspended renewal, and resume with an unresolved launch
+reservation. Resume must preserve that reservation and converge to an ownership hold.
+Fresh provider launches, container cleanup, report dispatch and composer nudges require
+separate runtime tests. Three methods have refusal coverage only in this suite.
+
+* `fleet.workerHandoff` requires a live bound recipient. Check both non-live and unbound
+  recipients and read coordination and worker events.
+* `agent.strigoi.renew` and `agent.strigoi.checkpoint` require mutation admission.
+  Startup quiesces the active identity before listening. Reopening requires an owned
+  runtime. Even checkpoint replay checks mutation admission first. Expect
+  `STRIGOI_FROZEN`, then read the existing packet and inspect the resident. In contrast,
+  `agent.strigoi.acknowledge` has recovery admission and can durably adopt that packet.
+
+For the recovery gate, record and recheck TS, then compare Rust with the same TS oracle.
+Each implementation restarts on its own private state after SIGKILL. Compare the
+independent recovery read and final digest for both an intact acknowledged append and
+a torn append retaining four bytes of the new row. The cases cover preferences, bindings,
+notification policy, session catalog and workflow runs. The sent and file-growth cut
+points can race with the writer. Keep those observations separate from the deterministic
+gate. File durability and syscall ordering still require store-level tests.

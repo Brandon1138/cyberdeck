@@ -69,14 +69,17 @@ export class Wire {
     if (this.failure) throw this.failure;
   }
 
-  request(method: string, params: unknown, timeout = 30_000): Promise<Response> {
+  request(method: string, params: unknown, timeout = 30_000, sent?: () => void): Promise<Response> {
     this.check();
     const id = ++this.next;
     const line = JSON.stringify({ type: "request", id, method, params }) + "\n";
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.abort(new Error(method + " id=" + id + " timeout after " + timeout + "ms")), timeout);
       this.pending.set(id, { resolve, reject, timer });
-      this.io.write(line);
+      this.io.write(line, error => {
+        if (error) this.abort(error);
+        else sent?.();
+      });
     });
   }
 

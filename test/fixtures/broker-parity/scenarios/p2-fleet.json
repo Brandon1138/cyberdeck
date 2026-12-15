@@ -1,0 +1,16 @@
+{
+  "phase": 2,
+  "seed": "empty",
+  "requests": [
+    {"method":"fleet.preference.set","params":{"cwd":"/fixture/project","profile":{"provider":"codex","model":"parity-model","isolation":"shared"}}},
+    {"method":"fleet.preferences","params":{},"expect":{"/fixture/project.model":"parity-model"}},
+    {"method":"fleet.preference.set","params":{"cwd":"relative","profile":{"provider":"codex","model":"a"}},"error":"INVALID_REQUEST"},
+    {"method":"fleet.folderDisposition.set","params":{"key":"/fixture/project","disposition":{"collapsed":true,"expanded":false,"historyExpanded":true}}},
+    {"method":"fleet.folderDispositions","params":{},"expect":{"/fixture/project.collapsed":true}},
+    {"method":"fleet.folderDisposition.set","params":{"key":"/fixture/project","disposition":{}},"error":"INVALID_REQUEST"},
+    {"method":"fleet.visit.set","params":{"view":"workers","replies":{"00000000-0000-4000-8000-000000000002":{"seen":null,"latest":"雪","canonicalTurns":2}}}},
+    {"method":"fleet.visit","params":{},"expect":{"view":"live","replies.00000000-0000-4000-8000-000000000002.latest":"雪"}},
+    {"method":"fleet.visit.set","params":{"view":"missing"},"error":"INVALID_REQUEST"},
+    {"method":"fleet.visit","params":{},"expect":{"view":"live","replies.00000000-0000-4000-8000-000000000002.latest":"雪"}}
+  ]
+}

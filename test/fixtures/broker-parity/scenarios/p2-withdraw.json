@@ -1,0 +1,12 @@
+{
+  "phase": 2,
+  "seed": "mailbox",
+  "requests": [
+    {"method":"fleet.instruction.withdraw","params":{"targetSessionId":"00000000-0000-4000-8000-000000000002","instructionId":"00000000-0000-4000-8001-000000000008","messageId":"00000000-0000-4000-8000-000000000063","reason":"Operator withdrew queued work","authority":{"path":"/fixture/authority","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"expect":{"outcome":"IDENTITY_MISMATCH"}},
+    {"method":"fleet.instruction.withdraw","params":{"targetSessionId":"00000000-0000-4000-8000-000000000002","instructionId":"00000000-0000-4000-8001-000000000008","messageId":"00000000-0000-4000-8002-000000000008","reason":"Operator withdrew queued work","authority":{"path":"/fixture/authority","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"expect":{"outcome":"CANCELLED"}},
+    {"method":"agent.instruction.list","params":{"targetSessionId":"00000000-0000-4000-8000-000000000002"},"expect":{"2.id":"00000000-0000-4000-8001-000000000008","2.status":"cancelled"}},
+    {"method":"fleet.instruction.withdraw","params":{"targetSessionId":"00000000-0000-4000-8000-000000000002","instructionId":"00000000-0000-4000-8001-000000000008","messageId":"00000000-0000-4000-8002-000000000008","reason":"Operator withdrew queued work","authority":{"path":"/fixture/authority","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"expect":{"outcome":"CANCELLED"}},
+    {"method":"fleet.instruction.withdraw","params":{},"error":"INVALID_REQUEST"},
+    {"method":"agent.instruction.list","params":{"targetSessionId":"00000000-0000-4000-8000-000000000002"},"expect":{"2.id":"00000000-0000-4000-8001-000000000008","2.status":"cancelled"}}
+  ]
+}
