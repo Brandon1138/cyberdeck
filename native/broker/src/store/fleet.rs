@@ -180,7 +180,7 @@ pub struct FleetDetachStore {
     path: std::path::PathBuf,
     // TS chains detach writes on success only, unlike ValidatedJournal.
     // Once an append fails, a subsequent call must surface that failure.
-    tail: parking_lot::Mutex<Option<std::io::Error>>,
+    tail: parking_lot::Mutex<Option<(&'static str, String)>>,
 }
 impl FleetDetachStore {
     pub fn new(state: &Path) -> Self {
@@ -219,12 +219,12 @@ impl FleetDetachStore {
     pub fn append(&self, entry: &Value) -> Result<()> {
         let row = parse_detach(entry)?;
         let mut tail = self.tail.lock();
-        if let Some(e) = tail.as_ref() {
-            return Err(copy_error(e).into());
+        if let Some((code, message)) = tail.as_ref() {
+            return Err(StoreError::diagnostic(code, message, None));
         }
-        let result = super::append_synced(&self.path, &row);
-        if let Err(StoreError::Io(e)) = &result {
-            *tail = Some(copy_error(e))
+        let result = append_fleet(&self.path, &row);
+        if let Err(e) = &result {
+            *tail = Some((e.code(), e.to_string()))
         }
         result
     }
@@ -239,7 +239,7 @@ impl FleetPreferenceStore {
     fn append(&mut self, row: Value) -> Result<()> {
         // TS appends without a repair token or implicit read, even when
         // earlier preferences are malformed. Only replay interprets aliases.
-        self.0.append(&parse_fleet(&row)?, None)
+        append_fleet(self.0.path(), &parse_fleet(&row)?)
     }
     pub fn set(&mut self, cwd: &str, profile: &Value) -> Result<()> {
         let mut row = envelope("fleet.launch-profile");
@@ -295,10 +295,47 @@ impl FleetDetachStore {
     }
 }
 
-fn copy_error(e: &std::io::Error) -> std::io::Error {
-    e.raw_os_error()
-        .map(std::io::Error::from_raw_os_error)
-        .unwrap_or_else(|| std::io::Error::new(e.kind(), e.to_string()))
+// These are unconditional appends. Preserve the failing operation before
+// returning through the RPC boundary. Handle operations have no path in Node.
+fn append_fleet(path: &Path, row: &Value) -> Result<()> {
+    use std::io::Write;
+    let bytes = wire::line(row)?;
+    let mut file = super::files::open_private_append_file(path)
+        .map_err(|e| fleet_error(e, "open", Some(path)))?;
+    file.write_all(&bytes)
+        .map_err(|e| fleet_error(e.into(), "write", None))?;
+    file.sync_all()
+        .map_err(|e| fleet_error(e.into(), "fsync", None))?;
+    super::files::close(file).map_err(|e| fleet_error(e, "close", None))
+}
+
+fn fleet_error(err: StoreError, operation: &str, path: Option<&Path>) -> StoreError {
+    let StoreError::Io(ref io) = err else {
+        return err;
+    };
+    let (code, reason) = match io.raw_os_error() {
+        Some(libc::EISDIR) => ("EISDIR", "illegal operation on a directory"),
+        Some(libc::ENOTDIR) => ("ENOTDIR", "not a directory"),
+        Some(libc::EEXIST) => ("EEXIST", "file already exists"),
+        Some(libc::ENOENT) => ("ENOENT", "no such file or directory"),
+        Some(libc::EACCES) => ("EACCES", "permission denied"),
+        Some(libc::EPERM) => ("EPERM", "operation not permitted"),
+        Some(libc::EROFS) => ("EROFS", "read-only file system"),
+        Some(libc::ENOSPC) => ("ENOSPC", "no space left on device"),
+        Some(libc::EIO) => ("EIO", "i/o error"),
+        Some(libc::EMFILE) => ("EMFILE", "too many open files"),
+        Some(libc::ELOOP) => ("ELOOP", "too many symbolic links encountered"),
+        Some(libc::EFBIG) => ("EFBIG", "file too large"),
+        Some(libc::ENAMETOOLONG) => ("ENAMETOOLONG", "name too long"),
+        _ => return err,
+    };
+    let (operation, path) = if code == "EEXIST" && operation == "open" {
+        ("mkdir", path.and_then(Path::parent))
+    } else {
+        (operation, path)
+    };
+    let suffix = path.map_or_else(String::new, |p| format!(" '{}'", p.display()));
+    StoreError::diagnostic(code, format!("{code}: {reason}, {operation}{suffix}"), None)
 }
 
 fn codepoints(s: &str) -> usize {

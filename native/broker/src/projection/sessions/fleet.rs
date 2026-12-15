@@ -98,27 +98,46 @@ impl Fleet {
     }
 }
 
-// Fall back to a full snapshot when membership or order changes.
+// Only the immediately preceding published snapshot can be a delta base.
 fn delta(old: &Published, version: &str, snapshot: &Value) -> Option<Value> {
     let before = rows(&old.snapshot["threads"]);
     let after = rows(&snapshot["threads"]);
-    if after.is_empty() || before.len() != after.len() {
+    if after.is_empty() || old.snapshot["projectionNotice"] != snapshot["projectionNotice"] {
         return None;
     }
+    let mut previous: HashMap<_, _> = before
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (text(&row["record"]["id"]), (i, row)))
+        .collect();
     let mut upsert = vec![];
-    for (a, b) in before.iter().zip(after) {
-        if a["record"]["id"] != b["record"]["id"] {
-            return None;
-        }
-        if a != b {
-            upsert.push(b)
+    let mut reordered = false;
+    for (i, row) in after.iter().enumerate() {
+        let prior = previous.remove(text(&row["record"]["id"]));
+        reordered |= prior.is_none_or(|(index, _)| index != i);
+        if prior.is_none_or(|(_, old)| old != row) {
+            upsert.push(row);
         }
     }
-    if upsert.len() * 2 > after.len() {
+    if (upsert.len() + previous.len()) * 2 > after.len() {
         return None;
     }
+    let remove: Vec<_> = before
+        .iter()
+        .filter(|row| previous.contains_key(text(&row["record"]["id"])))
+        .map(|row| &row["record"]["id"])
+        .collect();
     let mut delta = json!({"kind":"delta","baseVersion":old.version,"version":version,
-        "upsert":upsert,"remove":[],"currentLayout":"sessions"});
+        "upsert":upsert,"remove":remove,"currentLayout":"sessions"});
+    if reordered || !remove.is_empty() {
+        delta["order"] = after
+            .iter()
+            .map(|row| row["record"]["id"].clone())
+            .collect();
+    }
+    if old.snapshot["nativeAgentNotice"] != snapshot["nativeAgentNotice"] {
+        delta["nativeAgentNotice"] = snapshot["nativeAgentNotice"].clone();
+    }
     if old.snapshot["projects"] != snapshot["projects"] {
         delta["projects"] = snapshot["projects"].clone()
     }

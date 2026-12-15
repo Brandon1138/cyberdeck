@@ -238,6 +238,11 @@ impl ThreadTranscriptStore {
     pub fn new(state: &Path) -> Self {
         Self::with_retention(state, 3)
     }
+    pub fn writable(state: &Path) -> Self {
+        let mut store = Self::new(state);
+        store.ledgers.enable_writes();
+        store
+    }
     pub fn with_retention(state: &Path, retained: usize) -> Self {
         let dir = state.join("threads");
         let mut paths: Vec<_> = (1..=retained.max(1))
@@ -343,6 +348,7 @@ impl Metadata {
             Err(StoreError::Invalid(
                 reason @ ("WORKER_LEDGER_INVALID" | "WORKER_LEDGER_CONFLICT"),
             )) => {
+                ledgers.quarantine(id, reason)?;
                 rejected.insert(id.into(), reason);
                 Value::Null
             }
@@ -368,7 +374,7 @@ impl Metadata {
         targets.restore(id, list(&stored, "instructionTargets"));
         targets.restore(id, events);
         result["instructionTargets"] = Value::Array(targets.read(id));
-        super::ledger::validate_rebuild(id, &stored, &result)?;
+        ledgers.rebuild(id, &stored, &result)?;
         self.hydrated.insert(id.into(), result);
         Ok(())
     }

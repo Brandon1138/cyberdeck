@@ -30,36 +30,22 @@ pub(super) struct Writers {
     catalog: Mutex<SessionStore>,
     preferences: Mutex<FleetPreferenceStore>,
     detaches: Mutex<FleetDetachStore>,
-    latest: Mutex<Option<(u64, Arc<Sessions>)>>,
+    pub(super) feed: Option<Arc<crate::methods::notify::Feed>>,
+    pub(super) execution: retirement::ExecutionWriter,
+    pub(super) evidence: crate::store::strigoi::StrigoiStore,
 }
 
 impl Writers {
-    pub fn new(catalog: SessionStore) -> Self {
+    pub fn new(catalog: SessionStore, feed: Option<Arc<crate::methods::notify::Feed>>) -> Self {
         let root = catalog.state_dir();
         Self {
             preferences: Mutex::new(FleetPreferenceStore::new(root)),
             detaches: Mutex::new(FleetDetachStore::new(root)),
+            evidence: crate::store::strigoi::StrigoiStore::new(root),
             catalog: Mutex::new(catalog),
-            latest: Mutex::default(),
+            feed,
+            execution: Default::default(),
         }
-    }
-
-    // P2-MERGE(p2-replay): use the integrated generation-aware Sessions
-    // accessor here when available. The Phase 1 Sessions object is immutable.
-    pub fn current(&self, initial: &Arc<Sessions>) -> Result<Arc<Sessions>, RpcError> {
-        let mut latest = self.latest.lock();
-        let generation = initial.shared.generation(Cache::Catalog);
-        if generation == 0 {
-            return Ok(initial.clone());
-        }
-        if let Some((at, current)) = &*latest
-            && *at == generation
-        {
-            return Ok(current.clone());
-        }
-        let current = Arc::new(Sessions::from_shared(initial.shared.clone()).map_err(store_error)?);
-        *latest = Some((generation, current.clone()));
-        Ok(current)
     }
 
     pub fn dispatch(
@@ -70,7 +56,7 @@ impl Writers {
     ) -> MethodResult {
         let p = write_params::parse(method, raw)?;
         if method == "fleet.reattach" {
-            return self.reattach(&model.current()?, text(&p["detachIdentity"]));
+            return self.reattach(model, text(&p["detachIdentity"]));
         }
         if method.starts_with("fleet.") {
             let mut store = self.preferences.lock();
@@ -90,9 +76,8 @@ impl Writers {
         // Lock before resolving the current record. Two concurrent toggles
         // must never both calculate their new value from the same observation.
         let mut store = self.catalog.lock();
-        let current = model.current()?;
         let id = text(&p["sessionId"]);
-        let mut record = current.session(id)?.clone();
+        let mut record = (*model.session(id)?).clone();
         match method {
             "session.rename" => {
                 let name = text(&p["name"])
@@ -105,12 +90,12 @@ impl Writers {
             "session.togglePin" => record["pinned"] = (record["pinned"] != true).into(),
             "session.project.set" => record["projectRoot"] = p["projectRoot"].clone(),
             "session.reorder" => {
-                return reorder(&current, &mut store, &record, p["direction"] == "up");
+                return reorder(model, &mut store, &record, p["direction"] == "up");
             }
-            "session.delete" => return retirement::delete(&current, &mut store, &record),
+            "session.delete" => return retirement::delete(model, &mut store, &record),
             _ => unreachable!(),
         }
-        persist(&current, &mut store, &mut record)?;
+        persist(model, &mut store, &mut record)?;
         Ok(record)
     }
 
@@ -119,13 +104,13 @@ impl Writers {
         let Some(id) = store.latest_session_id(identity).map_err(store_error)? else {
             return Ok(json!({"status":"none"}));
         };
-        if let Some(record) = model.sessions.record(&id) {
+        if let Some(record) = model.sessions.record_arc(&id).map_err(store_error)? {
             let active = record["executionState"] == "active";
             if active
                 || !record["exitCode"].is_null()
                     && matches!(text(&record["attentionState"]), "interrupted" | "done")
             {
-                return Ok(json!({"status":"ready","record":record,"requiresResume":!active}));
+                return Ok(json!({"status":"ready","record":*record,"requiresResume":!active}));
             }
         }
         // Never re-read the latest id when constructing the conditional clear.
@@ -145,7 +130,10 @@ pub(super) fn persist(
 ) -> Result<(), RpcError> {
     record["updatedAt"] = now().into();
     store.put(record).map_err(store_error)?;
-    model.sessions.shared.invalidate(Cache::Catalog);
+    model
+        .sessions
+        .shared
+        .committed_record(text(&record["id"]), Some(record));
     Ok(())
 }
 
@@ -176,15 +164,10 @@ fn reorder(model: &Model, store: &mut SessionStore, record: &Value, up: bool) ->
     };
     group.retain(|r| r["cwd"] == record["cwd"] && r.get("kind") == record.get("kind"));
     // TS compares explicit false with missing as greater in *both* directions.
-    // Use stable binary insertion for these mixed legacy groups, matching
-    // V8's short-array comparisons without requiring a total order.
+    // Reproduce V8 run detection, binary insertion and merges for these groups.
     if group.iter().any(|r| r["pinned"] == false) && group.iter().any(|r| r.get("pinned").is_none())
     {
-        for i in 1..group.len() {
-            let at =
-                group[..i].partition_point(|other| compare(&group[i], other) != Ordering::Less);
-            group[at..=i].rotate_right(1);
-        }
+        super::display_order::sort(&mut group, |a, b| compare(a, b) == Ordering::Less);
     } else {
         group.sort_by(compare);
     }
@@ -199,4 +182,37 @@ fn reorder(model: &Model, store: &mut SessionStore, record: &Value, up: bool) ->
         }
     }
     Ok(Value::Array(group))
+}
+
+#[test]
+fn legacy_pin_runs_match_ts_digest() {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut state = 7u32;
+    let mut random = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state
+    };
+    for _ in 0..256 {
+        let n = 2 + random() % 500;
+        let mut group: Vec<_> = (0..n)
+            .map(|index| {
+                let k = random() % (n * 3);
+                let mut row =
+                    json!({"index":index,"displayOrder":k,"updatedAt":"2099-01-01T00:00:00.000Z"});
+                if k % 3 != 0 {
+                    row["pinned"] = (k % 3 == 2).into();
+                }
+                row
+            })
+            .collect();
+        super::display_order::sort(&mut group, |a, b| compare(a, b) == Ordering::Less);
+        let order: Vec<_> = group.iter().map(|r| &r["index"]).collect();
+        digest.update(jsjson::to_vec(&order).unwrap());
+        digest.update(b"\n");
+    }
+    assert_eq!(
+        hex::encode(digest.finalize()),
+        include_str!("../../../tests/oracles/p2-fleet/display-order.sha256").trim()
+    );
 }

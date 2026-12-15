@@ -169,12 +169,12 @@ fn legacy(body: &str) -> bool {
         && crate::projection::shared::report_fits(&v, MAX_REPORT)
 }
 
-pub(super) fn recover(root: &Path, r: &mut Value, now: &str) -> bool {
-    if r["profile"] != "scout" {
-        return false;
+pub(super) fn recover_report(root: &Path, r: &mut Value, now: &str) -> (bool, bool) {
+    if r["profile"] != "scout" || !r["scout"].is_object() {
+        return (false, false);
     }
     let Some(body) = stored(root, r) else {
-        return false;
+        return (false, false);
     };
     let card = finding(&body);
     let status = if body.starts_with("CYBERDECK_SCOUT_PARTIAL\n") {
@@ -218,5 +218,5 @@ pub(super) fn recover(root: &Path, r: &mut Value, now: &str) -> bool {
         r["updatedAt"] = now.into();
         r["meaningfulUpdatedAt"] = now.into()
     }
-    complete
+    (complete, changed)
 }

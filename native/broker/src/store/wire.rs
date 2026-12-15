@@ -50,22 +50,26 @@ fn timestamp(s: &str, offset: bool) -> bool {
 
 pub(super) fn parse(name: &str, input: &Value) -> Result<Value> {
     let schema = SCHEMAS.get(name).ok_or_else(corrupt)?;
-    normalize(schema, input, "")
+    normalize_inner(schema, input, "", matches!(name, "legacy" | "snapshot"))
 }
 
 fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
+    normalize_inner(schema, value, key, false)
+}
+
+fn normalize_inner(schema: &Value, value: &Value, key: &str, catalog: bool) -> Result<Value> {
     if let Some(alts) = schema.get("oneOf").or_else(|| schema.get("anyOf")) {
         return alts
             .as_array()
             .ok_or_else(corrupt)?
             .iter()
-            .find_map(|s| normalize(s, value, key).ok())
+            .find_map(|s| normalize_inner(s, value, key, catalog).ok())
             .ok_or_else(corrupt);
     }
     let ty = &schema["type"];
     let result = match ty.as_str().or_else(|| ty[0].as_str()) {
         _ if value.is_null() && list(schema, "type").iter().any(|t| t == "null") => Value::Null,
-        Some("object") => object(schema, value, key)?,
+        Some("object") => object(schema, value, key, catalog)?,
         Some("array") => {
             let items = value.as_array().ok_or_else(corrupt)?;
             require(
@@ -80,7 +84,7 @@ fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
             let out = array.as_array_mut().ok_or_else(corrupt)?;
             for item in items {
                 if key != "capabilities" || *item != "worker.start.cursor" {
-                    out.push(normalize(&schema["items"], item, key)?);
+                    out.push(normalize_inner(&schema["items"], item, key, catalog)?);
                 }
             }
             array.into_value()
@@ -91,7 +95,13 @@ fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
                 s = trim(s);
             }
             if schema.get("maxLength").is_some() || schema.get("minLength").is_some() {
-                let len = crate::jsjson::utf16_len(s) as u64;
+                // Catalog Zod bounds count Unicode code points. Decode JS units to
+                // count lone surrogates and escaped sentinel characters once.
+                let len = if catalog {
+                    char::decode_utf16(crate::jsjson::utf16_units(s)).count()
+                } else {
+                    crate::jsjson::utf16_len(s)
+                } as u64;
                 require(
                     len >= number(schema, "minLength")
                         && schema["maxLength"].as_u64().is_none_or(|n| len <= n),
@@ -163,14 +173,14 @@ fn normalize(schema: &Value, value: &Value, key: &str) -> Result<Value> {
     Ok(result)
 }
 
-fn object(schema: &Value, input: &Value, key: &str) -> Result<Value> {
+fn object(schema: &Value, input: &Value, key: &str, catalog: bool) -> Result<Value> {
     let fields = input.as_object().ok_or_else(corrupt)?;
     let mut row = crate::jsjson::Document(Value::Object(Map::new()));
     let result = row.as_object_mut().ok_or_else(corrupt)?;
     if let Some(properties) = schema["properties"].as_object() {
         for (name, rule) in properties {
             if let Some(value) = fields.get(name) {
-                result.insert(name.clone(), normalize(rule, value, name)?);
+                result.insert(name.clone(), normalize_inner(rule, value, name, catalog)?);
             } else if let Some(default) = rule.get("default") {
                 result.insert(name.clone(), default.clone());
             } else if name == "executor" && properties.contains_key("childIds") {
@@ -196,11 +206,11 @@ fn object(schema: &Value, input: &Value, key: &str) -> Result<Value> {
             continue;
         }
         if let Some(rule) = schema.get("propertyNames") {
-            normalize(rule, &Value::from(name.as_str()), "")?;
+            normalize_inner(rule, &Value::from(name.as_str()), "", catalog)?;
         }
         result.insert(
             name.to_owned(),
-            normalize(&schema["additionalProperties"], value, "")?,
+            normalize_inner(&schema["additionalProperties"], value, "", catalog)?,
         );
     }
     Ok(row.into_value())

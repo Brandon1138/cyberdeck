@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     jsjson::{self, Document, Js},
-    store::{OrchestratorStore, Result, SessionStore, ThreadTranscriptStore},
+    store::{OrchestratorStore, Result, ThreadTranscriptStore},
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -25,6 +25,7 @@ pub(crate) struct Shared {
     pub started: i64,
     pub bindings: Mutex<OrchestratorStore>,
     pub transcript: Mutex<ThreadTranscriptStore>,
+    pub(super) runtime: std::sync::OnceLock<Mutex<indexmap::IndexMap<String, Arc<Value>>>>,
     config: Mutex<Option<Arc<Document>>>,
     catalog: Mutex<Option<Arc<Catalog>>>,
     replay: Mutex<Option<Replay>>,
@@ -84,6 +85,7 @@ impl Shared {
     pub fn new(ctx: Arc<ReadContext>) -> Arc<Self> {
         Arc::new(Self {
             started: now_ms(),
+            runtime: Default::default(),
             bindings: Mutex::new(OrchestratorStore::new(&ctx.state_dir)),
             transcript: Mutex::new(ThreadTranscriptStore::new(&ctx.state_dir)),
             ctx,
@@ -106,7 +108,9 @@ impl Shared {
             }
             Cache::Catalog => {
                 // A delete may retire segments or remove the completion ledger.
-                *self.transcript.lock() = ThreadTranscriptStore::new(&self.ctx.state_dir);
+                if self.runtime.get().is_none() {
+                    *self.transcript.lock() = ThreadTranscriptStore::new(&self.ctx.state_dir);
+                }
                 *self.catalog.lock() = None;
             }
             // Retain validated progress privately. No caller can use the
@@ -145,25 +149,18 @@ impl Shared {
         if let Some(value) = &*cache {
             return Ok(value.clone());
         }
-        let records = SessionStore::new(&self.ctx.state_dir).load()?;
-        let expired = sessions::registry::expired(
-            &records,
-            &self.config()?["threadRetention"],
-            self.started,
-        )?;
+        let (mut records, expired) = self.catalog_records()?;
         let legacy = records
             .iter()
             .filter(|r| r["kind"] != "orchestrator")
-            .map(sessions::coordination::legacy_record)
+            .map(|r| sessions::coordination::legacy_record(r))
             .collect();
-        let at = iso(self.started);
-        let records = records
-            .into_iter()
-            .map(|mut row| {
-                sessions::registry::recover(&mut row, &at);
-                Arc::new(row)
-            })
-            .collect();
+        if self.runtime.get().is_none() {
+            let at = iso(self.started);
+            for row in &mut records {
+                sessions::registry::recover(Arc::make_mut(row), &at);
+            }
+        }
         Ok(cache
             .insert(Arc::new(Catalog {
                 records,

@@ -7,14 +7,40 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub struct WorkerLedgerStore(PathBuf);
+pub struct WorkerLedgerStore {
+    directory: PathBuf,
+    writable: bool,
+}
 impl WorkerLedgerStore {
     pub fn new(directory: &Path) -> Self {
-        Self(directory.join("threads/turn-ledgers"))
+        Self {
+            directory: directory.join("threads/turn-ledgers"),
+            writable: false,
+        }
     }
+    pub(super) fn enable_writes(&mut self) {
+        self.writable = true;
+    }
+
+    // Called while the transcript writer owns hydration. A shadow store
+    // reports the rejection but never renames or materializes a cache.
+    pub(super) fn quarantine(&self, session: &str, reason: &str) -> Result<()> {
+        if self.writable {
+            let from = self.directory.join(format!("{session}.json"));
+            let reason = reason.to_ascii_lowercase().replace('_', "-");
+            let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+            std::fs::rename(
+                from,
+                self.directory
+                    .join(format!("{session}.json.{reason}-{now}")),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn read(&self, session: &str) -> Result<Option<Value>> {
         require(wire::uuid(session))?;
-        let path = self.0.join(format!("{session}.json"));
+        let path = self.directory.join(format!("{session}.json"));
         let Some(file) = files::optional(
             OpenOptions::new()
                 .read(true)
@@ -125,20 +151,28 @@ fn compact(turn: &mut Value) {
 
 /// Validate exactly what TS would persist, but keep the unelided replay
 /// projection. A refused cache is recoverable. A refused rebuild is fatal.
-pub(super) fn validate_rebuild(session: &str, stored: &Value, merged: &Value) -> Result<()> {
-    if !dirty(stored, merged) {
-        return Ok(());
+impl WorkerLedgerStore {
+    pub(super) fn rebuild(&self, session: &str, stored: &Value, merged: &Value) -> Result<()> {
+        if !dirty(stored, merged) {
+            return Ok(());
+        }
+        let mut body = jsjson::Document(jsjson::clone_value(merged));
+        body["sessionId"] = session.into();
+        if let Some(turns) = body["turns"].as_array_mut() {
+            turns.iter_mut().for_each(compact);
+        }
+        if let Some(native) = body.get_mut("lastNativeTurn") {
+            compact(native);
+        }
+        let validated = jsjson::Document(validate(session, &body, true)?);
+        if self.writable {
+            files::write_atomic_private_file(
+                &self.directory.join(format!("{session}.json")),
+                jsjson::stringify(&validated)?,
+            )?;
+        }
+        Ok(())
     }
-    let mut body = jsjson::Document(jsjson::clone_value(merged));
-    body["sessionId"] = session.into();
-    if let Some(turns) = body["turns"].as_array_mut() {
-        turns.iter_mut().for_each(compact);
-    }
-    if let Some(native) = body.get_mut("lastNativeTurn") {
-        compact(native);
-    }
-    jsjson::discard(validate(session, &body, true)?);
-    Ok(())
 }
 
 fn numeric(value: &Value) -> f64 {

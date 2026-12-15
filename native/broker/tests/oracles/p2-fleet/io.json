@@ -1,0 +1,1 @@
+{"before":[{"path":"ui","mode":448},{"path":"ui/fleet-preferences.jsonl","mode":448}],"answers":[{"method":"fleet.nvimLayout.set","params":{"enabled":true},"error":{"code":"EISDIR","message":"EISDIR: illegal operation on a directory, open '<root>/ui/fleet-preferences.jsonl'"}}],"after":[{"path":"ui","mode":448},{"path":"ui/fleet-preferences.jsonl","mode":448}]}

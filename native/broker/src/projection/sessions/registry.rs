@@ -201,3 +201,73 @@ impl super::Sessions {
         before != keys.map(|key| record[key].clone())
     }
 }
+
+use super::Sessions;
+use crate::projection::shared::{Cache, Shared, iso};
+use crate::store::{SessionStore, ThreadTranscriptStore};
+use std::sync::Arc;
+
+impl Shared {
+    // Writable registries own runtime objects independently of normalized
+    // persistence. Derived views get immutable snapshots of these records.
+    pub(in crate::projection) fn catalog_records(
+        &self,
+    ) -> Result<(Vec<Arc<Value>>, HashSet<String>)> {
+        if let Some(runtime) = self.runtime.get() {
+            return Ok((runtime.lock().values().cloned().collect(), HashSet::new()));
+        }
+        let records = SessionStore::new(&self.ctx.state_dir).load()?;
+        let expired = expired(&records, &self.config()?["threadRetention"], self.started)?;
+        Ok((records.into_iter().map(Arc::new).collect(), expired))
+    }
+
+    fn set_runtime(&self, records: impl Iterator<Item = Arc<Value>>) {
+        if self
+            .runtime
+            .set(parking_lot::Mutex::new(
+                records.map(|r| (text(&r["id"]).to_owned(), r)).collect(),
+            ))
+            .is_ok()
+        {
+            *self.transcript.lock() = ThreadTranscriptStore::writable(&self.ctx.state_dir);
+            self.invalidate(Cache::Catalog);
+        }
+    }
+
+    pub(crate) fn committed_record(&self, id: &str, record: Option<&Value>) {
+        let runtime = self.runtime.get().expect("writable session registry");
+        if let Some(row) = record {
+            runtime.lock().insert(id.to_owned(), Arc::new(row.clone()));
+        } else {
+            runtime.lock().shift_remove(id);
+        }
+        self.invalidate(Cache::Catalog);
+    }
+}
+
+impl Sessions {
+    // Startup has already selected membership (including any global hold).
+    pub(crate) fn open_writable(ctx: Arc<super::ReadContext>) -> Result<Self> {
+        let shared = Shared::new(ctx);
+        let mut rows = SessionStore::new(&shared.ctx.state_dir).load()?;
+        let now = iso(shared.started);
+        for row in &mut rows {
+            recover(row, &now);
+        }
+        shared.set_runtime(rows.into_iter().map(Arc::new));
+        Self::from_shared(shared)
+    }
+
+    // Direct dispatchers begin with an already-selected view.
+    pub(crate) fn enable_writes(&self) {
+        if self.shared.runtime.get().is_none() {
+            let view = self.current.lock();
+            self.shared
+                .set_runtime(view.catalog.values().map(|s| s.record.clone()));
+        }
+    }
+
+    pub(crate) fn recover_scout(root: &std::path::Path, row: &mut Value, now: &str) -> bool {
+        super::scout::recover_report(root, row, now).1
+    }
+}

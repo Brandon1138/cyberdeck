@@ -91,6 +91,12 @@ impl StrigoiStore {
         })
     }
 
+    pub(crate) fn deletion_authority<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.with_authority(|| {
+            super::super::OrchestratorStore::with_binding_authority(&self.root, work)?
+        })
+    }
+
     /// The caller performs durable relevance checks under this same authority.
     /// A failed destructive callback leaves pending evidence, including on retry.
     pub fn with_deletion<T>(
@@ -99,7 +105,19 @@ impl StrigoiStore {
         check: impl FnOnce() -> Result<()>,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.with_authority(|| {
+        self.with_deletion_result(id, check, commit, std::convert::identity)
+    }
+
+    // Keep callback errors (including observer RPC errors) intact. Only the
+    // pending/complete transitions run under the canonical binding authority.
+    pub(crate) fn with_deletion_result<T, E>(
+        &self,
+        id: &str,
+        check: impl FnOnce() -> Result<()>,
+        commit: impl FnOnce() -> std::result::Result<T, E>,
+        error: impl Fn(StoreError) -> E,
+    ) -> std::result::Result<T, E> {
+        self.deletion_authority(|| {
             if self.owner.deleting.lock().contains(id) {
                 return Err(plain("STRIGOI_EVIDENCE_DELETING"));
             }
@@ -120,7 +138,8 @@ impl StrigoiStore {
             self.save_safety(&state)?;
             self.owner.deleting.lock().insert(id.to_owned());
             Ok(())
-        })?;
+        })
+        .map_err(&error)?;
         struct Running<'a>(&'a Authority, &'a str);
         impl Drop for Running<'_> {
             fn drop(&mut self) {
@@ -129,7 +148,7 @@ impl StrigoiStore {
         }
         let _running = Running(&self.owner, id);
         let result = commit()?;
-        self.with_authority(|| {
+        self.deletion_authority(|| {
             let mut state = self.evidence_safety()?;
             let deletion = state["deletions"]
                 .as_array_mut()
@@ -137,7 +156,8 @@ impl StrigoiStore {
                 .ok_or_else(|| plain("STRIGOI_EVIDENCE_SAFETY_CORRUPT"))?;
             deletion["phase"] = "complete".into();
             self.save_safety(&state)
-        })?;
+        })
+        .map_err(error)?;
         Ok(result)
     }
     pub fn reconcile_deletions(
@@ -276,25 +296,23 @@ impl StrigoiStore {
             }
         }
     }
-    /// P2-MERGE(p2-fleet): record pending intent before the first destructive
-    /// operation. Supply the catalog/transcript deletion as the commit callback.
+    pub(crate) fn before_delete(&self, id: &str, controller: Option<&str>) -> Result<()> {
+        if self.held()
+            || self.relevant(&[id.to_owned()], controller)?
+            || self.source_pins()?.contains(id)
+        {
+            return Err(plain("STRIGOI_EVIDENCE_REFERENCED"));
+        }
+        Ok(())
+    }
+
     pub fn delete_session<T>(
         &self,
         id: &str,
         controller: Option<&str>,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.with_deletion(
-            id,
-            || {
-                if self.relevant(&[id.to_owned()], controller)? || self.source_pins()?.contains(id)
-                {
-                    return Err(plain("STRIGOI_EVIDENCE_REFERENCED"));
-                }
-                Ok(())
-            },
-            commit,
-        )
+        self.with_deletion(id, || self.before_delete(id, controller), commit)
     }
     /// Phase 3 passes only positively bound originals. Explicit verification
     /// must be able to recapture repaired native sources even on a held shard.
