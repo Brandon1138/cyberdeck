@@ -289,3 +289,207 @@ fn conflicting_staged_copy_never_replaces_source_and_resume_rebuilds_locations()
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1], second);
 }
+
+fn fixes() -> Value {
+    jsjson::parse(include_str!("oracles/p2-startup/fixes.json")).unwrap()
+}
+
+#[test]
+fn max_uuid_case_matches_ts_before_activity_tail_repair() {
+    for case in fixes()["uuids"].as_array().unwrap() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let exec = case["exec"].as_str().unwrap();
+        let mut row = jsjson::parse(exec).unwrap();
+        let broker = row["ref"]["brokerId"].as_str().unwrap().to_owned();
+        fs::write(root.join("execution-broker-id"), &broker).unwrap();
+        for field in ["executionId", "workerId", "sessionId"] {
+            row["ref"][field] = case["value"].clone();
+            let text = format!("{}\n", jsjson::stringify(&row).unwrap());
+            let path = root.join("worker-executions.jsonl");
+            fs::write(&path, &text).unwrap();
+            assert_eq!(execution_id::open(root).is_ok(), case["execOk"], "{field}");
+            assert_eq!(fs::read_to_string(path).unwrap(), text);
+            row["ref"][field] = broker.clone().into();
+        }
+        let input = case["input"].as_str().unwrap();
+        for field in [
+            "/coordination/auditId",
+            "/workerId",
+            "/eventId",
+            "/instructionId",
+        ] {
+            let dir = root.join(field.replace('/', "_"));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("activity.jsonl");
+            let mut row = jsjson::parse(input.split_once('\n').unwrap().0).unwrap();
+            row["coordination"]["auditId"] = broker.clone().into();
+            if field == "/instructionId" {
+                row["instructionId"] = broker.clone().into();
+            }
+            *row.pointer_mut(field).unwrap() = case["value"].clone();
+            let line = format!("{}\n", jsjson::stringify(&row).unwrap());
+            let bytes = format!("{line}partial");
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                AgentActivityStore::open_writable(&dir).is_ok(),
+                case["activityOk"],
+                "{field}"
+            );
+            let actual = fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                actual,
+                if case["activityOk"] == true {
+                    line
+                } else {
+                    bytes
+                }
+            );
+            if field == "/coordination/auditId" {
+                assert_eq!(actual, case["output"]);
+                let evidence: Vec<_> = fs::read_dir(dir)
+                    .unwrap()
+                    .map(|f| f.unwrap().file_name().into_string().unwrap())
+                    .filter(|s| s.starts_with("activity-torn-tail-"))
+                    .collect();
+                assert_eq!(json!(evidence), case["evidence"]);
+            }
+        }
+    }
+}
+
+fn compare_recovery(name: &str) {
+    use cyberdeck_broker::projection::{context::ReadContext, sessions::Sessions};
+    let home = tempfile::tempdir().unwrap();
+    oracle(home.path(), "seed", name);
+    let paths = paths(home.path());
+    for run in fixes()[name].as_array().unwrap() {
+        let startup = Startup::recover(paths.clone()).unwrap();
+        let sessions = Sessions::open(std::sync::Arc::new(ReadContext {
+            state_dir: paths.app_state_directory.clone(),
+        }))
+        .unwrap();
+        let health = sessions.activity(None).unwrap();
+        for field in ["dropped", "retained"] {
+            assert_eq!(health[field], run[field], "{name} {field}");
+        }
+        for session in [true, false] {
+            let page = sessions
+                .activity(Some((
+                    "00000000-0000-4000-8000-000000000002",
+                    session,
+                    0,
+                    100,
+                )))
+                .unwrap();
+            assert_eq!(page["health"], health);
+            if name.starts_with("malformed") {
+                assert_eq!(page["events"], json!([]));
+            }
+        }
+        drop(sessions);
+        drop(startup);
+        let mut actual = jsjson::parse(&oracle(home.path(), "digest", name)).unwrap();
+        actual["files"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| k.starts_with("activity/"));
+        if let Some(watermark) = run.get("watermark") {
+            assert_eq!(
+                actual["files"]["activity/activity-projection.json"].is_string(),
+                *watermark
+            );
+        } else {
+            assert_eq!(actual["files"], run["activity"], "{name}");
+        }
+    }
+}
+
+#[test]
+fn retired_gap_is_not_counted_again_on_read_or_restart() {
+    compare_recovery("retirement");
+}
+
+#[test]
+fn lone_report_surrogate_stops_capture_and_never_checkpoints() {
+    compare_recovery("malformed");
+    compare_recovery("malformedMigration");
+}
+
+#[test]
+fn fresh_fleet_migration_is_durable_once_and_best_effort() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let paths = paths(home.path());
+    let file = paths.app_state_directory.join("ui/fleet-preferences.jsonl");
+    let expected = &fixes()["fleet"];
+    let mut previous = None;
+    for result in expected["results"].as_array().unwrap() {
+        drop(Startup::recover(paths.clone()).unwrap());
+        let bytes = fs::read_to_string(&file).unwrap();
+        let row = jsjson::parse(&bytes).unwrap();
+        let id = row["eventId"].as_str().unwrap();
+        let at = row["persistedAt"].as_str().unwrap();
+        assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+        assert!(jsjson::date_parse_ms(at).is_some());
+        assert_eq!(bytes.replace(id, "<uuid>").replace(at, "<time>"), *result);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            expected["mode"]
+        );
+        if let Some(first) = previous.replace(bytes.clone()) {
+            assert_eq!(bytes, first);
+        }
+    }
+    fs::write(&file, "bad\n").unwrap();
+    drop(Startup::recover(paths).unwrap());
+    assert_eq!(fs::read_to_string(file).unwrap(), "bad\n");
+}
+
+#[test]
+fn pin_rename_error_carries_the_real_node_operation_and_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = AgentActivityStore::open_writable(dir.path()).unwrap();
+    fs::create_dir(dir.path().join("activity-pins.json")).unwrap();
+    let pins = &fixes()["pins"];
+    let params = json!({"runId":pins["runId"],"pinned":true});
+    let err = activity::pin(Some(&mut store), &params).unwrap_err();
+    let msg = err.message.replace(dir.path().to_str().unwrap(), "<root>");
+    let uuid = msg
+        .split_once("activity-pins.json.")
+        .unwrap()
+        .1
+        .split_once(".pending")
+        .unwrap()
+        .0;
+    assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 4);
+    assert_eq!(err.code, pins["failure"]["code"]);
+    assert_eq!(msg.replace(uuid, "<uuid>"), pins["failure"]["message"]);
+    assert_eq!(store.health().unwrap()["pinned"], 0);
+    assert!(!dir.path().read_dir().unwrap().any(|e| {
+        e.unwrap()
+            .path()
+            .extension()
+            .is_some_and(|x| x == "pending")
+    }));
+}
+
+#[test]
+fn raw_pin_overflow_reports_zod_issues_in_order() {
+    use cyberdeck_broker::protocol::{ClientFrame, JsonlDecoder};
+    use tokio_util::codec::Decoder;
+    for case in fixes()["pins"]["overflow"].as_array().unwrap() {
+        let mut line = bytes::BytesMut::from(case["line"].as_str().unwrap());
+        let frame = JsonlDecoder::default()
+            .decode(&mut line)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ClientFrame::Request(request) = frame else {
+            panic!("expected request")
+        };
+        let err = activity::pin(None, &request.params).unwrap_err();
+        assert_eq!(err.code, case["code"]);
+        assert_eq!(err.message, case["message"]);
+    }
+}

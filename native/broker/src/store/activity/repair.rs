@@ -150,10 +150,7 @@ impl AgentActivityStore {
             }
             if len > 1 {
                 check(std::str::from_utf8(&line).is_ok(), "ACTIVITY_INVALID_UTF8")?;
-                let row = wire::parse(
-                    "activity",
-                    &*crate::jsjson::document(&String::from_utf8_lossy(&line))?,
-                )?;
+                let row = parse_event(&*crate::jsjson::document(&String::from_utf8_lossy(&line))?)?;
                 let seq = number(&row, "sequence");
                 check(last != 0 || id == 0 || seq == id, SEGMENT)?;
                 check(seq > self.last, "ACTIVITY_JOURNAL_CONFLICT")?;

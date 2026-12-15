@@ -16,6 +16,16 @@ impl Drop for Owned {
     }
 }
 
+fn rpc(peer: &mut BufReader<UnixStream>, id: u64, method: &str, params: Value) -> Value {
+    let req = json!({"type":"request","id":id,"method":method,"params":params});
+    writeln!(peer.get_mut(), "{}", jsjson::stringify(&req).unwrap()).unwrap();
+    let mut line = String::new();
+    peer.read_line(&mut line).unwrap();
+    let response = jsjson::parse(&line).unwrap();
+    assert_eq!(response["id"], id);
+    response
+}
+
 #[test]
 fn socket_pin_persists_across_restart_and_shadow_does_not_write() {
     let home = tempfile::Builder::new()
@@ -49,27 +59,72 @@ fn socket_pin_persists_across_restart_and_shadow_does_not_write() {
         peer.set_read_timeout(Some(timeout)).unwrap();
         peer.set_write_timeout(Some(timeout)).unwrap();
         let mut peer = BufReader::new(peer);
-        let mut rpc = |id: u64, method: &str, params: Value| {
-            let req = json!({"type":"request","id":id,"method":method,"params":params});
-            writeln!(peer.get_mut(), "{}", jsjson::stringify(&req).unwrap()).unwrap();
-            let mut line = String::new();
-            peer.read_line(&mut line).unwrap();
-            let response = jsjson::parse(&line).unwrap();
-            assert_eq!(response["id"], id);
-            response
-        };
         let pin = json!({"runId":run,"pinned":!shadow});
         if shadow {
             assert_eq!(
-                rpc(1, "activity.pin", pin)["error"]["code"],
+                rpc(&mut peer, 1, "activity.pin", pin)["error"]["code"],
                 "METHOD_NOT_FOUND"
             );
         } else if i == 0 {
-            assert_eq!(rpc(1, "activity.pin", pin.clone())["result"], pin);
+            for (step, want) in [0, 1, 0, 1].into_iter().enumerate() {
+                if step != 0 {
+                    let params = json!({"runId":run, "pinned":want == 1});
+                    assert_eq!(
+                        rpc(&mut peer, 1, "activity.pin", params.clone())["result"],
+                        params
+                    );
+                }
+                assert_eq!(
+                    rpc(&mut peer, 2, "activity.health", json!({}))["result"]["pinned"],
+                    want
+                );
+                for (method, key) in [
+                    ("activity.read", "runId"),
+                    ("activity.readSession", "sessionId"),
+                ] {
+                    assert_eq!(
+                        rpc(&mut peer, 3, method, json!({(key):run}))["result"]["health"]["pinned"],
+                        want
+                    );
+                }
+            }
         }
-        assert_eq!(rpc(2, "activity.health", json!({}))["result"]["pinned"], 1);
         assert_eq!(
-            rpc(3, "broker.shutdown", json!({}))["result"]["shuttingDown"],
+            rpc(&mut peer, 2, "activity.health", json!({}))["result"]["pinned"],
+            1
+        );
+        if i == 0 {
+            let mut batch = String::new();
+            for id in 1..=16 {
+                let frame = json!({"type":"request","id":id,"method":"activity.pin",
+                    "params":{"runId":run,"pinned":id % 2 == 1}});
+                batch.push_str(&jsjson::stringify(&frame).unwrap());
+                batch.push('\n');
+            }
+            peer.get_mut().write_all(batch.as_bytes()).unwrap();
+            for id in 1..=16 {
+                let mut line = String::new();
+                peer.read_line(&mut line).unwrap();
+                let reply = jsjson::parse(&line).unwrap();
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["result"]["pinned"], id % 2 == 1);
+            }
+            assert_eq!(
+                std::fs::read(state.join("activity/activity-pins.json")).unwrap(),
+                b"[]"
+            );
+            assert_eq!(
+                rpc(
+                    &mut peer,
+                    17,
+                    "activity.pin",
+                    json!({"runId":run,"pinned":true})
+                )["ok"],
+                true
+            );
+        }
+        assert_eq!(
+            rpc(&mut peer, 3, "broker.shutdown", json!({}))["result"]["shuttingDown"],
             true
         );
         loop {

@@ -1,6 +1,6 @@
 //! WorkerExecutionStore.open runs before runtime reconciliation. The UUID and
 //! torn text have a file-only fsync contract (unlike atomic replacements).
-use super::{Result, StoreError, files, number, wire};
+use super::{Result, StoreError, activity::valid_uuid, files, number};
 use crate::jsjson;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -31,9 +31,7 @@ pub fn open(root: &Path) -> Result<String> {
     let identity = root.join("execution-broker-id");
     create(&identity, &Uuid::new_v4().to_string(), true)?;
     let id = String::from_utf8_lossy(&fs::read(identity)?).into_owned();
-    if !wire::uuid(&id)
-        || (id.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff") && id.contains('F'))
-    {
+    if !valid_uuid(&id) {
         let msg = jsjson::pretty(&[
             json!({"origin":"string","code":"invalid_format","format":"uuid","pattern":jsjson::UUID_PATTERN,"path":[],"message":"Invalid UUID"}),
         ])?;
@@ -119,7 +117,7 @@ fn valid(row: &Value) -> bool {
     row["schemaVersion"] == 1
         && ["brokerId", "executionId", "workerId", "sessionId"]
             .iter()
-            .all(|k| r[k].as_str().is_some_and(wire::uuid))
+            .all(|k| r[k].as_str().is_some_and(valid_uuid))
         && number(r, "generation") > 0
         && nonempty(&r["workspaceId"])
         && r.get("backendId").is_none_or(nonempty)

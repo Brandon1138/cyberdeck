@@ -20,9 +20,38 @@ const SEGMENT: &str = "ACTIVITY_SEGMENT_CONFLICT";
 const RETIRED: &str = "ACTIVITY_RETIREMENT_CONFLICT";
 const TRUNCATED: &str = "ACTIVITY_JOURNAL_TRUNCATED";
 
-fn valid_pin(run: &str) -> bool {
+pub(super) fn valid_uuid(run: &str) -> bool {
     wire::uuid(run)
         && !(run.contains('F') && run.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff"))
+}
+
+// wire::parse handles the generated schema. Its shared UUID validator
+// accepts a mixed-case max UUID, while z.uuid() only admits lowercase.
+// Check only UUID fields, never opaque strings such as a report ID.
+pub(super) fn parse_event(raw: &Value) -> Result<Value> {
+    let event = wire::parse("activity", raw)?;
+    let coordination = &event["coordination"];
+    let succession = &event["succession"];
+    let ids = [
+        &event["eventId"],
+        &event["runId"],
+        &event["workerId"],
+        &event["sessionId"],
+        &event["instructionId"],
+        &event["executionId"],
+        &event["causationId"],
+        &event["parentEventId"],
+        &coordination["auditId"],
+        &coordination["handoffId"],
+        &succession["transitionId"],
+    ];
+    super::require(
+        ids.into_iter()
+            .chain(list(succession, "turns").iter().map(|turn| &turn["id"]))
+            .filter_map(Value::as_str)
+            .all(valid_uuid),
+    )?;
+    Ok(event)
 }
 
 fn check(ok: bool, code: &'static str) -> Result<()> {
@@ -128,7 +157,7 @@ impl AgentActivityStore {
             .unwrap_or_else(|| crate::jsjson::Document(json!([])));
         let pins = pins.as_array().ok_or_else(super::corrupt)?;
         super::require(
-            pins.len() <= 1024 && pins.iter().all(|id| id.as_str().is_some_and(valid_pin)),
+            pins.len() <= 1024 && pins.iter().all(|id| id.as_str().is_some_and(valid_uuid)),
         )?;
         let health = dir.join("activity-health.json");
         let mut before = version(&health)?;
@@ -445,6 +474,7 @@ impl Stage {
         json!({"id":stage.id,"last":stage.last,"bytes":stage.len,"hash":checksum(&stage.hash)})
     }
 }
+mod pins;
 mod projection;
 mod read;
 mod repair;
