@@ -5,13 +5,19 @@ use super::*;
 impl Agents {
     pub(super) fn pins(&self) -> Result<HashSet<String>> {
         let mut pins: HashSet<_> = self
+            .shared
             .bindings
             .lock()
             .retention_pins()
             .map_err(store_error)?
             .into_iter()
             .collect();
-        let state = self.bindings.lock().resident_state().map_err(store_error)?;
+        let state = self
+            .shared
+            .bindings
+            .lock()
+            .resident_state()
+            .map_err(store_error)?;
         for packet in packets::references(&state) {
             let mut cursor = None;
             loop {
@@ -27,7 +33,7 @@ impl Agents {
         }
         let dir = self.root().join("orchestration/strigoi");
         if let Some(body) = optional(&dir, "evidence-safety.json")? {
-            let record: Value = serde_json::from_str(&body).map_err(internal)?;
+            let record = jsjson::document(&body).map_err(internal)?;
             let safety = &record["state"];
             if safety["schemaVersion"] != 1
                 || record["sha256"] != hash(safety)?
@@ -45,12 +51,7 @@ impl Agents {
         let mut groups = HashMap::<String, Vec<Value>>::new();
         for row in archive(&dir)? {
             add_ids(&mut pins, &row["sessionIds"])?;
-            let key = hash(&json!([
-                row["kind"],
-                row["id"],
-                row["revision"],
-                row["sha256"]
-            ]))?;
+            let key = source_digest(&row, false).map_err(store_error)?;
             groups.entry(key).or_default().push(row);
         }
         for group in groups.values_mut() {
@@ -104,7 +105,7 @@ fn archive(root: &Path) -> Result<Vec<Value>> {
         if !matches!(marker.as_deref(), Some("1\n" | "2\n")) {
             return Err(corrupt());
         }
-        let v: Value = serde_json::from_str(body).map_err(internal)?;
+        let v = jsjson::document(body).map_err(internal)?;
         if v["schemaVersion"] != 1 || v["sha256"] != hash(&v["sources"])? {
             return Err(corrupt());
         }
@@ -131,7 +132,7 @@ fn archive(root: &Path) -> Result<Vec<Value>> {
     {
         return Err(corrupt());
     }
-    let head: Value = serde_json::from_str(&body).map_err(internal)?;
+    let head = jsjson::document(&body).map_err(internal)?;
     let count = head["count"].as_u64().ok_or_else(corrupt)?;
     let mut previous = digest("[]");
     let mut confirmed = count == 0 && head["sha256"] == previous;
@@ -140,11 +141,9 @@ fn archive(root: &Path) -> Result<Vec<Value>> {
         if line.is_empty() {
             return Ok(());
         }
-        let row: Value = serde_json::from_str(line)?;
+        let row = jsjson::document(line)?;
         let entries = array(&row["sources"]);
-        let next = digest(&store::stringify(
-            &json!({"previous":previous,"sources":entries}),
-        )?);
+        let next = archive_digest(&previous, &row["sources"])?;
         if entries.is_empty() || row["previous"] != previous || row["sha256"] != next {
             return Err(store::StoreError::Invalid("STRIGOI_CORRUPT_PINS"));
         }

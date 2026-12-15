@@ -1,11 +1,12 @@
 //! Handler schemas in TS declaration order. The exact Zod issue array,
 //! including object field order and indentation, is the RPC error message.
+use crate::jsjson;
+use crate::methods::{RequestParams, invalid};
 use crate::{projection::sessions::valid_uuid, protocol::RpcError};
-use serde::Serialize;
 use serde_json::{Value, json};
 
-const UUID_PATTERN: &str = "/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/";
-const SAFE: i64 = 9_007_199_254_740_991;
+use jsjson::UUID_PATTERN;
+const SAFE: i64 = jsjson::MAX_SAFE_INTEGER as i64;
 
 pub enum Schema {
     Session,
@@ -28,13 +29,6 @@ pub struct Params {
     pub timing: bool,
 }
 
-fn invalid(issues: &[Value]) -> RpcError {
-    RpcError::new(
-        "INVALID_REQUEST",
-        serde_json::to_string_pretty(issues).unwrap_or_default(),
-    )
-}
-
 fn wrong_type(path: Option<&str>, expected: &str, value: Option<&Value>) -> Value {
     let received = match value {
         None => "undefined",
@@ -50,7 +44,7 @@ fn wrong_type(path: Option<&str>, expected: &str, value: Option<&Value>) -> Valu
 }
 
 struct Check {
-    input: Value,
+    input: jsjson::Document,
     issues: Vec<Value>,
 }
 impl Check {
@@ -73,7 +67,7 @@ impl Check {
         s
     }
     fn strict(&mut self, allowed: &[&str]) {
-        let mut keys: Vec<_> = self
+        let keys: Vec<_> = self
             .input
             .as_object()
             .into_iter()
@@ -84,13 +78,6 @@ impl Check {
         if keys.is_empty() {
             return;
         }
-        // JS enumerates array-index names first, then remaining insertion order.
-        keys.sort_by_key(|k| {
-            k.parse::<u32>()
-                .ok()
-                .filter(|n| n.to_string() == *k)
-                .unwrap_or(u32::MAX)
-        });
         let extra = keys
             .iter()
             .map(|k| format!("\"{k}\""))
@@ -152,9 +139,8 @@ impl Check {
 }
 
 impl Schema {
-    pub fn parse(self, raw: &(impl Serialize + ?Sized)) -> Result<Params, RpcError> {
-        let input = serde_json::to_value(raw)
-            .map_err(|e| RpcError::new("INVALID_REQUEST", e.to_string()))?;
+    pub fn parse(self, raw: &(impl RequestParams + ?Sized)) -> Result<Params, RpcError> {
+        let input = raw.decode()?;
         if !input.is_object() {
             return Err(invalid(&[wrong_type(None, "object", Some(&input))]));
         }
@@ -225,7 +211,7 @@ impl Schema {
                     .trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}')
                     .into();
                 if check.input[key].is_string() {
-                    let len = p.id.encode_utf16().count();
+                    let len = jsjson::utf16_len(&p.id);
                     if !(1..=200).contains(&len) {
                         let small = len < 1;
                         let bound = if small { "minimum" } else { "maximum" };
@@ -241,5 +227,29 @@ impl Schema {
         } else {
             Err(invalid(&check.issues))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::value::RawValue;
+
+    #[test]
+    fn reattach_counts_utf16_units_and_ignores_nested_extensions() {
+        let raw = RawValue::from_string(format!(
+            r#"{{"detachIdentity":"{}\ud800","ignored":{}0{}}}"#,
+            "a".repeat(199),
+            "[".repeat(4096),
+            "]".repeat(4096)
+        ))
+        .unwrap();
+        let id = Schema::Reattach.parse(raw.as_ref()).unwrap().id;
+        assert_eq!(jsjson::utf16_len(&id), 200);
+        assert!(
+            jsjson::stringify(&json!(id))
+                .unwrap()
+                .ends_with(r#"\ud800""#)
+        );
     }
 }

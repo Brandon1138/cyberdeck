@@ -54,7 +54,7 @@ pub(super) fn recover(
 ) -> Result<()> {
     let catalog = model.catalog()?;
     let legacy = &model.recovered()?.legacy;
-    let mut store = model.bindings.lock();
+    let mut store = model.shared.bindings.lock();
     let at = model.started;
     migrate_legacy_worker_sessions(
         legacy,

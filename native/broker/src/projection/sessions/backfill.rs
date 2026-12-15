@@ -8,6 +8,7 @@ use super::{
     history::{History, Scratch},
     millis, text,
 };
+use crate::jsjson::{self, Js};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -64,12 +65,14 @@ impl Backfill {
         let mut starts = HashMap::from([(0, 0)]);
         let (mut segment, mut offset, mut bytes, mut count, mut dropped) =
             (0u64, 0usize, 0u64, 0u64, 0u64);
-        let mut line = Vec::new();
         let mut gap_bytes = 0u64;
         project(history, |mut event| {
             if event["sessionId"].is_null() {
                 // A missing attribution is a single retired gap per source key.
-                let key = Sha256::digest(format!("missing-session:{}", text(&event["sourceKey"])));
+                let key = Sha256::digest(format!(
+                    "missing-session:{}",
+                    jsjson::node_utf8(text(&event["sourceKey"]))
+                ));
                 if db.execute(
                     "INSERT OR IGNORE INTO retired VALUES (?, zeroblob(32))",
                     [key.as_slice()],
@@ -82,10 +85,7 @@ impl Backfill {
             }
             let sequence = count + 1;
             event["sequence"] = sequence.into();
-            // The builder emits only schema-ordered object fields, strings and
-            // safe integer counters. No free-form JSON or numeric object keys.
-            line.clear();
-            serde_json::to_writer(&mut line, &event)?;
+            let mut line = jsjson::to_vec(&Js(&event))?;
             line.push(b'\n');
             if line.len() > FRAME {
                 dropped += 1;
@@ -93,14 +93,14 @@ impl Backfill {
             }
             let observed = millis(&event["observedAt"])
                 .ok_or(StoreError::Invalid("Invalid observation time"))?;
-            let source = Sha256::digest(text(&event["sourceKey"]));
+            let source = Sha256::digest(jsjson::node_utf8(text(&event["sourceKey"])).as_bytes());
             let run = blob(text(&event["runId"]))?;
             let session = blob(text(&event["sessionId"]))?;
             if let Some(fields) = event.as_object_mut() {
                 fields.shift_remove("sequence");
                 fields.shift_remove("observedAt");
             }
-            let proof = Sha256::digest(serde_json::to_vec(&(2, event))?);
+            let proof = Sha256::digest(jsjson::to_vec(&(2, Js(&event)))?);
             let rotate = offset > 0 && offset + line.len() > SEGMENT;
             let n = insert.execute(params![
                 sequence,
@@ -169,7 +169,7 @@ impl Backfill {
             if hash != Sha256::digest(&line).as_slice() {
                 return Err(StoreError::Invalid("ACTIVITY_JOURNAL_CHANGED"));
             }
-            page.push(serde_json::from_slice(&line)?);
+            page.push(jsjson::parse_slice(&line)?);
         }
         Ok(page)
     }

@@ -2,8 +2,8 @@ use super::actors::allows;
 use super::*;
 
 pub(super) struct Catalog {
-    rows: Rows,
-    pub(super) legacy: Vec<Value>,
+    rows: IndexMap<String, Arc<Value>>,
+    pub(super) legacy: Arc<Vec<Value>>,
     turns: HashMap<String, Lazy<Turns>>,
     scout_completions: HashSet<String>,
 }
@@ -14,52 +14,32 @@ struct Turns {
 }
 
 impl Agents {
-    pub(super) fn catalog(&self) -> Result<&Rows> {
+    pub(super) fn catalog(&self) -> Result<&IndexMap<String, Arc<Value>>> {
         Ok(&self.recovered()?.rows)
     }
 
     pub(super) fn recovered(&self) -> Result<&Catalog> {
         cached(&self.catalog, || {
-            let records = store::SessionStore::new(self.root())
-                .load()
-                .map_err(store_error)?;
-            let mut rows: Rows = records
-                .into_iter()
-                .map(|r| (text(&r["id"]).to_owned(), r))
+            let source = self.shared.catalog().map_err(store_error)?;
+            let mut rows: IndexMap<_, _> = source
+                .records
+                .iter()
+                .map(|r| (text(&r["id"]).to_owned(), r.clone()))
                 .collect();
             let at = self.started;
-            let expired = expired(&rows, &self.config()?["threadRetention"], at);
+            let expired = &source.expired;
             // Startup skips retirement when evidence cannot be verified.
             if !expired.is_empty()
                 && let Ok(pins) = self.pins()
             {
                 rows.retain(|id, _| !expired.contains(id) || pins.contains(id));
             }
-            // Migration 0001 uses pre-recovery execution and attention fields.
-            let legacy = rows
-                .values()
-                .filter(|r| r["kind"] != "orchestrator")
-                .map(|r| {
-                    select(
-                        r,
-                        &[
-                            "id",
-                            "kind",
-                            "parentSessionId",
-                            "cwd",
-                            "createdAt",
-                            "executionState",
-                            "attentionState",
-                            "exitCode",
-                        ],
-                    )
-                })
-                .collect();
+            let legacy = source.legacy(|id| rows.contains_key(id));
             let mut scout_completions = HashSet::new();
             let mut turns = HashMap::new();
             for (id, row) in &mut rows {
-                recover(row, at);
-                if scout::recover(self.root(), row, at) {
+                if row["profile"] == "scout" && scout::recover(self.root(), Arc::make_mut(row), at)
+                {
                     scout_completions.insert(id.clone());
                 }
                 turns.insert(id.clone(), OnceLock::new());
@@ -74,7 +54,7 @@ impl Agents {
     }
 
     pub(super) fn session(&self, id: &str) -> Result<&Value> {
-        self.catalog()?.get(id).ok_or_else(|| {
+        self.catalog()?.get(id).map(Arc::as_ref).ok_or_else(|| {
             RpcError::new("SESSION_NOT_FOUND", format!("Session {id} was not found"))
         })
     }
@@ -99,10 +79,12 @@ impl Agents {
             .ok_or_else(|| internal("Missing session projection"))?;
         cached(slot, || {
             let ledger = self
+                .shared
                 .transcript
                 .lock()
                 .read_completion_ledger(id)
                 .map_err(store_error)?;
+            let ledger = jsjson::Document(ledger);
             let receipts = array(&ledger["turns"]);
             let mut deliverable: Vec<_> = receipts
                 .iter()
@@ -146,7 +128,7 @@ impl Agents {
             }
             let full = p["view"] == "full";
             let mut row = if full {
-                let mut out = r.clone();
+                let mut out = r.as_ref().clone();
                 if let Some(fields) = out.as_object_mut() {
                     fields.shift_remove("launchRecord");
                 }
@@ -175,79 +157,6 @@ impl Agents {
             out["nextCursor"] = json!(cursor + returned)
         }
         Ok(out)
-    }
-}
-
-fn expired(rows: &Rows, policy: &Value, at: i64) -> HashSet<String> {
-    let keep_pinned = policy["keepPinned"] != false;
-    let count = policy.get("maxThreads").map_or(Some(200), Value::as_u64);
-    let cutoff = policy
-        .get("maxAgeDays")
-        .map_or(Some(7.0), Value::as_f64)
-        .map(|d| at as f64 - d * 86_400_000.0);
-    let mut candidates: Vec<_> = rows
-        .values()
-        .filter(|r| {
-            !r["exitCode"].is_null()
-                && matches!(
-                    text(&r["executionState"]),
-                    "failed" | "cancelled" | "exited"
-                )
-                && !(keep_pinned && r["pinned"] == true)
-        })
-        .map(|r| {
-            (
-                text(&r["id"]),
-                r.get("meaningfulUpdatedAt").unwrap_or(&r["updatedAt"]),
-            )
-        })
-        .collect();
-    candidates.sort_by(|a, b| text(b.1).cmp(text(a.1)));
-    let mut removed: HashSet<_> = candidates
-        .into_iter()
-        .enumerate()
-        .filter(|(i, (_, stamp))| {
-            count.is_some_and(|max| *i as u64 >= max)
-                || cutoff.is_some_and(|min| (millis(stamp) as f64) < min)
-        })
-        .map(|(_, (id, _))| id.to_owned())
-        .collect();
-    loop {
-        let rescued: Vec<_> = removed
-            .iter()
-            .filter(|id| {
-                array(&rows[*id]["childIds"])
-                    .iter()
-                    .any(|child| rows.contains_key(text(child)) && !removed.contains(text(child)))
-            })
-            .cloned()
-            .collect();
-        if rescued.is_empty() {
-            return removed;
-        }
-        for id in rescued {
-            removed.remove(&id);
-        }
-    }
-}
-
-fn recover(r: &mut Value, at: i64) {
-    r["attachmentState"] = json!("detached");
-    match text(&r["executionState"]) {
-        "active" | "starting" | "errored" => {
-            let fault = r["executionState"] == "errored";
-            r["executionState"] = json!(if fault { "failed" } else { "cancelled" });
-            if r["exitCode"].is_null() {
-                r["exitCode"] = json!(-1)
-            }
-            r["attentionState"] = json!(if fault { "failed" } else { "interrupted" });
-            r["updatedAt"] = json!(iso(at));
-        }
-        "failed" if r["attentionState"].is_null() => r["attentionState"] = json!("failed"),
-        "cancelled" if r["attentionState"].is_null() || r["attentionState"] == "stopping" => {
-            r["attentionState"] = json!("stopped")
-        }
-        _ => {}
     }
 }
 

@@ -1,10 +1,12 @@
 use crate::BrokerError;
 use crate::paths::AppPaths;
+use crate::projection::{context::ReadContext, shared::Shared};
 use crate::protocol::{ClientFrame, MethodResult, RpcError, ServerFrame};
 use futures::future::BoxFuture;
 use serde_json::{json, value::RawValue};
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -57,18 +59,35 @@ where
 }
 
 pub struct MethodRegistry {
+    reads: Option<Arc<Shared>>,
     methods: HashMap<&'static str, Box<dyn Method>>,
 }
 
 impl MethodRegistry {
+    pub(crate) fn reads(&mut self, ctx: Arc<ReadContext>) -> Arc<Shared> {
+        let shared = self.reads.get_or_insert_with(|| Shared::new(ctx.clone()));
+        assert_eq!(
+            shared.ctx.state_dir, ctx.state_dir,
+            "mixed state roots in registry"
+        );
+        shared.clone()
+    }
+
     /// R3 registration point, called under the broker lock before listen.
     /// Load the catalog from paths.app_state_directory, pass its active worker
     /// count to broker(), then register the store-backed handlers here.
-    pub(crate) fn for_state(_paths: &AppPaths, ceiling: Option<u64>) -> Result<Self, BrokerError> {
-        let mut registry = crate::methods::sessions::for_state(_paths, ceiling)?;
-        let ctx = std::sync::Arc::new(crate::projection::context::ReadContext {
-            state_dir: _paths.app_state_directory.clone(),
+    pub(crate) fn for_state(paths: &AppPaths, ceiling: Option<u64>) -> Result<Self, BrokerError> {
+        let ctx = Arc::new(ReadContext {
+            state_dir: paths.app_state_directory.clone(),
         });
+        let sessions = Arc::new(
+            crate::projection::sessions::Sessions::open(ctx.clone())
+                .map_err(std::io::Error::other)?,
+        );
+        let status = sessions.clone();
+        let mut registry = Self::broker(ceiling, move || status.active_workers());
+        registry.reads = Some(sessions.shared.clone());
+        crate::methods::sessions::register_loaded(&mut registry, sessions);
         crate::methods::agents::register(&mut registry, ctx);
         Ok(registry)
     }
@@ -81,6 +100,7 @@ impl MethodRegistry {
     ) -> Self {
         let mut registry = Self {
             methods: HashMap::new(),
+            reads: None,
         };
         registry.register("broker.status", move |_, _| {
             let count = active_workers();
@@ -148,6 +168,131 @@ mod tests {
             method: method.into(),
             params: RawValue::NULL.to_owned(),
         })
+    }
+
+    #[tokio::test]
+    async fn thread_changes_writes_and_releases_a_deep_js_reply() {
+        use std::fs;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::watch;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let id = Uuid::new_v4();
+        let nested = format!(r#"{}"\ud800"{}"#, "[".repeat(8192), "]".repeat(8192));
+        let line = format!(
+            r#"{{"id":"{id}","sessionId":"{id}","cursor":1e0,"occurredAt":"2026-01-01T00:00:00Z","kind":"output","source":"provider","data":{{"deep":{nested}}}}}"#
+        );
+        fs::create_dir(root.join("threads")).unwrap();
+        fs::write(
+            root.join("threads/semantic-transcript.jsonl"),
+            format!("{line}\n"),
+        )
+        .unwrap();
+        let mut registry = MethodRegistry::broker(None, || 0);
+        crate::methods::sessions::register(
+            &mut registry,
+            Arc::new(ReadContext {
+                state_dir: root.into(),
+            }),
+        );
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (tx, _shutdown) = mpsc::channel(1);
+        let (_drain, rx) = watch::channel(());
+        let task = tokio::spawn(crate::server::connection::serve(
+            server,
+            Arc::new(registry),
+            tx,
+            rx,
+        ));
+        client.write_all(b"{\"type\":\"request\",\"id\":1,\"method\":\"thread.changes\",\"params\":{\"limit\":1.0}}\n").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        task.await.unwrap().unwrap();
+        assert!(reply.contains(&nested));
+        let frame = crate::jsjson::document(&reply).unwrap();
+        assert_eq!(frame["result"]["nextCursor"], 1);
+    }
+
+    #[tokio::test]
+    async fn both_method_families_use_one_catalog_and_coordination_replay_per_registry() {
+        use crate::jsjson;
+        use std::{fs, path::Path};
+        let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store/ts");
+        let actor = "00000000-0000-4000-8000-000000000003";
+        for agents_first in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let paths = AppPaths {
+                app_state_directory: root.into(),
+                broker_socket_path: root.join("unused"),
+            };
+            let catalog = "sessions/catalog.jsonl";
+            let journal = "orchestration/worker-coordination-v1.jsonl";
+            for name in [catalog, journal, "orchestration/bindings.jsonl"] {
+                let file = root.join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::copy(seed.join(name), file).unwrap();
+            }
+            if !agents_first {
+                // Force the spill path with an uncommitted tail.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join(journal))
+                    .unwrap()
+                    .set_len(4 * 1024 * 1024 + 1)
+                    .unwrap();
+            }
+            fs::write(
+                root.join("config.json"),
+                r#"{"threadRetention":{"maxAgeDays":null}}"#,
+            )
+            .unwrap();
+            let registry = MethodRegistry::for_state(&paths, None).unwrap();
+            let (connection, _rx) = Connection::new();
+            let call = async |method: &str| {
+                let params = json!({"actorSessionId": actor,"view":"all"});
+                let frame = ClientFrame::Request(RequestFrame {
+                    id: 1,
+                    method: method.into(),
+                    params: RawValue::from_string(jsjson::stringify(&params).unwrap()).unwrap(),
+                });
+                let reply = registry.dispatch(&connection, frame).await;
+                let ServerFrame::Response { outcome, .. } = reply else {
+                    panic!("expected response")
+                };
+                outcome.unwrap()
+            };
+            // A second open of either synthetic file would now fail.
+            fs::write(root.join(catalog), "bad catalog\n").unwrap();
+            let agent = "agent.worker.events";
+            let activity = "activity.health";
+            let (first, second) = if agents_first {
+                (agent, activity)
+            } else {
+                (activity, agent)
+            };
+            let a = call(first).await;
+            fs::write(root.join(journal), "bad journal\n").unwrap();
+            let b = call(second).await;
+            let (events, health) = if agents_first { (a, b) } else { (b, a) };
+            assert_eq!(events["returned"], 5);
+            assert_eq!(events["events"][0]["summary"], "Status DECISION_REQUEST");
+            assert_eq!(events["state"][0]["truth"]["state"], "interrupted");
+            assert!(health["retained"].as_u64().unwrap() > 5);
+            assert_eq!(
+                call("fleet.workerCoordination")
+                    .await
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(call(agent).await, events);
+            assert_eq!(call(activity).await, health);
+            assert!(MethodRegistry::for_state(&paths, None).is_err());
+        }
     }
 
     #[tokio::test]

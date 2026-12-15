@@ -1,47 +1,41 @@
 //! Zod input subset used by the R3b methods. Use B2's ordered input schemas for
 //! field order, defaults and bounds. Refinements and diagnostics live here.
 use super::*;
-use serde::Deserialize;
+use crate::jsjson;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use uuid::{Uuid, Variant};
 
-#[derive(Deserialize)]
-struct Catalog {
-    methods: Vec<Entry>,
-}
-#[derive(Deserialize)]
-struct Entry {
-    name: String,
-    phase: u8,
-    params: Value,
-}
-
 static SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
-    let contract: Catalog = serde_json::from_str(include_str!(
+    let contract = jsjson::parse(include_str!(
         "../../../../../docs/architecture/rust-port/methods.json"
     ))
     .expect("B2 method contract must parse");
-    contract
-        .methods
-        .into_iter()
+    contract["methods"]
+        .as_array()
+        .expect("B2 methods")
+        .iter()
         .filter(|e| {
-            e.phase == 1
+            e["phase"] == 1
                 && ["agent.", "job.", "strigoi."]
                     .iter()
-                    .any(|prefix| e.name.starts_with(prefix))
+                    .any(|prefix| e["name"].as_str().is_some_and(|s| s.starts_with(prefix)))
         })
-        .map(|e| (e.name, e.params))
+        .map(|e| {
+            (
+                e["name"].as_str().expect("B2 name").to_owned(),
+                e["params"].clone(),
+            )
+        })
         .collect()
 });
 
-pub(super) fn parse(method: &str, raw: &(impl Serialize + ?Sized)) -> MethodResult {
+pub(super) fn parse(method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
     let Some(schema) = SCHEMAS.get(method).filter(|s| s["type"] == "object") else {
         return Ok(Value::Null);
     };
-    let input =
-        serde_json::to_value(raw).map_err(|e| RpcError::new("INVALID_REQUEST", e.to_string()))?;
+    let input = raw.decode()?;
     let mut issues = Vec::new();
     let result = validate(schema, Some(&input), &mut Vec::new(), &mut issues);
     let epoch = result.get("attentionEpoch").is_some();
@@ -56,10 +50,7 @@ pub(super) fn parse(method: &str, raw: &(impl Serialize + ?Sized)) -> MethodResu
         issues.push(json!({"code":"custom","path":[],"message":"Attention reads use an epoch and receipt ID for acknowledgement, never acknowledgeThrough"}));
     }
     if !issues.is_empty() {
-        return Err(RpcError::new(
-            "INVALID_REQUEST",
-            serde_json::to_string_pretty(&issues).unwrap_or_default(),
-        ));
+        return Err(crate::methods::invalid(&issues));
     }
     if epoch || receipt || ack || result.get("acknowledgeHandoffIds").is_some() {
         return Err(RpcError::new(
@@ -93,10 +84,11 @@ fn validate(
         if !options.contains(value) {
             let choices = options
                 .iter()
-                .map(Value::to_string)
+                .map(|v| jsjson::stringify(v).expect("enum literal"))
                 .collect::<Vec<_>>()
                 .join("|");
             issues.push(json!({"code":"invalid_value","values":options,"path":path,"message":format!("Invalid option: expected one of {choices}")}));
+            return Value::Null;
         }
         return value.clone();
     }
@@ -143,12 +135,14 @@ fn validate(
             return out;
         }
         Value::Array(items) => {
+            let mut checked = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 path.push(json!(i));
-                validate(&schema["items"], Some(item), path, issues);
+                checked.push(validate(&schema["items"], Some(item), path, issues));
                 path.pop();
             }
             bounds(schema, items.len() as i64, "array", path, issues);
+            return Value::Array(checked);
         }
         Value::String(s) => {
             if let Some(pattern) = schema["pattern"].as_str() {
@@ -172,13 +166,7 @@ fn validate(
                     issues.push(json!({"origin":"string","code":"invalid_format","format":"regex","pattern":regex,"path":path,"message":format!("Invalid string: must match pattern {regex}")}));
                 }
             }
-            bounds(
-                schema,
-                s.encode_utf16().count() as i64,
-                "string",
-                path,
-                issues,
-            );
+            bounds(schema, jsjson::utf16_len(s) as i64, "string", path, issues);
         }
         Value::Number(n) => {
             let n = n.as_f64().unwrap_or_default();
@@ -195,7 +183,7 @@ fn validate(
 }
 
 fn bounds(schema: &Value, n: i64, origin: &str, path: &[Value], issues: &mut Vec<Value>) {
-    const SAFE: i64 = 9_007_199_254_740_991;
+    const SAFE: i64 = jsjson::MAX_SAFE_INTEGER as i64;
     if origin == "number" && !(-SAFE..=SAFE).contains(&n) {
         let (code, key, limit, msg) = if n > 0 {
             (

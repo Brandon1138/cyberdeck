@@ -1,4 +1,5 @@
 use super::*;
+use crate::jsjson;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,9 +10,11 @@ use tempfile::tempdir;
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const ACTOR: &str = "00000000-0000-4000-8000-000000000003";
 fn model(path: &Path) -> Agents {
-    Agents::new(Arc::new(ReadContext {
-        state_dir: path.to_owned(),
-    }))
+    Agents::new(crate::projection::shared::Shared::new(Arc::new(
+        ReadContext {
+            state_dir: path.to_owned(),
+        },
+    )))
 }
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, String)> {
     use std::os::unix::fs::MetadataExt;
@@ -61,7 +64,7 @@ fn r2_ts_projections_and_peer_authority() {
     )
     .unwrap();
     let expected: Value =
-        serde_json::from_slice(&fs::read(dir.join("expected.json")).unwrap()).unwrap();
+        jsjson::parse_slice(&fs::read(dir.join("expected.json")).unwrap()).unwrap();
     let before = snapshot(dir);
     let model = model(dir);
     let peer = &expected["bindings"][1]["sessionId"];
@@ -159,7 +162,7 @@ fn zod_paths_defaults_stripping_and_strict_objects() {
         &json!({"actorSessionId":"x","continuation":{"byteOffset":0}}),
     )
     .unwrap_err();
-    let issues: Value = serde_json::from_str(&err.message).unwrap();
+    let issues: Value = jsjson::parse(&err.message).unwrap();
     assert_eq!(issues[0]["format"], "uuid");
     assert_eq!(issues[3]["path"], json!(["continuation", "byteOffset"]));
     assert_eq!(issues[3]["inclusive"], false);
@@ -207,7 +210,7 @@ fn b2_all_agent_goldens() {
     let mut expected = BTreeMap::new();
     for entry in fs::read_dir(golden).unwrap() {
         let entry = entry.unwrap();
-        let data: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+        let data: Value = jsjson::parse_slice(&fs::read(entry.path()).unwrap()).unwrap();
         let scenario = &data["scenario"];
         if scenario["phase"] != 1 {
             continue;
@@ -243,10 +246,10 @@ fn b2_all_agent_goldens() {
     assert_eq!(before, snapshot(temp.path()));
     fs::write(
         temp.path().join("actual.json"),
-        serde_json::to_vec(&actual).unwrap(),
+        jsjson::stringify(&Value::Object(actual.into_iter().collect())).unwrap(),
     )
     .unwrap();
-    let replies:Value=serde_json::from_slice(&node(r#"
+    let replies:Value=jsjson::parse_slice(&node(r#"
         import {Normalizer} from './scripts/broker-parity/normalize.ts';
         import {readFileSync} from 'node:fs';
         console.log(JSON.stringify(new Normalizer(process.argv[1]).value(JSON.parse(readFileSync(process.argv[1]+'/actual.json')))));
@@ -254,8 +257,8 @@ fn b2_all_agent_goldens() {
     let mut failures = Vec::new();
     for (k, v) in &expected {
         if replies[k] != *v {
-            let actual = replies[k].to_string();
-            let expected = v.to_string();
+            let actual = jsjson::stringify(&replies[k]).unwrap();
+            let expected = jsjson::stringify(v).unwrap();
             let offset = actual
                 .bytes()
                 .zip(expected.bytes())
@@ -310,8 +313,8 @@ fn params_match_typescript() {
     "#,
         &[ACTOR],
     );
-    let cases: Vec<Value> = serde_json::from_slice(&output).unwrap();
-    for case in cases {
+    let cases = jsjson::parse_slice(&output).unwrap();
+    for case in cases.as_array().unwrap() {
         let parsed = params::parse(case["method"].as_str().unwrap(), &case["input"]);
         if let Some(message) = case.get("error") {
             let error = parsed.unwrap_err();

@@ -1,6 +1,7 @@
 //! Recover only from the copy's own Scout drop boxes. A stored absolute
 //! path may still name the operator's original state after a copy.
 use super::{number, text};
+use crate::jsjson;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -49,7 +50,9 @@ fn finding(body: &str) -> Option<String> {
     let mut sections: HashMap<String, String> = HashMap::new();
     let mut heading = String::new();
     let mut buffer = vec![];
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = jsjson::from_utf16(body.encode_utf16())
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     for line in normalized.lines().chain(["QUESTION"]) {
         let key = line.trim().to_ascii_uppercase();
         if matches!(
@@ -103,14 +106,14 @@ fn finding(body: &str) -> Option<String> {
         return None;
     }
     for key in ["QUESTION", "COVERAGE", "FINDING"] {
-        if sections.get(key)?.encode_utf16().count() > 16_384 {
+        if jsjson::utf16_len(sections.get(key)?) > 16_384 {
             return None;
         }
     }
     for key in ["CAVEAT", "NEXT PROBE"] {
         if sections
             .get(key)
-            .is_some_and(|s| s.encode_utf16().count() > 8192)
+            .is_some_and(|s| jsjson::utf16_len(s) > 8192)
         {
             return None;
         }
@@ -123,7 +126,7 @@ fn finding(body: &str) -> Option<String> {
                 continue;
             }
             count += 1;
-            if count > 32 || line.encode_utf16().count() > 16_384 {
+            if count > 32 || jsjson::utf16_len(line) > 16_384 {
                 return None;
             }
         }
@@ -132,7 +135,7 @@ fn finding(body: &str) -> Option<String> {
 }
 
 fn bounded(v: &Value) -> bool {
-    (1..=4096).contains(&text(v).trim().encode_utf16().count())
+    (1..=4096).contains(&jsjson::utf16_len(text(v).trim()))
 }
 fn items(v: &Value, min: usize, valid: impl Fn(&Value) -> bool) -> bool {
     v.as_array()
@@ -146,7 +149,7 @@ fn legacy(body: &str) -> bool {
         .unwrap_or(body)
         .trim_end_matches("```")
         .trim();
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+    let Ok(v) = jsjson::document(raw) else {
         return false;
     };
     items(&v["findings"], 1, |f| {
@@ -163,7 +166,7 @@ fn legacy(body: &str) -> bool {
         && items(&v["coverage"]["methods"], 1, bounded)
         && items(&v["uncertainties"], 0, bounded)
         && items(&v["suggestedFollowUpProbes"], 0, bounded)
-        && serde_json::to_string_pretty(&v).is_ok_and(|s| s.len() < MAX_REPORT)
+        && crate::projection::shared::report_fits(&v, MAX_REPORT)
 }
 
 pub(super) fn recover(root: &Path, r: &mut Value, now: &str) -> bool {
@@ -199,8 +202,7 @@ pub(super) fn recover(root: &Path, r: &mut Value, now: &str) -> bool {
             || r["executionState"] != "exited"
             || r["attentionState"] != "done";
         if let Some(finding) = card {
-            let preview =
-                String::from_utf16_lossy(&finding.encode_utf16().take(600).collect::<Vec<_>>());
+            let preview = jsjson::utf16_slice(&finding, 0, Some(600));
             changed |= r["latestPreview"] != preview || r["latestPreviewKind"] != "assistant";
             r["latestPreview"] = preview.into();
             r["latestPreviewKind"] = "assistant".into();

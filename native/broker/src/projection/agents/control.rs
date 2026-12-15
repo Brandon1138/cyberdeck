@@ -47,7 +47,9 @@ impl Agents {
                 "maxConcurrentPerRepository",
             ],
         );
-        Ok(json!({"limits":limits,"admissionOpen":true,"reservations":[],"queued":[]}))
+        let mut reply = json!({"limits":null,"admissionOpen":true,"reservations":[],"queued":[]});
+        reply["limits"] = limits;
+        Ok(reply)
     }
     pub(crate) fn budget(&self, _: &Value) -> MethodResult {
         let mut declaration = json!({"schemaVersion":1});
@@ -61,7 +63,9 @@ impl Agents {
                 "maxArtifactBytes",
             ],
         );
-        Ok(json!({"declaration":declaration,"scopes":[]}))
+        let mut reply = json!({"declaration":null,"scopes":[]});
+        reply["declaration"] = declaration;
+        Ok(reply)
     }
 }
 
@@ -153,7 +157,7 @@ fn artifact_ids(root: &Path) -> Result<Vec<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(internal(e)),
     }
-    ids.sort();
+    ids.sort_by(|a, b| jsjson::locale_compare(a, b));
     Ok(ids)
 }
 fn finding(kind: &str, id: &str, detail: String, operator: bool, action: &str) -> Value {

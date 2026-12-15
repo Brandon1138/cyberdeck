@@ -5,39 +5,30 @@ mod params;
 mod socket_tests;
 mod subscriptions;
 
-use crate::BrokerError;
-use crate::paths::AppPaths;
-use crate::projection::{context::ReadContext, sessions::Sessions};
+use crate::methods::RequestParams;
+use crate::projection::{context::ReadContext, sessions::Sessions, shared::Shared};
 use crate::protocol::{MethodResult, RpcError};
 use crate::server::{Connection, MethodRegistry};
 use crate::store::StoreError;
 use params::Schema;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use subscriptions::{Client, Clients};
 use tokio::sync::OnceCell;
 
-pub(crate) fn for_state(
-    paths: &AppPaths,
-    ceiling: Option<u64>,
-) -> Result<MethodRegistry, BrokerError> {
-    let ctx = Arc::new(ReadContext {
-        state_dir: paths.app_state_directory.clone(),
-    });
-    // Before listen under R1's startup lock, with no RPC tasks to block.
-    let sessions = Arc::new(Sessions::open(ctx.clone()).map_err(std::io::Error::other)?);
-    let status = sessions.clone();
-    let mut registry = MethodRegistry::broker(ceiling, move || status.active_workers());
-    install(&mut registry, ctx, OnceCell::new_with(Some(sessions)));
-    Ok(registry)
+/// Startup already recovered sessions for broker.status under the broker lock.
+pub(crate) fn register_loaded(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
+    install(
+        registry,
+        sessions.shared.clone(),
+        OnceCell::new_with(Some(sessions)),
+    );
 }
 
-/// For composition with an existing registry. The standalone R1 entry above
-/// preloads the same cell to provide the worker-count callback before listen.
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
-    install(registry, ctx, OnceCell::new());
+    let stores = registry.reads(ctx);
+    install(registry, stores, OnceCell::new());
 }
 
 async fn blocking<T: Send + 'static>(
@@ -48,35 +39,48 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| RpcError::new("INTERNAL_ERROR", "Request failed"))?
 }
 
-fn install(registry: &mut MethodRegistry, ctx: Arc<ReadContext>, initial: OnceCell<Arc<Sessions>>) {
+fn install(registry: &mut MethodRegistry, stores: Arc<Shared>, initial: OnceCell<Arc<Sessions>>) {
     let shared = Arc::new(initial);
     let clients = Clients::default();
     for &method in METHODS {
         let shared = shared.clone();
         let clients = clients.clone();
-        let ctx = ctx.clone();
-        registry.register(method, move |connection: Connection, params| {
-            let shared = shared.clone();
-            let clients = clients.clone();
-            let ctx = ctx.clone();
-            async move {
-                let sessions = shared
-                    .get_or_try_init(|| {
-                        blocking(move || Sessions::open(ctx).map(Arc::new).map_err(store_error))
+        let stores = stores.clone();
+        registry.register(
+            method,
+            move |connection: Connection, params: Box<serde_json::value::RawValue>| {
+                let shared = shared.clone();
+                let clients = clients.clone();
+                let stores = stores.clone();
+                async move {
+                    let sessions = shared
+                        .get_or_try_init(|| {
+                            blocking(move || {
+                                Sessions::from_shared(stores)
+                                    .map(Arc::new)
+                                    .map_err(store_error)
+                            })
+                        })
+                        .await?;
+                    let model = if matches!(
+                        method,
+                        "fleet.snapshot" | "fleet.subscribe" | "fleet.unsubscribe"
+                    ) || method.starts_with("local.worker.v1.")
+                    {
+                        clients.model(sessions.clone(), connection)
+                    } else {
+                        Model::new(sessions.clone())
+                    };
+                    // A cancelled connection may abandon this blocking task.
+                    // Keep the result guarded until the join actually succeeds.
+                    blocking(move || {
+                        handle(&model, method, params.as_ref()).map(crate::jsjson::Document)
                     })
-                    .await?;
-                let model = if matches!(
-                    method,
-                    "fleet.snapshot" | "fleet.subscribe" | "fleet.unsubscribe"
-                ) || method.starts_with("local.worker.v1.")
-                {
-                    clients.model(sessions.clone(), connection)
-                } else {
-                    Model::new(sessions.clone())
-                };
-                blocking(move || handle(&model, method, &params)).await
-            }
-        });
+                    .await
+                    .map(crate::jsjson::Document::into_value)
+                }
+            },
+        );
     }
 }
 
@@ -115,13 +119,10 @@ fn store_error(error: StoreError) -> RpcError {
     RpcError::new(code, error.to_string())
 }
 
-// Keep direct callers and the router on one method table. The R1 fix hands
-// us Box<serde_json::value::RawValue>. Serialize accepts both borrowed raw
-// JSON and the parsed Value on the pre-fix spine. Only schemas consume it.
 macro_rules! routes {
     ($($name:literal => $handler:ident),+ $(,)?)=>{
         pub const METHODS:&[&str]=&[$($name),+];
-        pub fn handle<RawValue:Serialize+?Sized>(model:&Model,method:&str,params:&RawValue)->MethodResult {
+        pub fn handle<RawValue:RequestParams+?Sized>(model:&Model,method:&str,params:&RawValue)->MethodResult {
             match method {
                 $($name=>$handler(model,params),)+
                 _=>Err(RpcError::new("METHOD_NOT_FOUND",format!("Unknown method {method}"))),
@@ -158,23 +159,26 @@ routes! {
     "telemetry.health"=>telemetry_health,
 }
 
-fn list(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn list(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     Ok(model.sessions.list())
 }
-fn snapshot<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn snapshot<RawValue: RequestParams + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
     let p = Schema::Snapshot.parse(params)?;
     model.session(&p.id)?;
     // PTY replay belongs to a running generation, never a recovered process.
     Ok(json!({"data":""}))
 }
-fn launch_record<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn launch_record<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> MethodResult {
     let p = Schema::Session.parse(params)?;
     let record = model.session(&p.id)?;
     Ok(
         json!({"sessionId":p.id,"provider":record["provider"],"launchRecord":record["launchRecord"]}),
     )
 }
-fn thread_read<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn thread_read<RawValue: RequestParams + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
     let p = Schema::Thread.parse(params)?;
     model.session(&p.id)?;
     model
@@ -182,14 +186,20 @@ fn thread_read<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -
         .thread_page(Some(&p.id), p.after, p.limit)
         .map_err(store_error)
 }
-fn thread_changes<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn thread_changes<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> MethodResult {
     let p = Schema::Changes.parse(params)?;
     model
         .sessions
         .thread_page(None, p.after, p.limit)
         .map_err(store_error)
 }
-fn fleet_snapshot<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn fleet_snapshot<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> MethodResult {
     let p = Schema::Fleet.parse(params)?;
     let _reader = model
         .sessions
@@ -209,51 +219,51 @@ fn fleet_snapshot<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue
     }
     Ok(reply)
 }
-fn fleet_subscribe(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn fleet_subscribe(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model.client.fleet(true);
     Ok(json!({"subscribed":true}))
 }
-fn fleet_unsubscribe(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn fleet_unsubscribe(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model.client.fleet(false);
     Ok(json!({"subscribed":false}))
 }
-fn preferences(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn preferences(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model
         .sessions
         .preferences(|p| json!(p.profiles))
         .map_err(store_error)
 }
-fn folders(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn folders(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model
         .sessions
         .preferences(|p| json!(p.folders))
         .map_err(store_error)
 }
-fn nvim(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn nvim(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model
         .sessions
         .preferences(|p| json!(p.enabled))
         .map_err(store_error)
 }
-fn projects(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn projects(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model
         .sessions
         .preferences(|p| json!(p.list_projects()))
         .map_err(store_error)
 }
-fn visit(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn visit(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model
         .sessions
         .preferences(|p| p.visit.clone())
         .map_err(store_error)
 }
-fn ownership(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn ownership(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     Ok(model.sessions.ownership())
 }
-fn coordination(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn coordination(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model.sessions.worker_coordination().map_err(store_error)
 }
-fn reattach<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn reattach<RawValue: RequestParams + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
     let p = Schema::Reattach.parse(params)?;
     model
         .sessions
@@ -267,14 +277,20 @@ fn reattach<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> M
         })
 }
 
-fn local_snapshot<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn local_snapshot<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> MethodResult {
     Schema::Local.parse(params)?;
     model
         .sessions
         .local_snapshot(model.sessions.cursor())
         .map_err(store_error)
 }
-fn local_subscribe<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn local_subscribe<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> MethodResult {
     Schema::Local.parse(params)?;
     model.client.local(true);
     model
@@ -282,7 +298,7 @@ fn local_subscribe<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValu
         .local_snapshot(model.sessions.cursor())
         .map_err(store_error)
 }
-fn local_unsubscribe<RawValue: Serialize + ?Sized>(
+fn local_unsubscribe<RawValue: RequestParams + ?Sized>(
     model: &Model,
     params: &RawValue,
 ) -> MethodResult {
@@ -290,17 +306,20 @@ fn local_unsubscribe<RawValue: Serialize + ?Sized>(
     model.client.local(false);
     Ok(json!({"schemaVersion":1,"subscribed":false}))
 }
-fn activity_health(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn activity_health(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model.sessions.activity(None).map_err(store_error)
 }
-fn activity_read<RawValue: Serialize + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
+fn activity_read<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> MethodResult {
     let p = Schema::Activity.parse(params)?;
     model
         .sessions
         .activity(Some((&p.id, false, p.after, p.limit)))
         .map_err(store_error)
 }
-fn activity_session<RawValue: Serialize + ?Sized>(
+fn activity_session<RawValue: RequestParams + ?Sized>(
     model: &Model,
     params: &RawValue,
 ) -> MethodResult {
@@ -310,9 +329,9 @@ fn activity_session<RawValue: Serialize + ?Sized>(
         .activity(Some((&p.id, true, p.after, p.limit)))
         .map_err(store_error)
 }
-fn execution_health(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn execution_health(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model.sessions.execution_health().map_err(store_error)
 }
-fn telemetry_health(model: &Model, _: &(impl Serialize + ?Sized)) -> MethodResult {
+fn telemetry_health(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     Ok(model.sessions.telemetry_health())
 }

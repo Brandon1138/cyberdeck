@@ -2,12 +2,13 @@ use super::{Result, Sessions, millis, number, text, timestamp};
 use serde_json::{Value, json};
 
 fn truncate(value: &str, max: usize) -> String {
-    if value.encode_utf16().count() <= max {
+    if crate::jsjson::utf16_len(value) <= max {
         return value.to_owned();
     }
-    let mut prefix = value.encode_utf16().take(max - 1).collect::<Vec<_>>();
-    prefix.push('…' as u16);
-    String::from_utf16_lossy(&prefix)
+    format!(
+        "{}…",
+        crate::jsjson::utf16_slice(value, 0, Some(max as isize - 1))
+    )
 }
 
 fn normalized(v: &Value) -> Option<String> {

@@ -25,7 +25,7 @@ impl Agents {
                 ),
             ));
         }
-        let mut store = self.transcript.lock();
+        let mut store = self.shared.transcript.lock();
         let result = if let Some(max) = p["maxBytes"].as_u64() {
             budgeted(
                 &mut store,
@@ -92,7 +92,7 @@ impl Agents {
             (after, 0, String::new(), after)
         };
         cursors.insert(key, next);
-        let mut out = json!({"artifact":artifact,"text":content,"afterByte":start,"nextByte":next,"totalBytes":total,"complete":next>=total,
+        let mut out = json!({"artifact":artifact,"text":jsjson::from_utf16(content.encode_utf16()),"afterByte":start,"nextByte":next,"totalBytes":total,"complete":next>=total,
             "handle":format!("scout://{id}/{artifact}"),"stable":!row["exitCode"].is_null()});
         extend(&mut out, scout, &["terminalState"]);
         Ok(out)
@@ -189,7 +189,8 @@ fn budgeted(
     max: usize,
     token: Option<&Value>,
 ) -> MethodResult {
-    let mut events = Vec::new();
+    let mut result = jsjson::Document(json!({"events":[], "nextCursor":after}));
+    let events = result["events"].as_array_mut().expect("events array");
     let mut cursor = after;
     let mut size = 0;
     for _ in 0..limit {
@@ -201,6 +202,7 @@ fn budgeted(
             cursor = cursor.max(num(&page["nextCursor"]));
             break;
         };
+        let event = jsjson::Document(event);
         if token.is_some_and(|t| t["eventId"] != event["id"] || t["cursor"] != event["cursor"]) {
             return Err(stale());
         }
@@ -209,7 +211,7 @@ fn budgeted(
         size += bytes.len() + usize::from(!events.is_empty());
         let envelope = format!(r#"{{"events":[],"nextCursor":{next}}}"#);
         if token.is_none() && size + envelope.len() <= max {
-            events.push(event);
+            events.push(event.into_value());
             cursor = next;
         } else if events.is_empty() {
             return fragment(&event, bytes.as_bytes(), after, max, token);
@@ -217,7 +219,8 @@ fn budgeted(
             break;
         }
     }
-    Ok(json!({"events":events,"nextCursor":cursor}))
+    result["nextCursor"] = cursor.into();
+    Ok(result.into_value())
 }
 
 fn fragment(
@@ -241,7 +244,7 @@ fn fragment(
     let make = |end: usize| {
         let mut out = json!({"events":[],"nextCursor":if end==bytes.len(){cursor}else{after},
             "fragment":{"eventId":event["id"],"cursor":cursor,"byteOffset":offset,"nextByteOffset":end,
-            "totalBytes":bytes.len(),"json":String::from_utf8_lossy(&bytes[offset..end])}});
+            "totalBytes":bytes.len(),"json":jsjson::from_utf16(String::from_utf8_lossy(&bytes[offset..end]).encode_utf16())}});
         if end != bytes.len() {
             out["continuation"] =
                 json!({"eventId":event["id"],"cursor":cursor,"byteOffset":end,"digest":hash})

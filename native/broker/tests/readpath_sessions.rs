@@ -1,5 +1,6 @@
 //! Direct handler tests on private copies of R2's TS store and synthetic journals.
 use cyberdeck_broker::{
+    jsjson,
     methods::sessions::{Model, handle},
     projection::{context::ReadContext, sessions::Sessions},
 };
@@ -58,7 +59,7 @@ fn fixture() -> (TempDir, Value) {
         r#"{"threadRetention":{"maxAgeDays":null}}"#,
     );
     let expected =
-        serde_json::from_slice(&fs::read(dir.path().join("expected.json")).unwrap()).unwrap();
+        jsjson::parse_slice(&fs::read(dir.path().join("expected.json")).unwrap()).unwrap();
     (dir, expected)
 }
 
@@ -146,7 +147,7 @@ fn fleet_identity_privacy_preferences_and_read_only_detach() {
     }
     assert_eq!(
         call(&model, "fleet.projects", Value::Null),
-        json!(["/work"])
+        e["projectOrder"]
     );
     let owners = call(&model, "fleet.orchestratorOwnership", Value::Null);
     assert_eq!(owners[0]["controllerId"], "orchestrator:fleet");
@@ -161,8 +162,8 @@ fn fleet_identity_privacy_preferences_and_read_only_detach() {
     assert_eq!(views[1]["sessionId"], TWO);
     assert_eq!(views[1]["leaseHealth"], "orphaned");
     assert_eq!(views[1]["adoptable"], false);
-    assert!(!views.to_string().contains("token"));
-    assert!(!views.to_string().contains("leaseId"));
+    assert!(!jsjson::stringify(&views).unwrap().contains("token"));
+    assert!(!jsjson::stringify(&views).unwrap().contains("leaseId"));
     assert!(
         !dir.path()
             .join("orchestration/worker-coordination-v1.jsonl.lock.sqlite")
@@ -198,11 +199,16 @@ fn connection_retains_exact_base_until_unsubscribe_and_sends_project_delta() {
     let mut contents = fs::read(&prefs).unwrap();
     contents.truncate(contents.iter().rposition(|b| *b == b'\n').unwrap() + 1);
     let project = json!({"recordType":"fleet.project","root":"/example","registered":true,"persistedAt":AT,"eventId":FOUR});
-    contents.extend_from_slice(format!("{project}\n").as_bytes());
+    contents.extend_from_slice(format!("{}\n", jsjson::stringify(&project).unwrap()).as_bytes());
     fs::write(prefs, contents).unwrap();
     let delta = call(&a, "fleet.snapshot", base.clone());
     assert_eq!(delta["kind"], "delta");
-    assert_eq!(delta["projects"], json!(["/example", "/work"]));
+    assert_eq!(
+        delta["projects"],
+        json!([
+            "/a", "/A", "/ä", "/abc_", "/abc-", "/é", "/É", "/example", "/work", "/z"
+        ])
+    );
     assert_eq!(delta["upsert"], json!([]));
     let mut second = call(&b, "fleet.snapshot", base);
     for reply in [&delta, &second] {
@@ -268,7 +274,7 @@ fn catalog(dir: &TempDir, records: &[Value]) {
     for r in records {
         let row =
             json!({"recordType":"session.snapshot","eventId":r["id"],"persistedAt":AT,"record":r});
-        body.push_str(&format!("{row}\n"));
+        body.push_str(&format!("{}\n", jsjson::stringify(&row).unwrap()));
     }
     write(dir, "sessions/catalog.jsonl", body);
 }
@@ -317,7 +323,7 @@ fn strict_zod_issues_follow_schema_order_and_unknown_keys_preserve_input_order()
     )
     .unwrap_err();
     assert_eq!(error.code, "INVALID_REQUEST");
-    let issues: Value = serde_json::from_str(&error.message).unwrap();
+    let issues: Value = jsjson::parse(&error.message).unwrap();
     assert_eq!(issues[0]["path"], json!(["afterSequence"]));
     assert_eq!(issues[1]["format"], "safeint");
     assert_eq!(
@@ -362,7 +368,11 @@ fn telemetry_and_execution_use_only_local_records_and_ignore_crash_tail() {
     execution["phase"] = "failed".into();
     execution["failure"] = "timeout".into();
     write(&dir, "execution-broker-id", THREE);
-    let journal = format!("{prior}\n{execution}\n{{");
+    let journal = format!(
+        "{}\n{}\n{{",
+        jsjson::stringify(&prior).unwrap(),
+        jsjson::stringify(&execution).unwrap()
+    );
     write(&dir, "worker-executions.jsonl", &journal);
     let model = Model::new(open(&dir));
     assert_eq!(
@@ -393,7 +403,7 @@ fn telemetry_refuses_unusable_sink_and_truncated_budget_without_exporting() {
         "https://abc@example.invalid/fleet",
     ] {
         let config = json!({"sentry":{"enabled":true,"dsn":url,"dailyEnvelopeCap":32}});
-        write(&dir, "config.json", config.to_string());
+        write(&dir, "config.json", jsjson::stringify(&config).unwrap());
         assert_eq!(open(&dir).telemetry_health(), degraded);
     }
     write(
@@ -450,20 +460,24 @@ fn legacy_workspace_child_uses_the_bounded_peer_worktree_controller() {
     let binding = json!({"key":peer,"kind":"peer","sessionId":ONE,"provider":"codex","cwd":cwd,
         "sandbox":"read-only","scope":scope,"createdAt":AT,"updatedAt":AT,
         "grant":{"subjectSessionId":ONE,"scope":scope,"capabilities":["thread.read"]}});
-    write(&dir, "orchestration/bindings.jsonl", format!("{binding}\n"));
+    write(
+        &dir,
+        "orchestration/bindings.jsonl",
+        format!("{}\n", jsjson::stringify(&binding).unwrap()),
+    );
     let model = Model::new(open(&dir));
     let owners = call(&model, "fleet.orchestratorOwnership", json!({}));
     let views = call(&model, "fleet.workerCoordination", json!({}));
     let bounded = |key: &str| {
         format!(
             "{}:sha256:{:x}",
-            key.chars().take(171).collect::<String>(),
+            jsjson::utf16_slice(key, 0, Some(171)),
             Sha256::digest(key)
         )
     };
     let key = bounded(&peer);
     let id = format!("orchestrator:{key}");
-    assert_eq!(id.encode_utf16().count(), 256);
+    assert_eq!(jsjson::utf16_len(&id), 256);
     assert_eq!(owners[0]["controllerId"], id);
     assert_eq!(views[0]["origin"]["creatorControllerId"], id);
     assert_eq!(

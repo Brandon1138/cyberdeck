@@ -6,7 +6,10 @@ use super::{
     history::{History, Scratch},
     number, optional_json, rows, text, timestamp,
 };
-use crate::store::{AgentActivityStore, stringify};
+use crate::{
+    jsjson::{node_utf8, stringify},
+    store::AgentActivityStore,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -127,7 +130,9 @@ impl Activity {
                 Err(e) => return Err(e),
                 Ok(None) => {}
             }
-            if !seen.insert(Sha256::digest(text(&event["sourceKey"]))) {
+            if !seen.insert(Sha256::digest(
+                node_utf8(text(&event["sourceKey"])).as_bytes(),
+            )) {
                 return Ok(true);
             }
             let (_, output) = match staged.as_mut() {
@@ -182,7 +187,7 @@ impl Activity {
 }
 
 fn digest(key: &str) -> String {
-    hex::encode(Sha256::digest(key))
+    hex::encode(Sha256::digest(node_utf8(key).as_bytes()))
 }
 fn event_id(key: &str) -> String {
     let h = digest(key);
@@ -198,7 +203,7 @@ fn event_id(key: &str) -> String {
 
 fn encode_component(s: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
+    for b in node_utf8(s).bytes() {
         if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
             out.push(b as char)
         } else {

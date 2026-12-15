@@ -8,7 +8,11 @@ fn retirement(r: &Value) -> &Value {
 
 /// Select before rewriting live generations. A surviving descendant rescues
 /// all its ancestors, even if the graph is malformed or has multiple parents.
-pub(super) fn expired(records: &[Value], policy: &Value, now: i64) -> Result<HashSet<String>> {
+pub(in crate::projection) fn expired(
+    records: &[Value],
+    policy: &Value,
+    now: i64,
+) -> Result<HashSet<String>> {
     let bad = StoreError::Invalid("Invalid thread retention policy");
     let days = match policy.get("maxAgeDays") {
         None => Some(7.0),
@@ -33,7 +37,8 @@ pub(super) fn expired(records: &[Value], policy: &Value, now: i64) -> Result<Has
                 && !(keep_pinned && r["pinned"] == true)
         })
         .collect();
-    candidates.sort_by(|a, b| text(retirement(b)).cmp(text(retirement(a))));
+    candidates
+        .sort_by(|a, b| crate::jsjson::locale_compare(text(retirement(b)), text(retirement(a))));
     let mut expired = HashSet::new();
     for (i, r) in candidates.into_iter().enumerate() {
         if i >= max
@@ -67,7 +72,7 @@ pub(super) fn expired(records: &[Value], policy: &Value, now: i64) -> Result<Has
     Ok(expired)
 }
 
-pub(super) fn recover(r: &mut Value, now: &str) {
+pub(in crate::projection) fn recover(r: &mut Value, now: &str) {
     r["attachmentState"] = "detached".into();
     match text(&r["executionState"]) {
         "active" | "starting" | "errored" => {
@@ -153,7 +158,7 @@ pub(super) fn truth(r: &Value, ledger: &Value, scout_completed: bool) -> Value {
                 let status = if r["exitCode"].is_null() {
                     "abnormally".into()
                 } else {
-                    r["exitCode"].to_string()
+                    crate::jsjson::stringify(&r["exitCode"]).expect("numeric exit code")
                 };
                 ("failed", format!("Provider process exited {status}"))
             }

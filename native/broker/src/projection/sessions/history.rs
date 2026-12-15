@@ -1,12 +1,12 @@
 //! Fleet needs current custody, whereas activity also needs every audit.
-//! Share one validated recovery, drop its history after activity has indexed it,
+//! Share one recovery until activity and agent events have indexed it,
 //! and keep the JSON object expansion of a large journal bounded. R2's public
 //! immutable replay takes a file, so feed it whole transactions in batches.
 use super::{Result, StoreError, text};
+use crate::jsjson::{self, Js};
 use crate::store::{WorkerCoordinationState, WorkerCoordinationStore, complete_jsonl_lines};
 use indexmap::IndexMap;
 use rusqlite::{Connection, params};
-use serde::Deserialize;
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -34,9 +34,21 @@ impl Drop for Scratch {
     }
 }
 
-pub(super) struct History {
+pub(in crate::projection) struct History {
     pub state: WorkerCoordinationState,
     spill: Option<Connection>,
+}
+
+// Even discarded batches can own unbounded receipt.result trees.
+fn replay(store: &WorkerCoordinationStore) -> Result<WorkerCoordinationState> {
+    let mut state = store.replay_copy()?;
+    state.discard_receipts();
+    for subject in &mut state.subjects {
+        if let Some(fields) = subject["lease"].as_object_mut() {
+            fields.shift_remove("tokenHash");
+        }
+    }
+    Ok(state)
 }
 
 impl History {
@@ -45,7 +57,7 @@ impl History {
         match fs::metadata(&store.path) {
             Ok(m) if m.len() > SPILL_AFTER => Self::batched(root, &store, BATCH),
             _ => Ok(Self {
-                state: store.replay_copy()?,
+                state: replay(&store)?,
                 spill: None,
             }),
         }
@@ -63,7 +75,7 @@ impl History {
             }
             drop(batch);
             return Ok(Self {
-                state: store.replay_copy()?,
+                state: replay(store)?,
                 spill: None,
             });
         }
@@ -72,6 +84,7 @@ impl History {
             state: WorkerCoordinationState {
                 subjects: batch.subjects.into_values().collect(),
                 liveness: batch.liveness.into_values().collect(),
+                checkpoints: batch.checkpoints.into_values().collect(),
                 handoffs: batch.handoffs.into_values().collect(),
                 ..Default::default()
             },
@@ -89,11 +102,12 @@ impl History {
             let mut query = db.prepare(sql)?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
-                visit(&serde_json::from_slice(
-                    row.get_ref(0)?
-                        .as_blob()
-                        .map_err(|_| StoreError::Invalid("Invalid activity history"))?,
-                )?)?;
+                let bytes = row
+                    .get_ref(0)?
+                    .as_blob()
+                    .map_err(|_| StoreError::Invalid("Invalid activity history"))?;
+                let entry = jsjson::document(&String::from_utf8_lossy(bytes))?;
+                visit(&entry)?;
             }
         }
         rest.iter().try_for_each(visit)
@@ -116,17 +130,24 @@ impl History {
     }
 }
 
-#[derive(Deserialize)]
 struct Identity {
-    #[serde(rename = "transactionId")]
     transaction: String,
-    #[serde(default)]
-    events: Vec<Event>,
+    events: Vec<String>,
 }
-#[derive(Deserialize)]
-struct Event {
-    #[serde(rename = "eventId")]
-    id: String,
+
+impl Identity {
+    fn read(line: &str) -> Result<Self> {
+        // R2 has validated this transaction. Preserve the *original* first
+        // appearances, not the ordinal-sorted order in the folded batch.
+        let row = jsjson::document(line)?;
+        Ok(Self {
+            transaction: text(&row["transactionId"]).to_owned(),
+            events: super::rows(&row["events"])
+                .iter()
+                .map(|e| text(&e["eventId"]).to_owned())
+                .collect(),
+        })
+    }
 }
 
 struct Decoded {
@@ -144,11 +165,8 @@ impl Decoded {
             .mode(0o600)
             .open(&store.path)?
             .write_all(data.as_bytes())?;
-        let state = store.replay_copy()?;
-        let identities = data
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<serde_json::Result<_>>()?;
+        let state = replay(store)?;
+        let identities = data.lines().map(Identity::read).collect::<Result<_>>()?;
         Ok(Self { state, identities })
     }
 }
@@ -157,6 +175,7 @@ struct Batch {
     db: Connection,
     subjects: IndexMap<String, Value>,
     liveness: IndexMap<String, Value>,
+    checkpoints: IndexMap<(String, String), Value>,
     handoffs: IndexMap<String, Value>,
 }
 
@@ -176,6 +195,7 @@ impl Batch {
             db,
             subjects: IndexMap::new(),
             liveness: IndexMap::new(),
+            checkpoints: IndexMap::new(),
             handoffs: IndexMap::new(),
         })
     }
@@ -251,7 +271,7 @@ impl Batch {
                 return Err(StoreError::Invalid("DUPLICATE_TRANSACTION_ID"));
             }
             for event in identity.events {
-                order.execute([event.id])?;
+                order.execute([event])?;
             }
         }
         for item in state.subjects {
@@ -260,6 +280,15 @@ impl Batch {
         for item in state.liveness {
             self.liveness
                 .insert(text(&item["controller"]["controllerId"]).into(), item);
+        }
+        for item in state.checkpoints {
+            self.checkpoints.insert(
+                (
+                    text(&item["workerId"]).to_owned(),
+                    text(&item["correlationId"]).to_owned(),
+                ),
+                item,
+            );
         }
         for item in state.handoffs {
             self.handoffs.insert(text(&item["handoffId"]).into(), item);
@@ -274,31 +303,18 @@ impl Batch {
                     )
                 });
             }
-            append.execute([serde_json::to_vec(&a)?])?;
+            append.execute([jsjson::to_vec(&Js(&a))?])?;
         }
         let mut update = self
             .db
             .prepare_cached("UPDATE events SET ordinal=?, body=? WHERE id=?")?;
-        for mut e in state.events {
-            if let Some(fields) = e.as_object_mut() {
-                fields.retain(|k, _| {
-                    matches!(
-                        k.as_str(),
-                        "eventId"
-                            | "ordinal"
-                            | "workerId"
-                            | "submissionHash"
-                            | "timestamp"
-                            | "controllerLeaseVersion"
-                            | "state"
-                            | "resolvedAt"
-                            | "resolvedBy"
-                    )
-                });
-            }
+        // Agent pages also consume these records, including summaries, facts
+        // and visibility fields. Keep the validated event on disk until both
+        // projections have consumed it.
+        for e in state.events {
             if update.execute(params![
                 e["ordinal"].as_u64(),
-                serde_json::to_vec(&e)?,
+                jsjson::to_vec(&Js(&e))?,
                 text(&e["eventId"])
             ])? != 1
             {
@@ -338,9 +354,18 @@ mod tests {
         let end = body.iter().rposition(|b| *b == b'\n').unwrap() + 1;
         let tail = body.split_off(end);
         let committed = std::str::from_utf8(&body).unwrap().to_owned();
+        let mut deep = false;
         for line in committed.lines().cycle().take(12) {
-            let mut row: Value = serde_json::from_str(line).unwrap();
+            let mut row = jsjson::document(line).unwrap();
             row["transactionId"] = Uuid::new_v4().to_string().into();
+            if !deep && row["receipts"][0].is_object() {
+                let body = format!("{}null{}", "[".repeat(8192), "]".repeat(8192));
+                row["receipts"][0]["result"] = jsjson::parse(&body).unwrap();
+                // Non-scalar UTF-16 must survive both identity extraction
+                // and the SQLite event body round trip.
+                row["events"][0]["eventId"] = jsjson::from_utf16([0xd800]).into();
+                deep = true;
+            }
             if let Some(audit) = row
                 .get_mut("audits")
                 .and_then(Value::as_array_mut)
@@ -348,17 +373,35 @@ mod tests {
             {
                 audit["auditId"] = Uuid::new_v4().to_string().into();
             }
-            serde_json::to_writer(&mut body, &row).unwrap();
+            body.extend(jsjson::to_vec(&Js(&row)).unwrap());
             body.push(b'\n');
         }
+        assert!(deep);
         body.extend(tail);
         fs::write(&store.path, &body).unwrap();
         let regular = History::open(root.path()).unwrap();
         let chunked = History::batched(root.path(), &store, 1).unwrap();
         assert!(chunked.spill.is_some());
+        assert!(regular.state.receipts.is_empty());
+        assert!(
+            regular
+                .state
+                .events
+                .iter()
+                .any(|e| e["eventId"] == jsjson::from_utf16([0xd800]))
+        );
         assert_eq!(regular.state.subjects, chunked.state.subjects);
         assert_eq!(regular.state.liveness, chunked.state.liveness);
         assert_eq!(regular.state.handoffs, chunked.state.handoffs);
+        assert_eq!(regular.state.checkpoints, chunked.state.checkpoints);
+        let mut events = Vec::new();
+        chunked
+            .events(|e| {
+                events.push(e.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(regular.state.events, events);
         assert_eq!(projected(&regular), projected(&chunked));
         let committed =
             std::str::from_utf8(&body[..=body.iter().rposition(|b| *b == b'\n').unwrap()]).unwrap();

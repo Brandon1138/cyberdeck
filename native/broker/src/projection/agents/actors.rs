@@ -2,17 +2,8 @@ use super::*;
 
 /// One binding key, one controller. Never substitute a peer's primary for it.
 pub(super) fn controller(binding: &Value) -> String {
-    let key = text(&binding["key"]);
-    const PREFIX: &str = "orchestrator:";
-    const MAX: usize = 256 - PREFIX.len();
-    if key.encode_utf16().count() <= MAX {
-        return format!("{PREFIX}{key}");
-    }
-    format!(
-        "{PREFIX}{}:sha256:{}",
-        prefix(key, MAX - 8 - 64),
-        digest(key)
-    )
+    let identity = crate::projection::sessions::coordination::orchestrator_controller(binding);
+    text(&identity["controllerId"]).to_owned()
 }
 
 pub(super) fn allows(b: &Value, cap: &str, id: Option<&str>, cwd: Option<&str>) -> bool {
@@ -30,7 +21,8 @@ pub(super) fn allows(b: &Value, cap: &str, id: Option<&str>, cwd: Option<&str>) 
 
 impl Agents {
     fn binding(&self, id: &str) -> Result<Option<Value>> {
-        self.bindings
+        self.shared
+            .bindings
             .lock()
             .find_by_session_id(id)
             .map_err(store_error)
@@ -39,7 +31,7 @@ impl Agents {
     // sessions cannot borrow a successor's binding, even across a restart.
     pub(super) fn admitted(&self, id: &str, delivery: bool) -> Result<Option<Value>> {
         let binding = self.binding(id)?;
-        let state = match self.bindings.lock().resident_state() {
+        let state = match self.shared.bindings.lock().resident_state() {
             Ok(s) => s,
             Err(e)
                 if e.code() == "STRIGOI_CORRUPT_STATE"
@@ -72,6 +64,7 @@ impl Agents {
                 }
             }
         } else if self
+            .shared
             .bindings
             .lock()
             .retention_pins()
@@ -139,6 +132,7 @@ impl Agents {
         if let Some(key) = key {
             out["familyKey"] = json!(key);
             if let Some(holder) = self
+                .shared
                 .bindings
                 .lock()
                 .get(&key)

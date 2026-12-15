@@ -3,9 +3,8 @@
 use super::*;
 use std::sync::LazyLock;
 use uuid::{Uuid, Variant};
-static SCHEMAS: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("records.json")).expect("compiled record schemas")
-});
+static SCHEMAS: LazyLock<Value> =
+    LazyLock::new(|| jsjson::parse(include_str!("records.json")).expect("compiled record schemas"));
 
 pub(super) fn uuid(s: &str) -> bool {
     s.len() == 36
@@ -69,7 +68,7 @@ fn norm(s: &Value, v: &Value, key: &str, record: &str) -> Option<Value> {
             {
                 raw = raw.trim()
             }
-            let len = raw.encode_utf16().count() as u64;
+            let len = jsjson::utf16_len(raw) as u64;
             if len < num(&s["minLength"]) || s["maxLength"].as_u64().is_some_and(|max| len > max) {
                 return None;
             }
@@ -80,9 +79,7 @@ fn norm(s: &Value, v: &Value, key: &str, record: &str) -> Option<Value> {
             }
             match text(&s["format"]) {
                 "uuid" if !uuid(raw) => return None,
-                "date-time"
-                    if !raw.ends_with('Z') || OffsetDateTime::parse(raw, &Rfc3339).is_err() =>
-                {
+                "date-time" if !valid_datetime(raw) => {
                     return None;
                 }
                 _ => {}
@@ -145,7 +142,7 @@ pub(super) fn replay(
                     Ok(())
                 };
             }
-            let raw = serde_json::from_str::<Value>(line).map_err(|e| {
+            let raw = jsjson::document(line).map_err(|e| {
                 RpcError::new("STORE_CORRUPT", format!("Invalid JSON at line {n}: {e}"))
             })?;
             if name == "job" {
@@ -172,18 +169,16 @@ fn version(v: &Value, n: usize) -> Result<()> {
     {
         return Err(RpcError::new(
             "SCHEMA_VERSION_UNSUPPORTED",
-            format!("Unsupported schema version {ver} at line {n}"),
+            format!(
+                "Unsupported schema version {} at line {n}",
+                ryu_js::Buffer::new().format_finite(ver)
+            ),
         ));
     }
     Ok(())
 }
 fn versions(v: &Value, n: usize) -> Result<()> {
-    version(v, n)?;
-    match v {
-        Value::Array(a) => a.iter().try_for_each(|v| versions(v, n)),
-        Value::Object(o) => o.values().try_for_each(|v| versions(v, n)),
-        _ => Ok(()),
-    }
+    jsjson::walk(v).try_for_each(|child| version(child, n))
 }
 
 #[cfg(test)]
