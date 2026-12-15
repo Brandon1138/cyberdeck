@@ -1,7 +1,70 @@
 use super::*;
 use crate::store::InstructionStore;
 
-pub(super) type Replays = HashMap<String, (Value, Option<String>)>;
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// One private temporary database for all creators. Empty filename means
+/// SQLite can spill pages to an automatically deleted file. No durable state,
+/// no per-creator connection, no eviction that could resurrect an old launch.
+#[derive(Default)]
+pub(super) struct Replays {
+    db: Option<Connection>,
+    failed: bool,
+}
+
+impl Replays {
+    fn connection(&mut self) -> Result<&Connection, RpcError> {
+        if self.failed {
+            return Err(internal("Peer replay storage unavailable"));
+        }
+        if self.db.is_none() {
+            let db = Connection::open("").map_err(internal)?;
+            db.execute_batch(
+                "PRAGMA cache_size=-512; PRAGMA synchronous=OFF;
+                 CREATE TABLE replay(actor TEXT, mutation TEXT, result TEXT NOT NULL, receipt TEXT,
+                   PRIMARY KEY(actor,mutation)) WITHOUT ROWID;",
+            )
+            .map_err(internal)?;
+            self.db = Some(db);
+        }
+        Ok(self.db.as_ref().expect("initialized above"))
+    }
+
+    fn get(
+        &mut self,
+        actor: &str,
+        mutation: &str,
+    ) -> Result<Option<(Value, Option<String>)>, RpcError> {
+        let row: Option<(String, Option<String>)> = self
+            .connection()?
+            .query_row(
+                "SELECT result,receipt FROM replay WHERE actor=? AND mutation=?",
+                [actor, mutation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        row.map(|(body, receipt)| Ok((jsjson::parse(&body).map_err(internal)?, receipt)))
+            .transpose()
+    }
+
+    fn put(
+        &mut self,
+        actor: &str,
+        mutation: &str,
+        result: &Value,
+        receipt: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let body = jsjson::stringify(result).map_err(internal)?;
+        self.connection()?
+            .execute(
+                "INSERT OR REPLACE INTO replay VALUES (?,?,?,?)",
+                params![actor, mutation, body, receipt],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+}
 
 pub(super) fn extend(out: &mut Value, source: &Value, keys: &[&str]) {
     for &key in keys {
@@ -58,11 +121,29 @@ pub(super) fn created(
 }
 
 impl<R: Runtime> Orchestrators<R> {
-    pub(super) fn replay(&self, p: &Value, cache: &mut Replays) -> Result<Option<Value>, RpcError> {
+    pub(super) fn record(&self, p: &Value, result: &Value, receipt: Option<&str>) {
+        if let Some(mutation) = p["mutationId"].as_str() {
+            let mut store = self.replays.lock();
+            if let Err(error) = store.put(text(&p["actorSessionId"]), mutation, result, receipt) {
+                // Publication may have already launched a peer. Preserve this
+                // reply and fail closed on future mutation lookups.
+                store.failed = true;
+                tracing::error!(%error, "Peer replay storage unavailable");
+            }
+        }
+    }
+
+    pub(super) fn replay(&self, p: &Value) -> Result<Option<Value>, RpcError> {
         let Some(mutation) = p["mutationId"].as_str() else {
             return Ok(None);
         };
-        if !cache.contains_key(mutation) {
+        let cached = self
+            .replays
+            .lock()
+            .get(text(&p["actorSessionId"]), mutation)?;
+        let (mut result, receipt) = if let Some(cached) = cached {
+            cached
+        } else {
             let bindings = self.shared.bindings.lock().list().map_err(store_error)?;
             let Some(b) = bindings.iter().find(|b| {
                 b["createdBy"]["sessionId"] == p["actorSessionId"]
@@ -71,18 +152,13 @@ impl<R: Runtime> Orchestrators<R> {
                 return Ok(None);
             };
             let session = self.runtime.session(text(&b["sessionId"]));
-            cache.insert(
-                mutation.into(),
-                (
-                    created(b, session, p, true),
-                    b["initialInstructionId"].as_str().map(str::to_owned),
-                ),
-            );
-        }
-        let (recorded, receipt) = cache.get(mutation).expect("recorded replay");
-        let mut result = recorded.clone();
+            let result = created(b, session, p, true);
+            let receipt = b["initialInstructionId"].as_str();
+            self.record(p, &result, receipt);
+            (result, receipt.map(str::to_owned))
+        };
         if let Some(id) = receipt {
-            result["brief"] = self.brief_state(text(&recorded["sessionId"]), id);
+            result["brief"] = self.brief_state(text(&result["sessionId"]), &id);
         }
         result["retrieval"] = "replay".into();
         Ok(Some(result))
@@ -115,4 +191,31 @@ impl<R: Runtime> Orchestrators<R> {
         extend(&mut brief, &row, &["expectedTurn", "holdReason"]);
         brief
     }
+}
+
+#[test]
+fn private_replay_spills_and_keys_by_exact_creator_and_mutation() {
+    let mut store = Replays::default();
+    let first = json!({"outcome":"CREATED","sessionId":"peer"});
+    store.put("one", "key", &first, Some("receipt")).unwrap();
+    let failed = json!({"outcome":"LAUNCH_FAILED","reason":"x".repeat(8192)});
+    for n in 0..256 {
+        store.put("two", &n.to_string(), &failed, None).unwrap();
+    }
+    let db = store.connection().unwrap();
+    let pragma = |query| db.query_row(query, [], |row| row.get::<_, i64>(0)).unwrap();
+    let budget = -pragma("PRAGMA cache_size") * 1024;
+    assert_eq!(budget, 512 * 1024);
+    assert!(pragma("PRAGMA page_count") * pragma("PRAGMA page_size") > 4 * budget);
+    assert_eq!(
+        pragma("SELECT sqlite_compileoption_used('TEMP_STORE=1')"),
+        1
+    );
+    assert_eq!(store.get("two", "key").unwrap(), None);
+    assert_eq!(store.get("one", "Key").unwrap(), None);
+    assert_eq!(
+        store.get("one", "key").unwrap(),
+        Some((first, Some("receipt".into())))
+    );
+    assert_eq!(store.get("two", "0").unwrap(), Some((failed, None)));
 }

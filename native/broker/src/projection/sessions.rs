@@ -130,6 +130,10 @@ impl Sessions {
         Ok(current.clone())
     }
 
+    pub(crate) fn ensure_current(&self) -> Result<()> {
+        self.view().map(drop)
+    }
+
     pub(crate) fn updates(&self) -> tokio::sync::watch::Receiver<u64> {
         self.updates.subscribe()
     }
@@ -157,8 +161,20 @@ impl Sessions {
     }
 
     pub fn record(&self, id: &str) -> Option<&Value> {
+        self.borrow_record(self.record_arc(id).ok()??)
+    }
+
+    /// Admission and reset already hold the binding lock. Loading the
+    /// ownership view here would recursively lock it after a grant change.
+    /// The recovered catalog supplies the lifecycle fields directly.
+    pub(crate) fn binding_record(&self, id: &str) -> Option<&Value> {
+        let source = self.shared.catalog().ok()?;
+        let record = source.records.iter().find(|r| r["id"] == id)?;
+        self.borrow_record(record.clone())
+    }
+
+    fn borrow_record(&self, record: Arc<Value>) -> Option<&Value> {
         use sha2::{Digest, Sha256};
-        let record = self.record_arc(id).ok()??;
         let digest = Sha256::digest(jsjson::stringify(&record).ok()?).into();
         let mut slot = &self.borrowed;
         loop {

@@ -24,6 +24,8 @@ pub(crate) struct Shared {
     pub ctx: Arc<ReadContext>,
     pub started: i64,
     pub bindings: Mutex<OrchestratorStore>,
+    // RPC invalidations are independent of session updates and telemetry.
+    pub fleet_invalidate: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     pub transcript: Mutex<ThreadTranscriptStore>,
     config: Mutex<Option<Arc<Document>>>,
     catalog: Mutex<Option<Arc<Catalog>>>,
@@ -85,6 +87,7 @@ impl Shared {
         Arc::new(Self {
             started: now_ms(),
             bindings: Mutex::new(OrchestratorStore::new(&ctx.state_dir)),
+            fleet_invalidate: Default::default(),
             transcript: Mutex::new(ThreadTranscriptStore::new(&ctx.state_dir)),
             ctx,
             config: Mutex::default(),

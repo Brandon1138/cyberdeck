@@ -40,14 +40,58 @@ pub fn peer_orchestrator_key(primary: &str, session_id: &str) -> String {
     format!("{primary}:peer:{session_id}")
 }
 
+// Shared wire is read-only for this track. Narrow its UUID predicate for
+// both journals here until this guard moves into wire::uuid at integration.
+pub(super) fn uuid(id: &str) -> bool {
+    wire::uuid(id) && !invalid_sentinel(id)
+}
+
+fn invalid_sentinel(id: &str) -> bool {
+    const MAX: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    id != MAX && id.eq_ignore_ascii_case(MAX)
+}
+
+const IDS: [&str; 4] = [
+    "/sessionId",
+    "/grant/subjectSessionId",
+    "/createdBy/sessionId",
+    "/initialInstructionId",
+];
+
+fn invalid_id(row: &Value, path: &str) -> bool {
+    row.pointer(path)
+        .and_then(Value::as_str)
+        .is_some_and(invalid_sentinel)
+}
+
+fn binding_issues(raw: &Value) -> String {
+    // Let the schema walker place all UUID issues in Zod field order. The
+    // invalid value itself is not part of an invalid_format diagnostic.
+    let mut input = crate::jsjson::Document(crate::jsjson::clone_value(raw));
+    for path in IDS {
+        if invalid_id(raw, path) {
+            *input.pointer_mut(path).expect("present UUID") = "".into();
+        }
+    }
+    let message = wire::diagnostics("binding", &input, false);
+    let Ok(Value::Array(mut issues)) = crate::jsjson::parse(&message) else {
+        return message;
+    };
+    for issue in &mut issues {
+        if issue["path"] == json!(["provider"])
+            && issue["code"] == "custom"
+            && raw["provider"].is_string()
+        {
+            *issue = json!({"origin":"string","code":"invalid_format","format":"regex",
+                "pattern":"/^[a-z][a-z0-9-]*$/","path":["provider"],"message":"provider id must be a lowercase slug"});
+        }
+    }
+    crate::jsjson::pretty(&issues).unwrap_or(message)
+}
+
 pub(super) fn parse_binding(raw: &Value) -> Result<Value> {
-    let mut row = parse_with_lineage("binding", raw).map_err(|_| {
-        StoreError::diagnostic(
-            "STORE_CORRUPT",
-            wire::diagnostics("binding", raw, false),
-            None,
-        )
-    })?;
+    let mut row = parse_with_lineage("binding", raw)
+        .map_err(|_| StoreError::diagnostic("STORE_CORRUPT", binding_issues(raw), None))?;
     let key = string(&row, "key")?;
     let peer = key.ends_with(&format!(":peer:{}", string(&row, "sessionId")?));
     if row.get("kind").is_none() {
@@ -92,6 +136,12 @@ pub(super) fn parse_binding(raw: &Value) -> Result<Value> {
 // strings with a BMP representative per code point, restoring the original
 // text before projection, hashing or persistence. Whitespace is unchanged.
 pub(super) fn parse_with_lineage(schema: &str, raw: &Value) -> Result<Value> {
+    let binding = if schema == "binding" {
+        raw
+    } else {
+        &raw["state"]["activeBinding"]
+    };
+    super::require(!IDS.iter().any(|path| invalid_id(binding, path)))?;
     let error = match wire::parse(schema, raw) {
         Ok(value) => return Ok(value),
         Err(error) => error,

@@ -1,7 +1,7 @@
 //! Admission and activation for agent.orchestrator.create. The Fleet
 //! orchestrator.peerCreate RPC changes the primary kill switch instead.
 use super::{
-    replay::{Replays, created, extend},
+    replay::{created, extend},
     *,
 };
 use crate::store::{
@@ -153,22 +153,22 @@ impl<R: Runtime> Orchestrators<R> {
             .entry(actor.into())
             .or_default()
             .clone();
-        let mut cache = owner.lock();
-        let result = self.decide(p, &mut cache);
-        drop(cache);
+        let guard = owner.lock();
+        let result = self.decide(p);
+        drop(guard);
         let mut creators = self.creators.lock();
-        if Arc::strong_count(&owner) == 2 && owner.lock().is_empty() {
+        if Arc::strong_count(&owner) == 2 {
             creators.remove(actor);
         }
         result
     }
 
-    fn decide(&self, p: &Value, cache: &mut Replays) -> MethodResult {
+    fn decide(&self, p: &Value) -> MethodResult {
         let actor = text(&p["actorSessionId"]);
         // P2-MERGE(p2-strigoi): run mutate admission for actor before replay,
         // under the creator serializer. No permit during provider preparation.
         self.resident_admission(actor)?;
-        if let Some(result) = self.replay(p, cache)? {
+        if let Some(result) = self.replay(p)? {
             return Ok(result);
         }
         let admission = self.admission(&mut self.shared.bindings.lock(), p)?;
@@ -225,14 +225,10 @@ impl<R: Runtime> Orchestrators<R> {
         };
         // Durable replay is already possible. Reporting must never turn a
         // running peer into a retryable launch failure.
-        if let Some(mutation) = p["mutationId"].as_str() {
-            let receipt = if result["outcome"] == "CREATED" {
-                instruction.clone()
-            } else {
-                None
-            };
-            cache.insert(mutation.into(), (result.clone(), receipt));
-        }
+        let receipt = instruction
+            .as_deref()
+            .filter(|_| result["outcome"] == "CREATED");
+        self.record(p, &result, receipt);
         if result["outcome"] == "CREATED" {
             if let Some(id) = &instruction {
                 let target = text(&result["sessionId"]);
@@ -256,8 +252,8 @@ impl<R: Runtime> Orchestrators<R> {
                     .expect("warnings")
                     .push(warning.into());
             }
-            if let Some(mutation) = p["mutationId"].as_str() {
-                cache.insert(mutation.into(), (result.clone(), instruction));
+            if receipt.is_some() || result["warnings"] != json!([]) {
+                self.record(p, &result, receipt);
             }
         }
         Ok(result)
@@ -269,6 +265,19 @@ impl<R: Runtime> Orchestrators<R> {
         depth: u64,
         instruction: Option<&str>,
     ) -> Result<(Value, Value), RpcError> {
+        // All other manager fields already passed the same schemas in the
+        // request and creator binding. Only depth is derived after parsing.
+        if depth > jsjson::MAX_SAFE_INTEGER {
+            let max = jsjson::MAX_SAFE_INTEGER;
+            let issue = json!({"code":"too_big","maximum":max,
+                "note":"Integers must be within the safe integer range.",
+                "origin":"int","inclusive":true,"path":["createdBy","depth"],
+                "message":format!("Too big: expected int to be <={max}")});
+            return Err(RpcError::new(
+                "",
+                jsjson::pretty(&[issue]).map_err(internal)?,
+            ));
+        }
         validate_selection(p)?;
         let session = self.runtime.prepare(p)?;
         let actor = text(&p["actorSessionId"]);
@@ -358,13 +367,18 @@ impl<R: Runtime> Orchestrators<R> {
             }
             self.runtime.spawn(session, &binding)
         });
-        if let Err(mut error) = activated {
+        if let Err(error) = activated {
             // P2-MERGE(p2-notify): await attention.bindingChanged(binding).
             // P2-MERGE(p2-coord): observe bindingSession(binding, undefined)
             // before restoring the missing peer via a synced tombstone.
             if let Err(cleanup) = store.reset(&key, &self.runtime.now()) {
-                error.message.push_str(&format!(
-                    "; cleanup also failed to restore the orchestrator binding for {key}: {cleanup}"
+                // addCleanupContext throws a fresh plain Error, losing the
+                // original launch code even when that error was coded.
+                return Err(RpcError::new(
+                    "",
+                    format!(
+                        "{error}; cleanup also failed to restore the orchestrator binding for {key}: {cleanup}"
+                    ),
                 ));
             } else {
                 self.shared.invalidate(Cache::Catalog);

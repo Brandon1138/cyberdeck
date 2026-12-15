@@ -86,6 +86,12 @@ fn install(
 ) {
     let shared = Arc::new(initial);
     let clients = Clients::default();
+    if catalog.is_some() {
+        let subscribers = clients.clone();
+        let _ = stores
+            .fleet_invalidate
+            .set(Box::new(move || subscribers.invalidate()));
+    }
     let writers = catalog.map(|s| Arc::new(Writers::new(s)));
     let additional = if writers.is_some() {
         WRITE_METHODS
