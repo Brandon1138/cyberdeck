@@ -1,7 +1,5 @@
 use bytes::BytesMut;
-use cyberdeck_broker::protocol::{
-    JsonlDecoder, MAX_FRAME_BYTES, RpcError, ServerFrame, encode_frame,
-};
+use cyberdeck_broker::protocol::{ClientFrame, JsonlDecoder, RpcError, ServerFrame, encode_frame};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_util::codec::Decoder;
@@ -58,35 +56,50 @@ fn ignores_empty_lines_and_incomplete_eof_recovers_after_invalid_lines() {
 }
 
 #[test]
-fn limit_is_inclusive_and_discards_the_entire_oversize_line() {
+fn accepts_a_string_beyond_32_mib_and_releases_the_completed_buffer() {
     let mut decoder = JsonlDecoder::default();
-    let valid = br#"{"type":"request","id":0,"method":"a","params":null}"#;
-    let mut pending = BytesMut::from(&valid[..]);
-    pending.resize(MAX_FRAME_BYTES, b' ');
+    let mut pending =
+        BytesMut::from(&br#"{"type":"request","id":1,"method":"broker.status","params":""#[..]);
+    let size = 32 * 1024 * 1024;
+    pending.resize(pending.len() + size, b'x');
     assert!(decoder.decode(&mut pending).unwrap().is_none());
-    pending.extend_from_slice(b"\n");
-    assert!(decoder.decode(&mut pending).unwrap().unwrap().is_ok());
+    pending.extend_from_slice(
+        b"\"}\n{\"type\":\"request\",\"id\":2,\"method\":\"a\",\"params\":null}\n",
+    );
+    let ClientFrame::Request(request) = decoder.decode(&mut pending).unwrap().unwrap().unwrap()
+    else {
+        panic!("missing large request");
+    };
+    assert_eq!(request.id, 1);
+    assert_eq!(request.params.get().len(), size + 2);
     assert!(pending.capacity() <= 64 * 1024);
-    pending.resize(MAX_FRAME_BYTES + 1, b' ');
-    assert!(decoder.decode(&mut pending).unwrap().is_none());
-    assert!(pending.is_empty());
-    assert!(pending.capacity() <= 64 * 1024);
-    for _ in 0..2 {
-        pending.extend_from_slice(valid);
-        pending.extend_from_slice(b"\n");
-    }
-    let error = decoder.decode(&mut pending).unwrap().unwrap().unwrap_err();
-    assert_eq!(error.code, "INVALID_FRAME");
     assert!(decoder.decode(&mut pending).unwrap().unwrap().is_ok());
     assert!(pending.is_empty());
+}
 
-    pending.resize(MAX_FRAME_BYTES + 1, b' ');
-    pending.extend_from_slice(b"\n");
-    pending.extend_from_slice(valid);
-    pending.extend_from_slice(b"\n");
-    assert!(decoder.decode(&mut pending).unwrap().unwrap().is_err());
-    assert!(pending.capacity() <= 64 * 1024);
-    assert!(decoder.decode(&mut pending).unwrap().unwrap().is_ok());
+#[test]
+fn response_numbers_match_node_24() {
+    let expected: Vec<String> =
+        serde_json::from_str(include_str!("fixtures/server-numbers.json")).unwrap();
+    let values = [
+        1000000000000000.2,
+        123456789012345.12,
+        -0.0,
+        1e-7,
+        1e-6,
+        1e20,
+        1e21,
+        f64::MAX,
+        f64::from_bits(1),
+    ];
+    assert_eq!(expected.len(), values.len());
+    for (n, line) in values.into_iter().zip(expected) {
+        let response = ServerFrame::Response {
+            id: 1,
+            outcome: Ok(json!({"n": n})),
+        };
+        assert_eq!(encode_frame(&response).unwrap(), line.as_bytes());
+    }
 }
 
 #[test]

@@ -14,7 +14,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, timeout};
 
-pub const MAX_CONNECTIONS: usize = 256;
 const DRAIN_LIMIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,18 +73,13 @@ impl BrokerServer {
                     let (stream, _) = match result {
                         Ok(peer) => peer,
                         Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted) => continue,
-                        // The OS file limit may be below MAX_CONNECTIONS. Keep
-                        // existing clients alive while waiting for a free fd.
+                        // Keep existing clients alive while waiting for a free fd.
                         Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         }
                         Err(error) => return Err(error),
                     };
-                    if self.clients.len() >= MAX_CONNECTIONS {
-                        // Reject excess peers without allocating a decoder or task.
-                        continue;
-                    }
                     let registry = self.registry.clone();
                     let shutdown = self.shutdown.clone();
                     let drain = self.drain.subscribe();

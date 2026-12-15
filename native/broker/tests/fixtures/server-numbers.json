@@ -1,0 +1,11 @@
+[
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":1000000000000000.2}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":123456789012345.12}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":0}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":1e-7}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":0.000001}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":100000000000000000000}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":1e+21}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":1.7976931348623157e+308}}\n",
+  "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"n\":5e-324}}\n"
+]

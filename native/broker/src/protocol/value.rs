@@ -40,3 +40,15 @@ pub(super) fn serialize<S: Serializer>(value: &Value, serializer: S) -> Result<S
         scalar => scalar.serialize(serializer),
     }
 }
+
+// Explicit client re-encoding (e.g. the TS codec oracle) is the only consumer
+// here. Incoming requests and server replies never go through this path.
+pub(super) fn serialize_params<S: Serializer>(
+    raw: &serde_json::value::RawValue,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match serde_json::from_str::<Value>(raw.get()) {
+        Ok(value) => serialize(&value, serializer),
+        Err(_) => raw.serialize(serializer),
+    }
+}

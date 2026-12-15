@@ -4,8 +4,8 @@ use crate::BrokerError;
 use crate::paths::AppPaths;
 use rusqlite::{Connection, ErrorCode};
 use serde_json::{Value, json};
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{BufReader, ErrorKind, Write};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -42,37 +42,6 @@ impl BrokerLock {
         Ok(Self {
             _connection: connection,
         })
-    }
-}
-
-// src/domain/limits.ts. The rest of BrokerRuntimeConfig belongs to the stores
-// and runtime that consume it. Explicit null disables the worker limit.
-const DEFAULT_MAX_CONCURRENT_WORKERS: u64 = 64;
-
-pub(super) fn worker_ceiling(path: &Path) -> Result<Option<u64>, BrokerError> {
-    let source = match File::open(path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Some(DEFAULT_MAX_CONCURRENT_WORKERS));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let invalid = || BrokerError::InvalidConfig(path.to_owned());
-    let config: Value = serde_json::from_reader(BufReader::new(source)).map_err(|_| invalid())?;
-    match config
-        .as_object()
-        .ok_or_else(invalid)?
-        .get("maxConcurrentWorkers")
-    {
-        None => Ok(Some(DEFAULT_MAX_CONCURRENT_WORKERS)),
-        Some(Value::Null) => Ok(None),
-        Some(number) => {
-            let value = number.as_f64().ok_or_else(invalid)?;
-            if value.fract() != 0.0 || !(1.0..=9_007_199_254_740_991.0).contains(&value) {
-                return Err(invalid());
-            }
-            Ok(Some(value as u64))
-        }
     }
 }
 
@@ -134,37 +103,6 @@ mod tests {
         ));
         drop(held);
         let _again = BrokerLock::acquire(&paths).unwrap();
-    }
-
-    #[test]
-    fn ceiling_accepts_missing_nullable_and_positive_safe_int_only() {
-        let (_root, paths) = fixture();
-        fs::create_dir(&paths.app_state_directory).unwrap();
-        let path = paths.broker_config_path();
-        assert_eq!(worker_ceiling(&path).unwrap(), Some(64));
-        for (input, expected) in [
-            ("{}", Some(64)),
-            (r#"{"maxConcurrentWorkers":null}"#, None),
-            (r#"{"maxConcurrentWorkers":3.0}"#, Some(3)),
-        ] {
-            fs::write(&path, input).unwrap();
-            assert_eq!(worker_ceiling(&path).unwrap(), expected);
-        }
-        for invalid in [
-            "null",
-            "[]",
-            "{",
-            r#"{"maxConcurrentWorkers":0}"#,
-            r#"{"maxConcurrentWorkers":1.5}"#,
-            r#"{"maxConcurrentWorkers":"5"}"#,
-            r#"{"maxConcurrentWorkers":9007199254740992}"#,
-        ] {
-            fs::write(&path, invalid).unwrap();
-            assert!(matches!(
-                worker_ceiling(&path),
-                Err(BrokerError::InvalidConfig(_))
-            ));
-        }
     }
 
     #[test]

@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const fixture = vi.hoisted(() => ({
   state: "",
   executables: new Set<string>(),
+  connect: vi.fn(),
   spawn: vi.fn(() => { throw new Error("stop at spawn"); }),
 }));
+vi.mock("../../src/client/rpc-client.js", () => ({ RpcClient: { connect: fixture.connect } }));
 vi.mock("../../src/broker/app-paths.js", () => ({
   get appStateDirectory() { return fixture.state; },
   get brokerSocketPath() { return fixture.state + "/unused.sock"; },
@@ -25,7 +27,7 @@ vi.mock("node:fs", async (original) => {
   };
 });
 
-import { projectRoot, startDetachedBroker } from "../../src/cli/broker-process.js";
+import { projectRoot, restartDetachedBroker, startDetachedBroker } from "../../src/cli/broker-process.js";
 
 const root = projectRoot();
 const packaged = join(root, "dist/native/bin", `${process.platform}-${process.arch}`, "cyberdeck-broker");
@@ -39,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   fixture.spawn.mockClear();
+  fixture.connect.mockReset();
   fixture.executables.clear();
   rmSync(fixture.state, { recursive: true, force: true });
 });
@@ -63,5 +66,26 @@ describe("detached broker implementation", () => {
     fixture.executables.add(nodeEntry);
     await expect(startDetachedBroker(false)).rejects.toThrow(`Checked ${packaged} and ${release}`);
     expect(fixture.spawn).not.toHaveBeenCalled();
+  });
+
+  it("makes zero shutdown requests when Rust is missing on restart", async () => {
+    vi.stubEnv("CYBERDECK_BROKER_IMPL", "rust");
+    const request = vi.fn();
+    fixture.connect.mockResolvedValue({ request, close: vi.fn() });
+    await expect(restartDetachedBroker()).rejects.toThrow(`Checked ${packaged} and ${release}`);
+    expect(fixture.connect).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(fixture.spawn).not.toHaveBeenCalled();
+  });
+
+  it("reuses the Rust executable selected before shutdown", async () => {
+    vi.stubEnv("CYBERDECK_BROKER_IMPL", "rust");
+    fixture.executables.add(release);
+    const request = vi.fn(async () => { fixture.executables.add(packaged); });
+    fixture.connect.mockResolvedValueOnce({ request, close: vi.fn() })
+      .mockRejectedValueOnce(Object.assign(new Error("stopped"), { code: "ENOENT" }));
+    await expect(restartDetachedBroker()).rejects.toThrow("stop at spawn");
+    expect(request).toHaveBeenCalledWith("broker.shutdown", {});
+    expect(fixture.spawn).toHaveBeenCalledWith(release, [], detached);
   });
 });
