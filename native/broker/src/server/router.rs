@@ -88,6 +88,7 @@ impl MethodRegistry {
         let mut registry = Self::broker(ceiling, move || status.active_workers());
         registry.reads = Some(sessions.shared.clone());
         crate::methods::sessions::register_loaded(&mut registry, sessions);
+        crate::methods::strigoi::register(&mut registry, ctx.clone());
         crate::methods::agents::register(&mut registry, ctx);
         Ok(registry)
     }

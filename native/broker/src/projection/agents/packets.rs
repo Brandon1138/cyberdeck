@@ -3,6 +3,26 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::io::Read;
 
 impl Agents {
+    /// Resolve the controller from the same resident generation that authorizes
+    /// the write. Use a fresh view at each side of unlocked evidence I/O.
+    pub(crate) fn resident_generation(
+        &self,
+        state: &Value,
+        actor: Option<&str>,
+    ) -> Result<Option<String>> {
+        let b = &state["activeBinding"];
+        if let Some(id) = actor {
+            if b["sessionId"] != id || self.session(id)?["generation"] != state["activeGeneration"]
+            {
+                return Err(code("STRIGOI_STALE_INCARNATION"));
+            }
+            if !actors::allows(b, "thread.enqueue", Some(id), b["cwd"].as_str()) {
+                return Err(code("CAPABILITY_DENIED"));
+            }
+        }
+        Ok(state.get("activeBinding").map(actors::controller))
+    }
+
     pub(crate) fn resident(&self, _: &Value) -> MethodResult {
         let state = self
             .shared

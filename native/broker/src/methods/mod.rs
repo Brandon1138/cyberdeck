@@ -2,6 +2,7 @@
 //! Each submodule exposes `register(&mut MethodRegistry, Arc<ReadContext>)`.
 pub mod agents;
 pub mod sessions;
+pub mod strigoi;
 
 use crate::{jsjson, protocol::RpcError};
 use serde_json::{Value, value::RawValue};

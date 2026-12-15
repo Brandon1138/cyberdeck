@@ -8,6 +8,7 @@ pub mod files;
 pub mod journal;
 pub mod lines;
 mod replay;
+pub mod strigoi;
 mod wire;
 pub use journal::{FullReplay, Journal, JournalFold, JournalSnapshot, ValidatedJournal};
 pub use lines::{JsonlOffsetReader, complete_jsonl_lines};
