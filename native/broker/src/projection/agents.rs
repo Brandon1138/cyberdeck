@@ -59,6 +59,25 @@ impl Agents {
     }
 }
 
+// Write-path entry points (p2-jobs, p2-orch) forward to the current view.
+impl Agents {
+    pub(crate) fn link_control(
+        shared: &Arc<Shared>,
+        live: &Arc<Mutex<Option<(store::jobs::JobControlPlane, Value)>>>,
+    ) {
+        view::Agents::link_control(shared, live)
+    }
+    pub(crate) fn controller_identity(binding: &Value) -> Value {
+        view::Agents::controller_identity(binding)
+    }
+    pub(crate) fn workflow_admission(&self, actor: &str) -> Result<()> {
+        self.view().workflow_admission(actor)
+    }
+    pub(crate) fn workflow_target(&self, binding: &Value, id: &str, owner: bool) -> Result<bool> {
+        self.view().workflow_target(binding, id, owner)
+    }
+}
+
 macro_rules! reads {
     ($($method:ident),*) => {
         impl Agents {
