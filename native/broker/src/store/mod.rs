@@ -13,6 +13,7 @@ pub mod jobs;
 pub mod journal;
 pub mod lines;
 mod replay;
+pub mod strigoi;
 mod wire;
 pub mod workflows;
 pub use journal::{FullReplay, Journal, JournalFold, JournalSnapshot, ValidatedJournal};

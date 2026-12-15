@@ -78,6 +78,13 @@ impl Agents {
     pub(crate) fn workflow_target(&self, binding: &Value, id: &str, owner: bool) -> Result<bool> {
         self.view().workflow_target(binding, id, owner)
     }
+    pub(crate) fn resident_generation(
+        &self,
+        state: &Value,
+        actor: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.view().resident_generation(state, actor)
+    }
 }
 
 macro_rules! reads {

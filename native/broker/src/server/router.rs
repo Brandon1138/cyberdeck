@@ -109,6 +109,7 @@ impl MethodRegistry {
         }
         if writable {
             crate::methods::control::register(&mut registry, ctx.clone());
+            crate::methods::strigoi::register(&mut registry, ctx.clone());
         }
         if writable {
             registry.feed = Some(crate::methods::agents::register_with_feed(

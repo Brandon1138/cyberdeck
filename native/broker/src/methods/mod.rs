@@ -7,6 +7,7 @@ pub mod leases;
 pub mod notify;
 pub mod orchestrators;
 pub mod sessions;
+pub mod strigoi;
 
 use crate::{jsjson, protocol::RpcError};
 use serde_json::{Value, value::RawValue};
