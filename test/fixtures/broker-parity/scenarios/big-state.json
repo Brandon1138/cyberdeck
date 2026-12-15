@@ -1,0 +1,13 @@
+{
+  "phase": 1,
+  "seed": "big",
+  "requests": [
+    {"method":"broker.status","params":{},"concurrency":4},
+    {"method":"agent.thread.list","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","limit":10,"cursor":64}},
+    {"method":"fleet.snapshot","params":{}},
+    {"method":"fleet.snapshot","params":{"version":"$previous.version"}},
+    {"method":"agent.worker.events","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","view":"all","limit":3,"cursor":5},"concurrency":3},
+    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","cursor":4,"limit":4}},
+    {"method":"agent.instruction.list","params":{"targetSessionId":"00000000-0000-4000-8000-000000000007"}}
+  ]
+}

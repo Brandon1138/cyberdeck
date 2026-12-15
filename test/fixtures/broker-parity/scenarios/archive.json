@@ -1,0 +1,17 @@
+{
+  "phase": 1,
+  "seed": "archive",
+  "requests": [
+    {"method":"job.list","params":{}},
+    {"method":"job.get","params":{"jobId":"00000000-0000-4000-800d-000000000001"}},
+    {"method":"job.reportBacks","params":{}},
+    {"method":"workflow.list","params":{}},
+    {"method":"agent.workflow.list","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}},
+    {"method":"agent.workflow.list","params":{"actorSessionId":"00000000-0000-4000-8000-000000000003"}},
+    {"method":"agent.workflow.changes","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","runId":"00000000-0000-4000-800e-000000000001","afterCursor":1}},
+    {"method":"agent.workflow.changes","params":{"actorSessionId":"00000000-0000-4000-8000-000000000003","runId":"00000000-0000-4000-800e-000000000001"},"error":"WORKFLOW_PARTICIPANT_REQUIRED"},
+    {"method":"agent.scout.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","sessionId":"00000000-0000-4000-8000-000000000005","artifact":"evidence","maxBytes":256}},
+    {"method":"agent.scout.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","sessionId":"00000000-0000-4000-8000-000000000005","artifact":"evidence","afterByte":256}},
+    {"method":"agent.scout.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","sessionId":"00000000-0000-4000-8000-000000000005","artifact":"evidence"},"error":"STALE_SCOUT_ARTIFACT_CURSOR"}
+  ]
+}

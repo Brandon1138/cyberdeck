@@ -1,0 +1,15 @@
+{
+  "phase": 1,
+  "seed": "empty",
+  "requests": [
+    {"method":"broker.status","params":{}},
+    {"method":"session.list","params":{}},
+    {"method":"fleet.snapshot","params":{}},
+    {"method":"thread.changes","params":{}},
+    {"method":"agent.instruction.list","params":{}},
+    {"method":"control.queue","params":{}},
+    {"method":"workflow.list","params":{}},
+    {"method":"job.list","params":{}},
+    {"method":"strigoi.inspect","params":{}}
+  ]
+}

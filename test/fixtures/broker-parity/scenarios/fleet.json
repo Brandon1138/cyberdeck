@@ -1,0 +1,19 @@
+{
+  "phase": 1,
+  "seed": "small",
+  "requests": [
+    {"method":"fleet.projects","params":{}},
+    {"method":"fleet.preferences","params":{}},
+    {"method":"fleet.folderDispositions","params":{}},
+    {"method":"fleet.visit","params":{}},
+    {"method":"fleet.nvimLayout","params":{}},
+    {"method":"fleet.workerCoordination","params":{}},
+    {"method":"fleet.orchestratorOwnership","params":{}},
+    {"method":"fleet.reattach","params":{"detachIdentity":"operator:parity"}},
+    {"method":"fleet.subscribe","params":{}},
+    {"method":"fleet.snapshot","params":{"includeTiming":true}},
+    {"method":"fleet.snapshot","params":{"version":"$previous.version"}},
+    {"method":"fleet.snapshot","params":{"version":"stale"}},
+    {"method":"fleet.unsubscribe","params":{}}
+  ]
+}

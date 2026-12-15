@@ -1,0 +1,14 @@
+{
+  "phase": 1,
+  "seed": "small",
+  "requests": [
+    {"method":"agent.lease.control","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","action":"adopt","scope":"all-eligible","preview":true,"reason":"Read eligibility","mutationId":"parity-preview"}},
+    {"method":"agent.worker.events","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}},
+    {"method":"agent.worker.events","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","view":"all","limit":1}},
+    {"method":"agent.worker.events","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","cursor":1,"workerId":"00000000-0000-4000-8000-000000000002","kinds":["PROGRESS"],"view":"all"}},
+    {"method":"agent.notifications.peek","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}},
+    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","limit":2}},
+    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","cursor":2,"kinds":["settled"]}},
+    {"method":"agent.notifications.configure","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}}
+  ]
+}
