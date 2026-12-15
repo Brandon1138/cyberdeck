@@ -3,8 +3,8 @@
   "seed": "catalog",
   "crash": true,
   "requests": [
-    {"method":"session.rename","params":{"sessionId":"00000000-0000-4000-8000-000000000002","name":"  Parity   雪  "},"expect":{"name":"Parity 雪"}},
-    {"method":"session.list","params":{},"expect":{"2.name":"Parity 雪"}},
+    {"method":"session.rename","params":{"sessionId":"00000000-0000-4000-8000-000000000002","name":"  Parity   雪  "},"expect":{"name":"Parity 雪","createdAt":"2026-12-12T00:00:00.000Z"}},
+    {"method":"session.list","params":{},"expect":{"2.name":"Parity 雪","2.createdAt":"2026-12-12T00:00:00.000Z"}},
     {"method":"session.rename","params":{"sessionId":"00000000-0000-4000-8000-000000000063","name":"absent"},"error":"SESSION_NOT_FOUND"},
     {"method":"session.project.set","params":{"sessionId":"00000000-0000-4000-8000-000000000002","projectRoot":"/fixture/new"},"expect":{"projectRoot":"/fixture/new"}},
     {"method":"session.list","params":{},"expect":{"2.projectRoot":"/fixture/new"}},

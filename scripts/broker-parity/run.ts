@@ -34,11 +34,11 @@ async function main() {
       const expected = !record && !values["dry-run"]
         ? JSON.parse(await readFile(path, "utf8")) : undefined;
       const actual = await withSeed(spec.seed, async box => {
-        const normalize = new Normalizer(box.home);
+        const normalize = new Normalizer(box.home, spec, box.seedTimes);
         const wire = values["dry-run"] ? undefined
           : cut ? await recover(box, impl, values["broker-cmd"], spec, cut)
           : await converse(box, impl, values["broker-cmd"], client => send(client, spec, mode === "record"));
-        const transcript = normalize.value(wire);
+        const transcript = normalize.transcript(wire);
         return { version: 1, scenario: spec, transcript, state: await digest(box.state, normalize, spec.phase === 2) };
       });
       if (values["dry-run"]) {

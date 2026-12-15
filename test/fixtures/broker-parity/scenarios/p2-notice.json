@@ -3,6 +3,7 @@
   "seed": "small",
   "requests": [
     {"method":"agent.notifications.notice","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"},"expect":{"notice.pending":4}},
+    {"method":"agent.notifications.notice","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"},"expectEmpty":true},
     {"method":"agent.notifications.peek","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"},"expect":{"notice.pending":4}},
     {"method":"agent.notifications.notice","params":{},"error":"INVALID_REQUEST"},
     {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","acknowledgeThrough":1,"limit":1},"expect":{"nextCursor":2}},

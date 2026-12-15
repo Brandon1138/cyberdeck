@@ -11,7 +11,7 @@ const sha256 = (data: string | Buffer) => createHash("sha256").update(data).dige
 // A rebuilt index contains epoch milliseconds and the hash of each *unnormalized* frame.
 // Validate both against the actual segment before excluding them from this logical digest.
 // The segment digest itself covers the normalized frame, including field order.
-async function activityIndex(path: string, root: string, writes: boolean): Promise<string> {
+async function activityIndex(path: string, root: string, normalize?: Normalizer): Promise<string> {
   const db = new DatabaseSync(path, { readOnly: true });
   const hash = createHash("sha256");
   try {
@@ -24,13 +24,17 @@ async function activityIndex(path: string, root: string, writes: boolean): Promi
       }
       const { observed, frameHash, ...fields } = row;
       const frame = bytes.subarray(Number(row.offset), Number(row.offset) + Number(row.bytes));
+      const event = JSON.parse(frame.toString("utf8"));
       if (sha256(frame) !== Buffer.from(frameHash as Uint8Array).toString("hex")
-        || Date.parse(JSON.parse(frame.toString("utf8")).observedAt) !== observed) {
+        || Date.parse(event.observedAt) !== observed) {
         throw new Error("Activity index mismatch at sequence " + row.sequence);
       }
-      if (writes) {
-        verifyIndex(JSON.parse(frame.toString("utf8")), fields.source, fields.proof);
-        delete fields.source;
+      if (normalize) {
+        verifyIndex(event, fields.source, fields.proof);
+        // Keep deterministic source hashes. Generated audit IDs and verified
+        // instruction timestamps use the same aliases as the journal.
+        const key = normalize.text(event.sourceKey, "sourceKey");
+        if (key !== event.sourceKey) fields.source = Buffer.from(sha256(key), "hex");
         delete fields.proof;
       }
       hash.update(JSON.stringify(fields) + "\n");
@@ -64,14 +68,16 @@ export async function digest(root: string, normalize: Normalizer, writes = false
       }
       if (!info.isFile() || Object.hasOwn(files, label)) throw new Error("Unexpected state entry " + name);
       if (name === "activity/activity-index.sqlite") {
-        files[label] = await activityIndex(path, root, writes);
+        files[label] = await activityIndex(path, root, writes ? normalize : undefined);
       } else {
         const bytes = await readFile(path);
         const binary = name.endsWith(".sqlite") || name.endsWith(".bin") || !isUtf8(bytes);
         if (binary) files[label] = sha256(bytes);
         else {
           const text = bytes.toString("utf8");
-          files[label] = sha256(normalize.disk(proofs?.disk(name, text) ?? text));
+          const checked = proofs?.disk(name, text) ?? text;
+          const end = writes && name === "orchestration/workflow-runs.jsonl" ? checked.lastIndexOf("\n") + 1 : checked.length;
+          files[label] = sha256(normalize.disk(checked.slice(0, end)) + checked.slice(end));
         }
       }
     }

@@ -1,7 +1,10 @@
 import { readFile, readdir } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { reservation } from "./fixtures.js";
+import { validateRun } from "./proofs.js";
 import { repo } from "./process.js";
 import type { Response, Wire } from "./wire.js";
 
@@ -25,10 +28,11 @@ const request = z.object({
   method: z.string().min(1), params: z.unknown(),
   concurrency: z.number().int().min(1).max(64).default(1),
   waitForHold: z.literal(true).optional(),
+  expectEmpty: z.literal(true).optional(),
   error: z.string().min(1).optional(),
   // Scalar expectations keyed by dotted result paths, including array indexes.
   expect: z.record(z.string(), z.union([z.string(), z.boolean(), z.number(), z.null()])).optional(),
-}).strict().refine(r => !r.error || !r.expect, "Cannot expect both a result and an error");
+}).strict().refine(r => [r.error, r.expect, r.expectEmpty].filter(Boolean).length <= 1, "Conflicting expectations");
 
 const reference = /^\$result\.(\d+)\.(id|epoch)$/;
 export const scenarioSchema = z.object({
@@ -36,10 +40,10 @@ export const scenarioSchema = z.object({
   seed: z.enum(["empty", "small", "big", "archive", "mailbox", "leases", "jobs", "resident", "catalog", "reserved", "renewal"]),
   requests: z.array(request).min(1),
   crash: z.boolean().optional(),
-}).strict().superRefine(({ phase, requests, crash }, ctx) => {
+}).strict().superRefine(({ phase, seed, requests, crash }, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: "custom", message });
   for (const [i, step] of requests.entries()) {
-    if (step.waitForHold && (step.method !== "strigoi.inspect" || step.error || step.concurrency !== 1
+    if (step.waitForHold && (seed !== "reserved" || step.method !== "strigoi.inspect" || step.error || step.concurrency !== 1
       || i !== requests.length - 1 || !step.expect?.["state.hold.code"])) fail("Hold polling requires a final Strigoi inspection");
     if (!paramObject(step.params)) continue; // Negative wire cases may send any JSON.
     for (const value of Object.values(step.params)) {
@@ -88,9 +92,63 @@ export function checkResponse(step: Scenario["requests"][number], frame: Respons
   if (error === undefined ? !frame.ok : frame.ok || frame.error?.code !== error) {
     throw new Error(method + " expected " + (error ?? "success") + ", got " + JSON.stringify(frame).slice(0, 500));
   }
+  if (step.expectEmpty && !isDeepStrictEqual(frame.result, {})) throw new Error(method + " expected an empty object");
+  if (frame.ok && method === "agent.worker.wait") checkWait(step.params, field(frame.result, "wait"));
+  if (frame.ok && ["agent.workflow.create", "agent.workflow.cancel", "workflow.cancel"].includes(method)) {
+    validateRun(frame.result);
+  }
+  if (frame.ok && (method === "agent.workflow.list" || method === "workflow.list")) {
+    if (!Array.isArray(frame.result)) throw new Error("Missing workflow list");
+    frame.result.forEach(validateRun);
+  }
   for (const [path, expected] of Object.entries(expect ?? {})) {
     const actual = path ? path.split(".").reduce<unknown>(field, frame.result) : frame.result;
     if (actual !== expected) throw new Error(method + " result." + path + " expected " + expected + ", got " + actual);
+  }
+}
+
+function checkWait(params: unknown, wait: unknown) {
+  const timeout = field(params, "timeoutSeconds") ?? 300;
+  const seconds = z.int().nonnegative();
+  const parsed = z.object({ timeoutSeconds: seconds, elapsedSeconds: seconds,
+    remainingSeconds: seconds, segmentSeconds: seconds }).safeParse(wait);
+  if (!parsed.success || parsed.data.timeoutSeconds !== timeout) throw new Error("Invalid wait seconds or timeout");
+  const { elapsedSeconds: elapsed, remainingSeconds: remaining, segmentSeconds: segment } = parsed.data;
+  // Both intervals are rounded independently. At a half second they round up
+  // together. Remaining clamps to zero on overrun. Allow one second of
+  // rounding slack for the fresh ticket's 250 ms response allowance.
+  const total = elapsed + remaining;
+  if (remaining > timeout || segment > Math.min(90, timeout) || total < timeout
+    || total > timeout + 1
+    || (!field(params, "settleOnIntervention") && timeout <= 90 && segment < remaining)) {
+    throw new Error("Impossible wait budget " + JSON.stringify(wait));
+  }
+}
+
+async function inspectHold(client: Wire, step: Scenario["requests"][number], payload: unknown) {
+  const deadline = performance.now() + 5_000;
+  const timeout = () => {
+    const left = Math.ceil(deadline - performance.now());
+    if (left <= 0) throw new Error("Strigoi hold timeout");
+    return left;
+  };
+  let firstId: number | undefined;
+  for (;;) {
+    const frame = await client.request(step.method, payload, timeout());
+    timeout();
+    firstId ??= frame.id;
+    const state = field(frame.result, "state");
+    const held = field(state, "hold") !== undefined;
+    if (!frame.ok || field(frame.result, "ownership") !== "unknown" || field(frame.result, "readiness") !== "held"
+      || field(frame.result, "runtime") !== undefined || field(state, "desired") !== "enabled"
+      || field(state, "activeBinding") !== undefined || field(state, "revision") !== (held ? 3 : 2)
+      || !isDeepStrictEqual(field(state, "retainedSessionIds"), [reservation.successor.sessionId])
+      || !isDeepStrictEqual(field(state, "transition"), { ...reservation, recoveryAttempts: 0 })) {
+      throw new Error("Invalid reserved successor inspection " + JSON.stringify(frame));
+    }
+    // Wire correlates each real ID. Only the number of valid transitions may vary.
+    if (held) return { ...frame, id: firstId };
+    await sleep(Math.min(25, timeout()));
   }
 }
 
@@ -108,17 +166,9 @@ export async function send(client: Wire, spec: Scenario, recording: boolean) {
       // Keep going during comparison so the diff exposes the original missing result.
       return [key, value];
     }));
-    const group = await Promise.all(Array.from({ length: concurrency }, () => client.request(method, payload)));
-    if (step.waitForHold) {
-      // Resume schedules asynchronous reconciliation. Keep only the final observation,
-      // with the first probe's logical ID. Wire checks each actual response ID.
-      const deadline = Date.now() + 5_000, id = group[0]!.id;
-      while (group[0]!.ok && !field(field(group[0]!.result, "state"), "hold") && Date.now() < deadline) {
-        await sleep(25);
-        group[0] = { ...await client.request(method, payload), id };
-      }
-    }
-    if (recording) for (const frame of group) checkResponse(step, frame);
+    const group = step.waitForHold ? [await inspectHold(client, step, payload)]
+      : await Promise.all(Array.from({ length: concurrency }, () => client.request(method, payload)));
+    if (recording || spec.phase === 2) for (const frame of group) checkResponse(step, frame);
     responses.push(...group);
     steps.push(group.at(-1)!);
   }

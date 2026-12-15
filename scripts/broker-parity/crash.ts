@@ -66,7 +66,10 @@ async function interrupt(client: Wire, kill: () => void, step: Scenario["request
     });
     return;
   }
-  const reply = client.request(step.method, step.params).then(frame => checkResponse(step, frame));
+  const reply = client.request(step.method, step.params).then(frame => {
+    checkResponse(step, frame);
+    return frame;
+  });
   if (cut.point === "append") {
     let failure: unknown;
     void reply.catch(error => { failure = error; });
@@ -78,7 +81,9 @@ async function interrupt(client: Wire, kill: () => void, step: Scenario["request
     }
     if (failure) throw failure;
   } else {
-    await reply;
+    const frame = await reply;
+    kill();
+    return frame;
   }
   kill();
 }
@@ -87,10 +92,10 @@ export async function recover(box: Sandbox, impl: "ts" | "rust", entry: string |
   const write = spec.requests[0]!, read = spec.requests[1]!;
   const [journal] = journals[write.method as keyof typeof journals];
   const path = join(box.state, journal);
-  const before = await launch(box, impl, entry, async (client, kill) => {
+  const { before, acknowledgement } = await launch(box, impl, entry, async (client, kill) => {
     const baseline = await size(path);
-    await interrupt(client, kill, write, path, baseline, cut);
-    return baseline;
+    const reply = await interrupt(client, kill, write, path, baseline, cut);
+    return { before: baseline, acknowledgement: reply };
   });
   // converse has reaped the exact PID with SIGKILL. Preserve even the stale
   // socket for the implementation's own restart logic.
@@ -100,8 +105,20 @@ export async function recover(box: Sandbox, impl: "ts" | "rust", entry: string |
     const frame = await client.request(read.method, read.params);
     // Only an acknowledged, intact append must satisfy the normal post-write
     // assertion. For other cuts the recovered TS observation is the oracle.
-    if (cut.point === "committed") checkResponse(read, frame);
-    else if (!frame.ok) throw new Error("Recovery read failed " + JSON.stringify(frame));
+    if (cut.point === "committed") {
+      if (!acknowledgement) throw new Error("Missing committed acknowledgement");
+      checkResponse(read, frame);
+      if (write.method === "agent.workflow.create") {
+        const id = (acknowledgement.result as { id: string }).id;
+        if (!Array.isArray(frame.result) || frame.result[0]?.id !== id) {
+          throw new Error("Recovered workflow does not match acknowledged ID " + id);
+        }
+      }
+      return { journal, cut, responses: [acknowledgement, frame], pushes: client.pushes };
+    }
+    // The write may have been lost. Validate any returned rows without
+    // imposing the post-write expectations on this recovery.
+    checkResponse({ method: read.method, params: read.params, concurrency: 1 }, frame);
     return { journal, cut, responses: [frame], pushes: client.pushes };
   });
 }

@@ -2,14 +2,55 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Duplex } from "node:stream";
-import { test, expect } from "vitest";
+import { test, expect, vi } from "vitest";
 import { digest } from "./digest.js";
-import { withSeed } from "./fixtures.js";
+import { reservation, withSeed } from "./fixtures.js";
 import { Normalizer } from "./normalize.js";
 import { repo } from "./process.js";
 import { verifyIndex, WriteProofs } from "./proofs.js";
-import { scenarios, scenarioSchema, send } from "./scenario.js";
+import { checkResponse, scenarios, scenarioSchema, send } from "./scenario.js";
 import { Wire } from "./wire.js";
+
+// First entry is the success read and its required assertion. Additional
+// methods cover the read after a refusal. Pinning has no read RPC.
+const visibility: Record<string, [string, string, ...string[]]> = {
+  "activity.pin": ["activity.read", "digest-only", "activity.health"],
+  "agent.attention.arm": ["agent.notifications.read", "attention.statement.objective", "agent.notifications.peek"],
+  "agent.attention.cancel": ["agent.notifications.read", "ATTENTION_CANCELLED", "agent.notifications.peek"],
+  "agent.lease.control": ["fleet.workerCoordination", "0.leaseHealth", "agent.worker.events"],
+  "agent.notifications.configure": ["agent.notifications.read", "policy.quietMinutes", "agent.notifications.peek"],
+  "agent.notifications.notice": ["agent.notifications.peek", "notice.pending"],
+  "agent.strigoi.acknowledge": ["strigoi.inspect", "state.continuityReceipts.0.mutationId"],
+  "agent.strigoi.checkpoint": ["agent.strigoi.read", "refusal-only"],
+  "agent.strigoi.renew": ["strigoi.inspect", "refusal-only"],
+  "agent.worker.wait": ["agent.notifications.peek", "notice.pending", "agent.notifications.read"],
+  "agent.workflow.cancel": ["agent.workflow.list", "0.status"],
+  "agent.workflow.create": ["workflow.list", "0.name", "agent.workflow.list"],
+  "fleet.folderDisposition.set": ["fleet.folderDispositions", "/fixture/project.collapsed"],
+  "fleet.instruction.withdraw": ["agent.instruction.list", "2.status"],
+  "fleet.nvimLayout.set": ["fleet.nvimLayout", ""],
+  "fleet.preference.set": ["fleet.preferences", "/fixture/project.model"],
+  "fleet.reattach": ["fleet.reattach", "status", "fleet.snapshot"],
+  "fleet.visit.set": ["fleet.visit", "view"],
+  "fleet.workerHandoff": ["fleet.workerCoordination", "refusal-only"],
+  "job.acknowledgeReport": ["job.reportBacks", "0.state", "job.list"],
+  "job.report": ["job.get", "record.lifecycle.status", "job.reportBacks"],
+  "orchestrator.cavemanWorkers": ["orchestrator.cavemanWorkers", "enabled", "fleet.snapshot"],
+  "orchestrator.fableWorkers": ["agent.actor.describe", "capabilities.8", "fleet.orchestratorOwnership"],
+  "orchestrator.peerCreate": ["agent.actor.describe", "capabilities.6", "fleet.orchestratorOwnership"],
+  "orchestrator.reset": ["agent.actor.describe", "bound", "fleet.orchestratorOwnership"],
+  "session.delete": ["session.snapshot", "SESSION_NOT_FOUND", "session.list", "thread.list"],
+  "session.project.set": ["session.list", "2.projectRoot", "thread.list"],
+  "session.rename": ["session.list", "2.name", "thread.list"],
+  "session.reorder": ["session.list", "3.displayOrder", "thread.list"],
+  "session.togglePin": ["session.list", "2.pinned", "thread.list"],
+  "strigoi.disable": ["strigoi.inspect", "state.desired"],
+  "strigoi.renew": ["strigoi.inspect", "state.revision"],
+  "strigoi.resume": ["strigoi.inspect", "state.hold.code"],
+  "strigoi.suspend": ["strigoi.inspect", "state.desired"],
+  "worker.event.submit": ["agent.worker.events", "events.1.eventId"],
+  "workflow.cancel": ["workflow.list", "0.cancelledReason", "agent.workflow.list"],
+};
 
 test("phase 2 covers the complete inventory, including refusals and subsequent phase 1 reads", async () => {
   const { methods } = JSON.parse(await readFile(join(repo, "docs/architecture/rust-port/methods.json"), "utf8")) as {
@@ -23,7 +64,9 @@ test("phase 2 covers the complete inventory, including refusals and subsequent p
       const { method, error } = step;
       expect([1, 2], method).toContain(phases.get(method));
       if (phases.get(method) !== 2) continue;
-      const reads = spec.requests.slice(i + 1).some(r => phases.get(r.method) === 1 && !r.error);
+      const [read, assertion, ...others] = visibility[method]!;
+      const later = spec.requests.slice(i + 1);
+      const reads = later.some(r => phases.get(r.method) === 1 && !r.error && [read, ...others].includes(r.method));
       expect(reads, name + " " + method).toBe(true);
       if (error) { refusals.add(method); continue; }
       const params = step.params as Record<string, unknown>;
@@ -35,6 +78,11 @@ test("phase 2 covers the complete inventory, including refusals and subsequent p
       if (method === "job.report" && step.expect?.status !== "settled") continue;
       if (method === "fleet.reattach" && step.expect?.status !== "stale") continue;
       if (method === "fleet.instruction.withdraw" && step.expect?.outcome !== "CANCELLED") continue;
+      const observation = later.find(r => r.method === read);
+      expect(observation, method).toBeDefined();
+      if (assertion === "digest-only") expect(method).toBe("activity.pin");
+      else if (observation?.error) expect(observation.error).toBe(assertion);
+      else expect(Object.hasOwn(observation?.expect ?? {}, assertion), method).toBe(true);
       successes.add(method);
     }
   }
@@ -45,6 +93,21 @@ test("phase 2 covers the complete inventory, including refusals and subsequent p
   expect(writes.filter(m => !successes.has(m))).toEqual([
     "agent.strigoi.checkpoint", "agent.strigoi.renew", "fleet.workerHandoff",
   ]);
+});
+
+test("a second valid notice is suppressed before acknowledgment while all four items remain pending", async () => {
+  const { spec } = (await scenarios(2, "p2-notice"))[0]!;
+  const [first, repeat, peek] = spec.requests;
+  expect(first).toMatchObject({ method: "agent.notifications.notice", expect: { "notice.pending": 4 } });
+  expect(repeat).toMatchObject({ method: first!.method, params: first!.params, expectEmpty: true });
+  expect(peek).toMatchObject({ method: "agent.notifications.peek", params: first!.params, expect: { "notice.pending": 4 } });
+  expect(spec.requests.findIndex(s => s.method === "agent.notifications.read" &&
+    Object.hasOwn(s.params as object, "acknowledgeThrough"))).toBeGreaterThan(2);
+  const frame = { type: "response" as const, id: 2, ok: true };
+  checkResponse(repeat!, { ...frame, result: {} });
+  for (const result of [{ notice: { pending: 4 } }, [], null, undefined]) {
+    expect(() => checkResponse(repeat!, { ...frame, result })).toThrow("empty object");
+  }
 });
 
 test("scenario validation rejects ambiguous references and preserves malformed RPC inputs", () => {
@@ -59,6 +122,13 @@ test("scenario validation rejects ambiguous references and preserves malformed R
   expect(check([{ ...first, params: null, error: "INVALID_REQUEST" }]).data?.requests[0]?.params).toBeNull();
 });
 
+function inspection(held: boolean) {
+  const state = { transition: { ...reservation, recoveryAttempts: 0 }, desired: "enabled",
+    retainedSessionIds: [reservation.successor.sessionId], revision: held ? 3 : 2,
+    ...held ? { hold: { code: "launch-ownership-unresolved" } } : {} };
+  return { state, ownership: "unknown", readiness: "held" };
+}
+
 test("hold polling records the final inspection once and keeps real wire correlation", async () => {
   const { spec } = (await scenarios(2, "p2-resume"))[0]!;
   const final = spec.requests[1]!;
@@ -67,8 +137,7 @@ test("hold polling records the final inspection once and keeps real wire correla
   const io = new Duplex({ read() {}, write(chunk, _, done) {
     const { id } = JSON.parse(String(chunk));
     ids.push(id);
-    const state = id === 1 ? {} : { hold: { code: "launch-ownership-unresolved" } };
-    this.push(JSON.stringify({ type: "response", id, ok: true, result: { state } }) + "\n");
+    this.push(JSON.stringify({ type: "response", id, ok: true, result: inspection(id > 1) }) + "\n");
     done();
   } });
   const wire = new Wire(io);
@@ -77,6 +146,38 @@ test("hold polling records the final inspection once and keeps real wire correla
     expect(ids).toEqual([1, 2]);
     expect(responses.map(r => r.id)).toEqual([1]);
   } finally { wire.close(); }
+});
+
+test("a later hold cannot hide an invalid reservation, ownership or readiness", async () => {
+  const { spec } = (await scenarios(2, "p2-resume"))[0]!;
+  const initial = inspection(false);
+  for (const change of [{ state: {} }, { ownership: "owned" }, { readiness: "ready" },
+    { state: { ...initial.state, transition: { ...initial.state.transition, successor: undefined } } }]) {
+    const request = vi.fn().mockResolvedValueOnce({ id: 1, ok: true, result: { ...initial, ...change } })
+      .mockResolvedValueOnce({ id: 2, ok: true, result: inspection(true) });
+    await expect(send({ request } as unknown as Wire, { ...spec, requests: spec.requests.slice(1) }, false))
+      .rejects.toThrow("reserved successor");
+    expect(request).toHaveBeenCalledTimes(1);
+  }
+});
+
+test("the first hold request and every retry share a five second deadline", async () => {
+  const { spec } = (await scenarios(2, "p2-resume"))[0]!;
+  let now = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    for (const firstDelay of [5_001, 4_900]) {
+      const request = vi.fn(async () => {
+        const id = request.mock.calls.length;
+        now += id === 1 ? firstDelay : 101;
+        return { id, ok: true, result: inspection(firstDelay > 5_000 || id > 1) };
+      });
+      await expect(send({ request } as unknown as Wire, { ...spec, requests: spec.requests.slice(1) }, true))
+        .rejects.toThrow("hold timeout");
+      expect(request).toHaveBeenNthCalledWith(1, "strigoi.inspect", {}, 5_000);
+      if (firstDelay < 5_000) expect(request).toHaveBeenNthCalledWith(2, "strigoi.inspect", {}, 100);
+    }
+  } finally { clock.mockRestore(); }
 });
 
 test("capture resolves the actual epoch and run ID and rejects an unexpected domain outcome", async () => {
