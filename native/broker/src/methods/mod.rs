@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod agents;
 pub mod control;
+pub mod leases;
 pub mod orchestrators;
 pub mod sessions;
 

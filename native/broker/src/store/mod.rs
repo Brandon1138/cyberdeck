@@ -138,6 +138,7 @@ mod ledger;
 pub use instructions::{InstructionStore, InstructionTargetIndex, indexed_instruction_receipt};
 pub use ledger::{WorkerLedgerStore, merge_worker_ledgers};
 pub mod coordination;
+pub mod coordination_write;
 pub use coordination::{LeaseStore, WorkerCoordinationState, WorkerCoordinationStore};
 pub mod notifications;
 pub use notifications::OrchestratorNotificationStore;

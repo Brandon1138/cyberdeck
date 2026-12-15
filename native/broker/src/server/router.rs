@@ -105,6 +105,10 @@ impl MethodRegistry {
             crate::methods::control::register(&mut registry, ctx.clone());
         }
         crate::methods::agents::register(&mut registry, ctx);
+        if writable {
+            // Replaces agent.worker.events with the ACK-capable handler.
+            crate::methods::leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
+        }
         Ok(registry)
     }
 
