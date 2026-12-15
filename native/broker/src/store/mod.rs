@@ -4,11 +4,16 @@ use serde_json::Value;
 use std::path::Path;
 use thiserror::Error;
 
+pub mod artifacts;
+pub mod budgets;
+pub mod control_leases;
 pub mod files;
+pub mod jobs;
 pub mod journal;
 pub mod lines;
 mod replay;
 mod wire;
+pub mod workflows;
 pub use journal::{FullReplay, Journal, JournalFold, JournalSnapshot, ValidatedJournal};
 pub use lines::{JsonlOffsetReader, complete_jsonl_lines};
 
