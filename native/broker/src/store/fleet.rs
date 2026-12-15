@@ -1,6 +1,7 @@
 use super::{
     JournalFold, Result, StoreError, ValidatedJournal, number, replay, require, string, wire,
 };
+use crate::jsjson;
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -52,7 +53,7 @@ impl FleetPreferences {
                 _ => {}
             }
         }
-        let row = wire::parse("fleet", &row)?;
+        let row = parse_fleet(&row)?;
         match string(&row, "recordType")? {
             "fleet.project" => {
                 self.projects
@@ -175,15 +176,23 @@ impl FleetPreferenceStore {
     }
 }
 
-pub struct FleetDetachStore(std::path::PathBuf);
+pub struct FleetDetachStore {
+    path: std::path::PathBuf,
+    // TS chains detach writes on success only, unlike ValidatedJournal.
+    // Once an append fails, a subsequent call must surface that failure.
+    tail: parking_lot::Mutex<Option<std::io::Error>>,
+}
 impl FleetDetachStore {
     pub fn new(state: &Path) -> Self {
-        Self(state.join("ui/fleet-detaches.jsonl"))
+        Self {
+            path: state.join("ui/fleet-detaches.jsonl"),
+            tail: Default::default(),
+        }
     }
     pub fn load(&self) -> Result<IndexMap<String, String>> {
         let mut latest = IndexMap::new();
-        replay(&self.0, true, |raw| {
-            let row = wire::parse("detach", &raw)?;
+        replay(&self.path, true, |raw| {
+            let row = parse_detach(&raw)?;
             let who = string(&row, "identity")?;
             let id = string(&row, "sessionId")?;
             if row["recordType"] == "fleet.detach" {
@@ -204,10 +213,166 @@ impl FleetDetachStore {
     }
     pub fn latest_session_id(&self, identity: &str) -> Result<Option<String>> {
         let key = wire::trim(identity);
-        require((1..=200).contains(&crate::jsjson::utf16_len(key)))?;
+        require((1..=200).contains(&codepoints(key)))?;
         Ok(self.load()?.shift_remove(key))
     }
     pub fn append(&self, entry: &Value) -> Result<()> {
-        super::append_synced(&self.0, &wire::parse("detach", entry)?)
+        let row = parse_detach(entry)?;
+        let mut tail = self.tail.lock();
+        if let Some(e) = tail.as_ref() {
+            return Err(copy_error(e).into());
+        }
+        let result = super::append_synced(&self.path, &row);
+        if let Err(StoreError::Io(e)) = &result {
+            *tail = Some(copy_error(e))
+        }
+        result
     }
+}
+
+fn envelope(kind: &str) -> Value {
+    json!({"recordType":kind,"eventId":uuid::Uuid::new_v4().to_string(),
+        "persistedAt":super::sessions::timestamp()})
+}
+
+impl FleetPreferenceStore {
+    fn append(&mut self, row: Value) -> Result<()> {
+        // TS appends without a repair token or implicit read, even when
+        // earlier preferences are malformed. Only replay interprets aliases.
+        self.0.append(&parse_fleet(&row)?, None)
+    }
+    pub fn set(&mut self, cwd: &str, profile: &Value) -> Result<()> {
+        let mut row = envelope("fleet.launch-profile");
+        row["cwd"] = cwd.into();
+        row["profile"] = profile.clone();
+        self.append(row)
+    }
+    pub fn set_folder_disposition(&mut self, key: &str, disposition: &Value) -> Result<()> {
+        let mut row = envelope("fleet.folder-collapse");
+        row["key"] = key.into();
+        row["disposition"] = disposition.clone();
+        self.append(row)
+    }
+    pub fn set_nvim_layout(&mut self, enabled: bool) -> Result<()> {
+        let mut row = envelope("fleet.nvim-layout");
+        row["key"] = "/@nvim-layout".into();
+        row["enabled"] = enabled.into();
+        self.append(row)
+    }
+    pub fn set_visit_preferences(&mut self, preferences: &Value) -> Result<()> {
+        let mut row = envelope("fleet.visit");
+        row["preferences"] = preferences.clone();
+        if row["preferences"]["view"] == "workers" {
+            row["preferences"]["view"] = "live".into();
+        }
+        self.append(row)
+    }
+    pub fn set_project(&mut self, root: &str, registered: bool) -> Result<()> {
+        let mut row = envelope("fleet.project");
+        row["root"] = root.into();
+        row["registered"] = registered.into();
+        self.append(row)
+    }
+    pub fn complete_project_migration(&mut self) -> Result<()> {
+        let mut row = envelope("fleet.project-migration");
+        row["key"] = "/@project-migration".into();
+        self.append(row)
+    }
+}
+
+impl FleetDetachStore {
+    fn write_target(&self, kind: &str, identity: &str, id: &str) -> Result<()> {
+        let mut row = envelope(kind);
+        row["identity"] = identity.into();
+        row["sessionId"] = id.into();
+        self.append(&row)
+    }
+    pub fn record(&self, identity: &str, id: &str) -> Result<()> {
+        self.write_target("fleet.detach", identity, id)
+    }
+    pub fn clear(&self, identity: &str, observed_id: &str) -> Result<()> {
+        self.write_target("fleet.detach.clear", identity, observed_id)
+    }
+}
+
+fn copy_error(e: &std::io::Error) -> std::io::Error {
+    e.raw_os_error()
+        .map(std::io::Error::from_raw_os_error)
+        .unwrap_or_else(|| std::io::Error::new(e.kind(), e.to_string()))
+}
+
+fn codepoints(s: &str) -> usize {
+    char::decode_utf16(jsjson::utf16_units(s)).count()
+}
+
+// Zod 4 counts code points, whereas the shared schema reader currently
+// counts UTF-16 units. Check these bounds separately only when the ordinary
+// parse fails. Keep using the reader for object shape, order and all other
+// fields. Restore the original text at the same position after validation.
+fn parse_detach(row: &Value) -> Result<Value> {
+    let parsed = wire::parse("detach", row);
+    if parsed.is_ok() {
+        return parsed;
+    }
+    let identity = wire::trim(string(row, "identity")?);
+    require(jsjson::utf16_len(identity) > 200 && codepoints(identity) <= 200)?;
+    let mut bounded = jsjson::Document(jsjson::clone_value(row));
+    bounded["identity"] = "x".into();
+    let mut parsed = wire::parse("detach", &bounded)?;
+    parsed["identity"] = identity.into();
+    Ok(parsed)
+}
+
+fn parse_fleet(row: &Value) -> Result<Value> {
+    let parsed = wire::parse("fleet", row);
+    if parsed.is_ok() || row["recordType"] != "fleet.visit" {
+        return parsed;
+    }
+    let mut bounded = jsjson::Document(jsjson::clone_value(row));
+    let mut checked = vec![];
+    for (group, key, max) in [
+        ("replies", "seen", 600),
+        ("replies", "latest", 600),
+        ("lifecycle", "occurredAt", 64),
+    ] {
+        let Some(items) = bounded
+            .get_mut("preferences")
+            .and_then(|v| v.get_mut(group))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        for (id, item) in items {
+            if id == "__proto__" {
+                continue;
+            }
+            let field = if group == "lifecycle" {
+                item.get_mut("notice").and_then(|v| v.get_mut(key))
+            } else {
+                item.get_mut(key)
+            };
+            if let Some(field) = field
+                && let Some(s) = field.as_str()
+                && jsjson::utf16_len(s) > max
+            {
+                require(codepoints(s) <= max)?;
+                checked.push((
+                    group,
+                    id.clone(),
+                    key,
+                    std::mem::replace(field, Value::from("")),
+                ));
+            }
+        }
+    }
+    let mut result = wire::parse("fleet", &bounded)?;
+    for (group, id, key, original) in checked {
+        let item = &mut result["preferences"][group][&id];
+        if group == "lifecycle" {
+            item["notice"][key] = original
+        } else {
+            item[key] = original
+        }
+    }
+    Ok(result)
 }

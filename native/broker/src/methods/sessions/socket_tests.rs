@@ -84,3 +84,41 @@ async fn socket_subscription_pushes_and_retained_base_are_connection_local() {
         .unwrap();
     assert!(!socket.exists());
 }
+
+#[tokio::test]
+async fn socket_successful_fleet_write_invalidates_the_other_connection() {
+    let dir = tempfile::Builder::new()
+        .prefix("cd-p2")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = dir.path().join("broker.sock");
+    let mut registry = MethodRegistry::broker(None, || 0);
+    register(
+        &mut registry,
+        Arc::new(ReadContext {
+            state_dir: dir.path().join("state"),
+        }),
+    );
+    let mut server = BrokerServer::bind(&socket, registry).await.unwrap();
+    let task = tokio::spawn(async move {
+        let reason = server.serve_until(std::future::pending()).await.unwrap();
+        assert_eq!(reason, ShutdownReason::Request);
+        server.close().await.unwrap();
+    });
+    let mut a = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    let mut b = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    rpc(&mut a, "fleet.subscribe", json!({})).await;
+    assert_eq!(rpc(&mut a, "fleet.nvimLayout", json!({})).await, true);
+    assert_eq!(
+        rpc(&mut b, "fleet.nvimLayout.set", json!({"enabled":false})).await,
+        json!({"saved":true})
+    );
+    assert_eq!(read(&mut a).await, json!(ServerFrame::FleetInvalidated));
+    assert_eq!(rpc(&mut a, "fleet.nvimLayout", json!({})).await, false);
+    rpc(&mut b, "broker.shutdown", json!({})).await;
+    drop((a, b));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}

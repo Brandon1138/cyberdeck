@@ -177,3 +177,27 @@ pub(super) fn truth(r: &Value, ledger: &Value, scout_completed: bool) -> Value {
     result["detail"] = detail.into();
     result
 }
+
+// Startup writes run before Shared and the immutable projections are opened.
+// Keep the selection and safety checks common with shadow recovery.
+impl super::Sessions {
+    pub(crate) fn retention_candidates(
+        records: &[Value],
+        policy: &Value,
+        now: i64,
+    ) -> Result<HashSet<String>> {
+        expired(records, policy, now)
+    }
+    pub(crate) fn retention_pins(root: &std::path::Path) -> Result<indexmap::IndexSet<String>> {
+        let mut bindings = crate::store::OrchestratorStore::new(root);
+        let mut protected = bindings.retention_pins()?;
+        super::pins::extend(root, &bindings.resident_state()?, &mut protected)?;
+        Ok(protected)
+    }
+    pub(crate) fn recover_retained(record: &mut Value, now: &str) -> bool {
+        let keys = ["executionState", "attentionState", "exitCode"];
+        let before = keys.map(|key| record[key].clone());
+        recover(record, now);
+        before != keys.map(|key| record[key].clone())
+    }
+}

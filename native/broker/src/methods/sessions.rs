@@ -1,15 +1,25 @@
-//! Phase 1 handlers. R1 owns broker.status and obtains the live count from
+//! Session and Fleet handlers. R1 owns broker.status and obtains the live count from
 //! the same recovered registry that serves session.list.
 mod params;
+mod retirement;
+mod write;
+mod write_params;
+pub use retirement::{compact_catalog_on_startup, recover_catalog_on_startup};
+pub use write::WRITE_METHODS;
+use write::Writers;
 #[cfg(test)]
 mod socket_tests;
 mod subscriptions;
 
 use crate::methods::RequestParams;
-use crate::projection::{context::ReadContext, sessions::Sessions, shared::Shared};
+use crate::projection::{
+    context::ReadContext,
+    sessions::Sessions,
+    shared::{Cache, Shared},
+};
 use crate::protocol::{MethodResult, RpcError};
 use crate::server::{Connection, MethodRegistry};
-use crate::store::StoreError;
+use crate::store::{SessionStore, StoreError};
 use params::Schema;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -19,16 +29,45 @@ use tokio::sync::OnceCell;
 
 /// Startup already recovered sessions for broker.status under the broker lock.
 pub(crate) fn register_loaded(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
+    let catalog = SessionStore::new(&sessions.shared.ctx.state_dir);
+    register_loaded_with_catalog(registry, sessions, catalog);
+}
+
+/// P2-MERGE(p2-startup): keep the same exclusive writer through startup
+/// recovery and dispatch so space backoff and sync proofs survive registration.
+pub fn register_loaded_with_catalog(
+    registry: &mut MethodRegistry,
+    sessions: Arc<Sessions>,
+    catalog: SessionStore,
+) {
+    assert_eq!(
+        catalog.state_dir(),
+        sessions.shared.ctx.state_dir,
+        "mixed catalog roots"
+    );
     install(
         registry,
         sessions.shared.clone(),
         OnceCell::new_with(Some(sessions)),
+        Some(catalog),
     );
 }
 
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
     let stores = registry.reads(ctx);
-    install(registry, stores, OnceCell::new());
+    let catalog = SessionStore::new(&stores.ctx.state_dir);
+    install(registry, stores, OnceCell::new(), Some(catalog));
+}
+
+/// P2-MERGE(p2-startup): use this registration instead of register_loaded
+/// in explicit shadow mode. Even a stale reattach remains read-only.
+pub fn register_loaded_shadow(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
+    install(
+        registry,
+        sessions.shared.clone(),
+        OnceCell::new_with(Some(sessions)),
+        None,
+    );
 }
 
 async fn blocking<T: Send + 'static>(
@@ -39,16 +78,29 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| RpcError::new("INTERNAL_ERROR", "Request failed"))?
 }
 
-fn install(registry: &mut MethodRegistry, stores: Arc<Shared>, initial: OnceCell<Arc<Sessions>>) {
+fn install(
+    registry: &mut MethodRegistry,
+    stores: Arc<Shared>,
+    initial: OnceCell<Arc<Sessions>>,
+    catalog: Option<SessionStore>,
+) {
     let shared = Arc::new(initial);
     let clients = Clients::default();
-    for &method in METHODS {
+    let writers = catalog.map(|s| Arc::new(Writers::new(s)));
+    let additional = if writers.is_some() {
+        WRITE_METHODS
+    } else {
+        &[]
+    };
+    for &method in METHODS.iter().chain(additional) {
+        let writers = writers.clone();
         let shared = shared.clone();
         let clients = clients.clone();
         let stores = stores.clone();
         registry.register(
             method,
             move |connection: Connection, params: Box<serde_json::value::RawValue>| {
+                let writers = writers.clone();
                 let shared = shared.clone();
                 let clients = clients.clone();
                 let stores = stores.clone();
@@ -67,17 +119,24 @@ fn install(registry: &mut MethodRegistry, stores: Arc<Shared>, initial: OnceCell
                         "fleet.snapshot" | "fleet.subscribe" | "fleet.unsubscribe"
                     ) || method.starts_with("local.worker.v1.")
                     {
-                        clients.model(sessions.clone(), connection)
+                        clients.model(sessions.clone(), connection, writers)
                     } else {
-                        Model::new(sessions.clone())
+                        Model {
+                            writers,
+                            ..Model::new(sessions.clone())
+                        }
                     };
                     // A cancelled connection may abandon this blocking task.
                     // Keep the result guarded until the join actually succeeds.
-                    blocking(move || {
+                    let result = blocking(move || {
                         handle(&model, method, params.as_ref()).map(crate::jsjson::Document)
                     })
                     .await
-                    .map(crate::jsjson::Document::into_value)
+                    .map(crate::jsjson::Document::into_value);
+                    if result.is_ok() && WRITE_METHODS.contains(&method) {
+                        clients.invalidate();
+                    }
+                    result
                 }
             },
         );
@@ -89,13 +148,34 @@ fn install(registry: &mut MethodRegistry, stores: Arc<Shared>, initial: OnceCell
 pub struct Model {
     sessions: Arc<Sessions>,
     client: Arc<Client>,
+    writers: Option<Arc<Writers>>,
 }
 impl Model {
+    /// Explicit read-only shadow for Phase 1 direct callers.
     pub fn new(sessions: Arc<Sessions>) -> Self {
         Self {
             sessions,
             client: Arc::default(),
+            writers: None,
         }
+    }
+
+    /// Direct writable dispatcher. Clone this model to share its writer queues.
+    pub fn writable(sessions: Arc<Sessions>) -> Self {
+        let writers = Some(Arc::new(Writers::new(SessionStore::new(
+            &sessions.shared.ctx.state_dir,
+        ))));
+        Self {
+            writers,
+            ..Self::new(sessions)
+        }
+    }
+    fn current(&self) -> Result<Self, RpcError> {
+        let mut current = self.clone();
+        if let Some(writers) = &self.writers {
+            current.sessions = writers.current(&self.sessions)?;
+        }
+        Ok(current)
     }
 
     fn session(&self, id: &str) -> Result<&Value, RpcError> {
@@ -111,9 +191,9 @@ fn store_error(error: StoreError) -> RpcError {
             .raw_os_error()
             .map(|n| format!("{:?}", nix::errno::Errno::from_raw(n)))
             .unwrap_or_else(|| "INTERNAL_ERROR".into()),
-        StoreError::Invalid("ACTIVITY_SESSION_CAPTURE_UNAVAILABLE") | StoreError::Record { .. } => {
-            "INTERNAL_ERROR".into()
-        }
+        StoreError::Changed(_)
+        | StoreError::Invalid("ACTIVITY_SESSION_CAPTURE_UNAVAILABLE")
+        | StoreError::Record { .. } => "INTERNAL_ERROR".into(),
         _ => error.code().into(),
     };
     RpcError::new(code, error.to_string())
@@ -123,6 +203,11 @@ macro_rules! routes {
     ($($name:literal => $handler:ident),+ $(,)?)=>{
         pub const METHODS:&[&str]=&[$($name),+];
         pub fn handle<RawValue:RequestParams+?Sized>(model:&Model,method:&str,params:&RawValue)->MethodResult {
+            if let Some(writers)=&model.writers && (WRITE_METHODS.contains(&method) || method=="fleet.reattach") {
+                return writers.dispatch(model,method,params);
+            }
+            let current = model.current()?;
+            let model=&current;
             match method {
                 $($name=>$handler(model,params),)+
                 _=>Err(RpcError::new("METHOD_NOT_FOUND",format!("Unknown method {method}"))),
