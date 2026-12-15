@@ -61,6 +61,8 @@ where
 pub struct MethodRegistry {
     reads: Option<Arc<Shared>>,
     methods: HashMap<&'static str, Box<dyn Method>>,
+    /// Writable mode only: the notification feed the lifecycle starts and stops.
+    pub(crate) feed: Option<Arc<crate::methods::notify::Feed>>,
 }
 
 impl MethodRegistry {
@@ -108,7 +110,14 @@ impl MethodRegistry {
         if writable {
             crate::methods::control::register(&mut registry, ctx.clone());
         }
-        crate::methods::agents::register(&mut registry, ctx);
+        if writable {
+            registry.feed = Some(crate::methods::agents::register_with_feed(
+                &mut registry,
+                ctx,
+            ));
+        } else {
+            crate::methods::agents::register_shadow(&mut registry, ctx);
+        }
         if writable {
             // Replaces agent.worker.events with the ACK-capable handler.
             crate::methods::leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
@@ -125,6 +134,7 @@ impl MethodRegistry {
         let mut registry = Self {
             methods: HashMap::new(),
             reads: None,
+            feed: None,
         };
         registry.register("broker.status", move |_, _| {
             let count = active_workers();

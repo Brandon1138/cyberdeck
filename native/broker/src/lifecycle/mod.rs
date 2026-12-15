@@ -110,9 +110,18 @@ impl Startup {
         // registry + coordination + credential custody before attention recovery.
         // P2-MERGE(p2-notify): create attention from inbox, bindings and transcripts.
         // P2-MERGE(p2-strigoi): compose production Strigoi before queue.start().
-        // P2-MERGE(p2-notify): start instruction queue, recover launch receipts,
-        // start feed and publish orchestrators/<id>/notice.json, start budgets,
-        // then recover pending instructions with the completion ledgers.
+        // p2-notify (main.ts:367-375): recover launch receipts, start the feed
+        // (producer catch-up, attention reconciliation, scheduling, notice.json),
+        // then recover pending instructions.
+        // P2-MERGE(p2-jobs): worker budgets start between feed.start and pending recovery.
+        if let Some(feed) = methods.feed.clone() {
+            let rpc = |e: crate::protocol::RpcError| std::io::Error::other(e.message);
+            feed.recover_launch_instructions().map_err(rpc)?;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                feed.start(handle).map_err(rpc)?;
+            }
+            feed.recover_pending_instructions().map_err(rpc)?;
+        }
         runtime(RuntimeStep::AttachBindings);
         // P2-MERGE(p2-jobs): start control plane recovery and reconciliation
         // before opening admission and binding the socket.
@@ -156,6 +165,7 @@ impl Startup {
         } = self;
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
+        let feed = methods.feed.clone();
         let mut server = BrokerServer::bind(&paths.broker_socket_path, methods).await?;
         let result = async {
             started(&paths, lock.is_some())?;
@@ -167,6 +177,10 @@ impl Startup {
                     }
                 })
                 .await?;
+            // Feed timers stop before the stop event and lock release (main.ts order).
+            if let Some(feed) = &feed {
+                feed.stop().map_err(|e| std::io::Error::other(e.message))?;
+            }
             shutdown(&paths, lock.is_some(), reason, offline)
         }
         .await;

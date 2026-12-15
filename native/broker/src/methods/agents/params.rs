@@ -17,7 +17,18 @@ static SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
         .expect("B2 methods")
         .iter()
         .filter(|e| {
-            e["phase"] == 1
+            matches!(
+                e["name"].as_str(),
+                Some(
+                    "agent.thread.enqueue"
+                        | "agent.notifications.configure"
+                        | "agent.notifications.notice"
+                        | "agent.attention.arm"
+                        | "agent.attention.cancel"
+                        | "agent.worker.wait"
+                        | "fleet.instruction.withdraw"
+                )
+            ) || e["phase"] == 1
                 && ["agent.", "job.", "strigoi."]
                     .iter()
                     .any(|prefix| e["name"].as_str().is_some_and(|s| s.starts_with(prefix)))
@@ -32,6 +43,25 @@ static SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
 });
 
 pub(super) fn parse(method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
+    let result = parse_writable(method, raw)?;
+    if [
+        "attentionEpoch",
+        "attentionReceiptId",
+        "acknowledgeThrough",
+        "acknowledgeHandoffIds",
+    ]
+    .iter()
+    .any(|key| result.get(key).is_some())
+    {
+        return Err(RpcError::new(
+            "METHOD_NOT_FOUND",
+            format!("{method} acknowledgement is not implemented in rust broker"),
+        ));
+    }
+    Ok(result)
+}
+
+pub(crate) fn parse_writable(method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
     let Some(schema) = SCHEMAS.get(method).filter(|s| s["type"] == "object") else {
         return Ok(Value::Null);
     };
@@ -51,12 +81,6 @@ pub(super) fn parse(method: &str, raw: &(impl RequestParams + ?Sized)) -> Method
     }
     if !issues.is_empty() {
         return Err(crate::methods::invalid(&issues));
-    }
-    if epoch || receipt || ack || result.get("acknowledgeHandoffIds").is_some() {
-        return Err(RpcError::new(
-            "METHOD_NOT_FOUND",
-            format!("{method} acknowledgement is not implemented in rust broker"),
-        ));
     }
     Ok(result)
 }
@@ -135,6 +159,7 @@ fn validate(
             return out;
         }
         Value::Array(items) => {
+            let start = issues.len();
             let mut checked = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 path.push(json!(i));
@@ -142,9 +167,31 @@ fn validate(
                 path.pop();
             }
             bounds(schema, items.len() as i64, "array", path, issues);
+            if schema["x-refinement"] == true
+                && path.as_slice() == [json!("targets")]
+                && !issues[start..].iter().any(|issue| {
+                    matches!(
+                        issue["code"].as_str(),
+                        Some("invalid_type" | "unrecognized_keys" | "invalid_value")
+                    )
+                })
+            {
+                let mut seen = std::collections::HashSet::new();
+                if checked
+                    .iter()
+                    .any(|v| !seen.insert(v["sessionId"].as_str()))
+                {
+                    issues.push(json!({"code":"custom","path":path,"message":"Each worker may appear only once in a wait"}));
+                }
+            }
             return Value::Array(checked);
         }
         Value::String(s) => {
+            let s = if schema["x-normalize"] == "trim" {
+                s.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}')
+            } else {
+                s
+            };
             if let Some(pattern) = schema["pattern"].as_str() {
                 if schema["format"] == "uuid" {
                     let valid = s.len() == 36
@@ -157,16 +204,29 @@ fn validate(
                     if !valid {
                         issues.push(json!({"origin":"string","code":"invalid_format","format":"uuid","pattern":format!("/{pattern}/"),"path":path,"message":"Invalid UUID"}))
                     }
+                } else if schema["format"] == "date-time" {
+                    if !crate::store::attention::timestamp(s) {
+                        issues.push(json!({"origin":"string","code":"invalid_format","format":"datetime","pattern":format!("/{pattern}/"),"path":path,"message":"Invalid ISO datetime"}));
+                    }
+                } else if schema["format"] == "starts_with" {
+                    if !s.starts_with('/') {
+                        issues.push(json!({"origin":"string","code":"invalid_format","format":"starts_with","prefix":"/","path":path,"message":"Invalid string: must start with \"/\""}));
+                    }
                 } else if s.len() != 64
                     || !s
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
-                    let regex = format!("/{pattern}/u");
+                    let regex = if path.last().is_some_and(|v| v == "sha256") {
+                        format!("/{pattern}/")
+                    } else {
+                        format!("/{pattern}/u")
+                    };
                     issues.push(json!({"origin":"string","code":"invalid_format","format":"regex","pattern":regex,"path":path,"message":format!("Invalid string: must match pattern {regex}")}));
                 }
             }
             bounds(schema, jsjson::utf16_len(s) as i64, "string", path, issues);
+            return json!(s);
         }
         Value::Number(n) => {
             let n = n.as_f64().unwrap_or_default();

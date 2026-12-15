@@ -136,6 +136,17 @@ impl InstructionStore {
             InstructionFold,
         ))
     }
+    /// Called under the canonical writer. Preserve the TS ValidatedJournal
+    /// append contract (no implicit tail repair or extra SQLite lock).
+    pub(crate) fn put(&mut self, input: &Value) -> Result<Value> {
+        let row = wire::parse("instruction", input)?;
+        let prior = self.get(string(&row, "id")?)?;
+        validate(prior.as_ref(), &row)?;
+        // P2-MERGE(p2-strigoi): guard all original/continuation session references
+        // around append and capture the parsed instruction after journal sync.
+        self.0.append(&row, None)?;
+        Ok(row)
+    }
     pub fn list(&mut self, session: Option<&str>) -> Result<Vec<Value>> {
         self.0.read_selected(|m| match session {
             None => m.latest.values().cloned().collect(),

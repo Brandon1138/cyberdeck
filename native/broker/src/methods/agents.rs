@@ -1,5 +1,5 @@
-//! R3b read-only requests. Parsing and projection run off the socket reactor.
-mod params;
+//! Agent method routing. Parsing and projection run off the socket reactor.
+pub(super) mod params;
 
 use crate::methods::RequestParams;
 use crate::projection::{agents::Agents, context::ReadContext};
@@ -17,18 +17,41 @@ macro_rules! methods {
         )+
 
         pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
+            register_with_feed(registry, ctx);
+        }
+
+        pub fn register_shadow(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
             let model = Arc::new(Agents::new(registry.reads(ctx)));
+            register_reads(registry, model, true);
+        }
+
+        // P2-MERGE(p2-startup): retain this same Arc for recovery and coordination callbacks.
+        pub fn register_with_feed(
+            registry: &mut MethodRegistry,
+            ctx: Arc<ReadContext>,
+        ) -> Arc<super::notify::Feed> {
+            let reads = registry.reads(ctx);
+            let model = Arc::new(Agents::new(reads.clone()));
+            let feed = super::notify::register(registry, reads, model.clone());
+            register_reads(registry, model, false);
+            feed
+        }
+
+        fn register_reads(registry: &mut MethodRegistry, model: Arc<Agents>, shadow: bool) {
+            let handled_by_feed = ["agent.notifications.read", "agent.notifications.peek", "agent.instruction.list"];
             $(
-                let shared = model.clone();
-                registry.register($name, move |_, params: Box<serde_json::value::RawValue>| {
-                    let model = shared.clone();
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            $handler(&model, params.as_ref()).map(crate::jsjson::Document)
-                        }).await.map_err(|e| RpcError::new("INTERNAL_ERROR",e.to_string()))?
-                            .map(crate::jsjson::Document::into_value)
-                    }
-                });
+                if shadow || !handled_by_feed.contains(&$name) {
+                    let shared = model.clone();
+                    registry.register($name, move |_, params: Box<serde_json::value::RawValue>| {
+                        let model = shared.clone();
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                $handler(&model, params.as_ref()).map(crate::jsjson::Document)
+                            }).await.map_err(|e| RpcError::new("INTERNAL_ERROR",e.to_string()))?
+                                .map(crate::jsjson::Document::into_value)
+                        }
+                    });
+                }
             )+
         }
 

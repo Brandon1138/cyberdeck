@@ -33,6 +33,23 @@ impl Drop for Scratch {
     }
 }
 
+const FEED_EVENT_FIELDS: [&str; 14] = [
+    "eventId",
+    "ordinal",
+    "workerId",
+    "taskId",
+    "waveId",
+    "sequence",
+    "kind",
+    "severity",
+    "interventionRequired",
+    "summary",
+    "continuation",
+    "recommendedAction",
+    "timestamp",
+    "state",
+];
+
 pub(in crate::projection) struct History {
     pub state: WorkerCoordinationState,
     pub db: Connection,
@@ -66,7 +83,7 @@ impl History {
             CREATE TABLE audits(body TEXT NOT NULL);
             CREATE TABLE events(id TEXT UNIQUE, ordinal INTEGER, worker TEXT,
                 active INTEGER, pinned INTEGER, wave TEXT, kind TEXT, severity TEXT,
-                page TEXT, activity TEXT);
+                page TEXT, activity TEXT, feed TEXT);
             CREATE INDEX ordering ON events(ordinal);
             CREATE TABLE pending(worker TEXT, correlation TEXT,
                 PRIMARY KEY(worker,correlation)) WITHOUT ROWID;
@@ -183,6 +200,13 @@ impl History {
             // UPSERT preserves the first rowid even when the ordinal changes.
             // TS sorts a Map stably by latest ordinal, then first insertion.
             let page = jsjson::stringify(&compact(&e))?;
+            // The notification feed (p2-notify) needs these uncompacted fields.
+            let mut feed = serde_json::Map::new();
+            for key in FEED_EVENT_FIELDS {
+                if let Some(v) = e.get(key) {
+                    feed.insert(key.into(), v.clone());
+                }
+            }
             let mut report = serde_json::Map::new();
             for key in [
                 "workerId",
@@ -200,11 +224,11 @@ impl History {
             }
             self.db
                 .prepare_cached(
-                    "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?)
+                    "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(id) DO UPDATE SET ordinal=excluded.ordinal, worker=excluded.worker,
                  active=excluded.active, pinned=excluded.pinned, wave=excluded.wave,
                  kind=excluded.kind, severity=excluded.severity, page=excluded.page,
-                 activity=excluded.activity",
+                 activity=excluded.activity, feed=excluded.feed",
                 )?
                 .execute(params![
                     text(&e["eventId"]),
@@ -216,7 +240,8 @@ impl History {
                     text(&e["kind"]),
                     text(&e["severity"]),
                     page,
-                    jsjson::stringify(&Value::Object(report))?
+                    jsjson::stringify(&Value::Object(report))?,
+                    jsjson::stringify(&Value::Object(feed))?
                 ])?;
         }
         Ok(())
@@ -239,6 +264,11 @@ impl History {
 
     pub fn events(&self, visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
         self.visit("SELECT activity FROM events ORDER BY ordinal,rowid", visit)
+    }
+
+    /// Latest events with the fields the notification feed captures.
+    pub fn feed_events(&self, visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
+        self.visit("SELECT feed FROM events ORDER BY ordinal,rowid", visit)
     }
 }
 

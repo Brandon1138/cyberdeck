@@ -26,6 +26,8 @@ pub(crate) struct Agents {
     current: Mutex<Arc<view::Agents>>,
 }
 
+/// The generation-pinned projection; p2-notify keeps its own per generation.
+pub(crate) use view::Agents as AgentsView;
 pub(super) use view::{compact, pinned};
 
 impl Agents {
@@ -127,7 +129,7 @@ mod view {
     mod workflows;
 
     type Cursors = Mutex<HashMap<(String, String, String), u64>>;
-    pub(super) struct Agents {
+    pub(crate) struct Agents {
         pub(super) generation: Generation,
         shared: Arc<Shared>,
         started: i64,
@@ -142,7 +144,7 @@ mod view {
     }
 
     impl Agents {
-        pub(super) fn new(shared: Arc<Shared>) -> Self {
+        pub(crate) fn new(shared: Arc<Shared>) -> Self {
             Self {
                 generation: shared.generations(),
                 started: shared.started,
