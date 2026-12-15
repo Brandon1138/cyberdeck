@@ -1,0 +1,174 @@
+use super::{Result, StoreError, millis, number, rows, text};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+fn retirement(r: &Value) -> &Value {
+    r.get("meaningfulUpdatedAt").unwrap_or(&r["updatedAt"])
+}
+
+/// Select before rewriting live generations. A surviving descendant rescues
+/// all its ancestors, even if the graph is malformed or has multiple parents.
+pub(super) fn expired(records: &[Value], policy: &Value, now: i64) -> Result<HashSet<String>> {
+    let bad = StoreError::Invalid("Invalid thread retention policy");
+    let days = match policy.get("maxAgeDays") {
+        None => Some(7.0),
+        Some(Value::Null) => None,
+        Some(v) => Some(v.as_f64().filter(|n| *n > 0.0).ok_or(bad)?),
+    };
+    let max = match policy.get("maxThreads") {
+        None => 200,
+        Some(Value::Null) => usize::MAX,
+        Some(v) if number(v) > 0 => number(v) as usize,
+        _ => return Err(StoreError::Invalid("Invalid thread retention policy")),
+    };
+    let keep_pinned = policy["keepPinned"] != false;
+    let mut candidates: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            !r["exitCode"].is_null()
+                && matches!(
+                    text(&r["executionState"]),
+                    "exited" | "failed" | "cancelled"
+                )
+                && !(keep_pinned && r["pinned"] == true)
+        })
+        .collect();
+    candidates.sort_by(|a, b| text(retirement(b)).cmp(text(retirement(a))));
+    let mut expired = HashSet::new();
+    for (i, r) in candidates.into_iter().enumerate() {
+        if i >= max
+            || days.is_some_and(|d| {
+                millis(retirement(r)).is_some_and(|t| (t as f64) < now as f64 - d * 86_400_000.0)
+            })
+        {
+            expired.insert(text(&r["id"]).to_owned());
+        }
+    }
+    if expired.is_empty() {
+        return Ok(expired);
+    }
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut live = vec![];
+    for r in records.iter() {
+        let id = text(&r["id"]);
+        if expired.contains(id) {
+            for child in rows(&r["childIds"]) {
+                parents.entry(text(child)).or_default().push(id);
+            }
+        } else {
+            live.push(id);
+        }
+    }
+    while let Some(child) = live.pop() {
+        if let Some(ids) = parents.remove(child) {
+            live.extend(ids.into_iter().filter(|id| expired.remove(*id)));
+        }
+    }
+    Ok(expired)
+}
+
+pub(super) fn recover(r: &mut Value, now: &str) {
+    r["attachmentState"] = "detached".into();
+    match text(&r["executionState"]) {
+        "active" | "starting" | "errored" => {
+            let errored = r["executionState"] == "errored";
+            r["executionState"] = if errored { "failed" } else { "cancelled" }.into();
+            if r["exitCode"].is_null() {
+                r["exitCode"] = (-1).into()
+            }
+            r["attentionState"] = if errored { "failed" } else { "interrupted" }.into();
+            r["updatedAt"] = now.into();
+        }
+        "failed" if r["attentionState"].is_null() => r["attentionState"] = "failed".into(),
+        "cancelled" if r["attentionState"].is_null() || r["attentionState"] == "stopping" => {
+            r["attentionState"] = "stopped".into()
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn truth(r: &Value, ledger: &Value, scout_completed: bool) -> Value {
+    let completed = number(&ledger["completedTurns"]);
+    let mut pending = HashSet::new();
+    let receipts: HashSet<_> = rows(&ledger["turns"])
+        .iter()
+        .filter_map(|turn| turn["data"]["turnNumber"].as_u64())
+        .collect();
+    let cancelled = rows(&ledger["turns"])
+        .iter()
+        .any(|turn| turn["data"]["turnNumber"] == 1 && turn["data"]["outcome"] == "cancelled");
+    // Recovery arms an unresolved launch at target one. The completion
+    // callback settles only its exact target, never every earlier target.
+    if number(&ledger["canonicalTurns"]) == 0
+        && !cancelled
+        && completed != 1
+        && !scout_completed
+        && let Some(id) = r["initialInstructionId"].as_str()
+    {
+        pending.insert(id);
+    }
+    for target in rows(&ledger["instructionTargets"]) {
+        let expected = number(&target["expectedTurn"]);
+        if expected > completed
+            && !receipts.contains(&expected)
+            && !(scout_completed && expected == 1)
+        {
+            pending.insert(text(&target["instructionId"]));
+        }
+    }
+    let scout = &r["scout"];
+    let succeeded = scout["terminalState"] == "complete"
+        && scout["reportState"] == "complete"
+        && scout["canary"]["status"] == "verified";
+    let mut result = json!({
+        "completedTurns":completed.max(scout_completed as u64),
+        "canonicalTurns":number(&ledger["canonicalTurns"]),
+        "pendingInstructions":pending.len(), "composerOccupied":false, "modalOpen":false,
+        "taskOutcome":if succeeded {"succeeded"} else {"unknown"}
+    });
+    let t = &r["termination"];
+    let reason = text(&t["reason"]);
+    let (state, detail) = if matches!(text(&t["kind"]), "session-limit" | "prompt-too-long") {
+        result["providerLimit"] = json!({"kind":t["kind"],"reason":reason,"detail":t["detail"]});
+        ("provider-limit", reason.to_owned())
+    } else if scout["terminalState"] == "budget_exhausted" {
+        (
+            "stopped",
+            "Scout budget exhausted before a decision card was verified".into(),
+        )
+    } else if scout["terminalState"] == "failed" {
+        (
+            "failed",
+            "Scout failed without a verified decision card".into(),
+        )
+    } else if t["kind"] == "provider-fault" {
+        ("errored", reason.to_owned())
+    } else {
+        match text(&r["executionState"]) {
+            "cancelled" if r["attentionState"] == "interrupted" => (
+                "interrupted",
+                "Broker lost the previous process generation; its exit was not observed".into(),
+            ),
+            "failed" => {
+                let status = if r["exitCode"].is_null() {
+                    "abnormally".into()
+                } else {
+                    r["exitCode"].to_string()
+                };
+                ("failed", format!("Provider process exited {status}"))
+            }
+            "exited" if r["attentionState"] != "stopped" => (
+                "exited",
+                t["reason"]
+                    .as_str()
+                    .unwrap_or("Provider process exited cleanly")
+                    .into(),
+            ),
+            _ => ("stopped", "Stopped on request".into()),
+        }
+    };
+    result["state"] = state.into();
+    result["terminal"] = true.into();
+    result["detail"] = detail.into();
+    result
+}
