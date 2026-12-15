@@ -1,0 +1,14 @@
+{
+  "phase": 1,
+  "seed": "small",
+  "requests": [
+    {"method":"local.worker.v1.snapshot","params":{"schemaVersion":1}},
+    {"method":"local.worker.v1.subscribe","params":{"schemaVersion":1}},
+    {"method":"local.worker.v1.unsubscribe","params":{"schemaVersion":1}},
+    {"method":"activity.read","params":{"runId":"00000000-0000-4000-8000-000000000002","limit":2}},
+    {"method":"activity.readSession","params":{"sessionId":"00000000-0000-4000-8000-000000000002","limit":3}},
+    {"method":"activity.health","params":{}},
+    {"method":"execution.health","params":{}},
+    {"method":"telemetry.health","params":{}}
+  ]
+}
