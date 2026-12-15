@@ -89,6 +89,7 @@ impl MethodRegistry {
         registry.reads = Some(sessions.shared.clone());
         crate::methods::sessions::register_loaded(&mut registry, sessions);
         crate::methods::agents::register(&mut registry, ctx);
+        crate::methods::leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
         Ok(registry)
     }
 
