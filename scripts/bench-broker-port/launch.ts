@@ -34,8 +34,14 @@ export async function preflight({ impl, entry }: Broker) {
   }
 }
 
+/** Startup on a large fixture can exceed three minutes on a loaded host; BENCH_READY_TIMEOUT_MS overrides. */
+function readyTimeoutMs(): number {
+  const raw = Number(process.env.BENCH_READY_TIMEOUT_MS);
+  return Number.isInteger(raw) && raw > 0 ? raw : 180_000;
+}
+
 async function readiness(launch: Launch, pid: number, start: number, abort: AbortSignal) {
-  const deadline = start + 180_000;
+  const deadline = start + readyTimeoutMs();
   let first = Infinity;
   // Independent probes share the same spawn clock. A normal CLI client can also
   // win the race to be the first observed successful status response.
@@ -63,7 +69,7 @@ async function readiness(launch: Launch, pid: number, start: number, abort: Abor
       }
       await sleep(interval, undefined, { signal: abort });
     }
-    throw new Error("broker.status readiness timeout after 180000 ms. Check private socket support. Last error: " + String(last));
+    throw new Error("broker.status readiness timeout after " + readyTimeoutMs() + " ms. Check private socket support. Last error: " + String(last));
   }
   const [cliReadyMs] = await Promise.all([poll(50), poll(5)]);
   return { firstStatusMs: first, cliReadyMs };
