@@ -54,10 +54,7 @@ impl Feed {
             started: true,
             ..State::default()
         };
-        for row in InstructionStore::new(self.root())
-            .list(None)
-            .map_err(internal)?
-        {
+        for row in self.instruction_list(None)? {
             state.observe(&row);
         }
         *self.producer.lock() = state;
@@ -129,7 +126,7 @@ impl Feed {
                 let terminal = truth["terminal"] == true && prior["terminal"] != true;
                 // A stream chunk without a newly completed target needs no inbox I/O.
                 if terminal || self.producer.lock().has_settlement(id, truth) {
-                    self.settle(&mut self.inbox()?, worker, truth, terminal, true)?;
+                    self.settle(&mut *self.inbox()?, worker, truth, terminal, true)?;
                 }
                 if truth["state"] == "blocked-modal" && prior["state"] != "blocked-modal" {
                     let fingerprint = truth["modal"]["fingerprint"].as_str().unwrap_or("unknown");
@@ -139,13 +136,13 @@ impl Feed {
                     }
                     let row = json!({"kind":"attention","severity":"warning","modal":true,
                         "dedupeKey":format!("attention:modal:{id}:{fingerprint}"),"summary":summary,"refs":[fingerprint]});
-                    self.publish_draft(&mut self.inbox()?, id, row, Dedupe::Once, None, true)?;
+                    self.publish_draft(&mut *self.inbox()?, id, row, Dedupe::Once, None, true)?;
                 }
                 let seconds = num(&truth["stalledForSeconds"]);
                 if truth["state"] == "stalled" && (prior["state"] != "stalled" || seconds / 300 > num(&prior["stalledForSeconds"]) / 300) {
                     let row = json!({"kind":"attention","severity":"warning","dedupeKey":format!("attention:{id}"),
                         "summary":format!("{}; stalled {seconds}s",text(&truth["detail"]))});
-                    self.publish_draft(&mut self.inbox()?, id, row, Dedupe::Replace, None, true)?;
+                    self.publish_draft(&mut *self.inbox()?, id, row, Dedupe::Replace, None, true)?;
                 }
                 self.producer.lock().truths.insert(id.to_owned(), truth.clone());
             }

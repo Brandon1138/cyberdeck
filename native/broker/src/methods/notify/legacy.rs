@@ -56,13 +56,12 @@ pub(super) fn eligible(inbox: &Inbox, cid: &str) -> bool {
 
 impl Feed {
     pub(super) fn withdraw_legacy(&self, cid: &str, actor: &str) -> Result<()> {
-        let mut store = InstructionStore::new(self.root());
         if let Some(row) = self
             .mailbox(actor)?
             .into_iter()
             .find(|r| legacy(r, cid) && pending(r))
         {
-            self.withdraw_wake(&mut store, row)?;
+            self.withdraw_wake(row)?;
         }
         Ok(())
     }
@@ -86,7 +85,6 @@ impl Feed {
         Ok(self.observed_truth(sources.model.feed_session(actor)?)?["state"] == "working")
     }
     pub(super) fn recover_wake(&self, inbox: &mut Inbox, cid: &str, actor: &str) -> Result<bool> {
-        let mut store = InstructionStore::new(self.root());
         let last = num(&inbox.notice_state(cid)["lastNoticedCursor"]);
         let Some(mut r) = self.mailbox(actor)?.into_iter().find(|r| {
             legacy(r, cid) && (pending(r) || delivered(r) && num(&r["wake"]["cursor"]) > last)
@@ -97,20 +95,20 @@ impl Feed {
             .map_err(store_error)?
             .is_some()
         {
-            self.withdraw_wake(&mut store, r)?;
+            self.withdraw_wake(r)?;
             return Ok(false);
         }
         if pending(&r) {
             if inbox.pending_count(cid) == 0 || self.working(actor)? {
-                self.withdraw_wake(&mut store, r)?;
+                self.withdraw_wake(r)?;
                 return Ok(false);
             }
             self.flush_instructions(actor)?;
-            let Some(fresh) = store.get(text(&r["id"])).map_err(internal)? else {
+            let Some(fresh) = self.instruction(text(&r["id"]))? else {
                 return Ok(false);
             };
             r = fresh;
-            *inbox = self.inbox()?;
+            self.refresh_inbox(inbox)?;
         }
         if delivered(&r) {
             self.finish_wake(inbox, cid, &r)?
@@ -188,7 +186,7 @@ impl Feed {
             .or_default()
             .attempts
             .push(millis(&json!(self.now())));
-        inbox = self.inbox()?;
+        self.refresh_inbox(&mut inbox)?;
         if delivered(&row) {
             self.finish_wake(&mut inbox, cid, &row)?;
         } else if pending(&row) {

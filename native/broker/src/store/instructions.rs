@@ -1,6 +1,8 @@
 //! Same immutable envelope and continuation prefix as cyberdeck-index.
 //! Zod strips unknown outer keys, keeping strict nested receipt checks.
-use super::{JournalFold, Result, StoreError, ValidatedJournal, list, string, wire};
+use super::{
+    JournalFold, Result, StoreError, ValidatedJournal, bindings::node, list, string, wire,
+};
 use crate::jsjson::js_number_to_index;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -74,7 +76,7 @@ impl Mailbox {
         }
         let row = wire::parse("instruction", &raw).map_err(|_| {
             StoreError::diagnostic(
-                "STORE_CORRUPT",
+                "INVALID_REQUEST",
                 wire::diagnostics("instruction", &raw, false),
                 None,
             )
@@ -115,21 +117,31 @@ impl Mailbox {
         Ok(())
     }
 }
+#[cfg(test)]
+thread_local! {
+    static FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 struct InstructionFold;
 impl JournalFold for InstructionFold {
     type State = Mailbox;
     fn fold(&self, state: &mut Mailbox, line: &str, _: usize) -> Result<()> {
+        #[cfg(test)]
+        FOLDS.set(FOLDS.get() + 1);
         if wire::trim(line).is_empty() {
             return Ok(());
         }
         let row = crate::jsjson::document(line).map_err(|e| {
-            StoreError::diagnostic("STORE_CORRUPT", super::replay::syntax(line, &e), None)
+            StoreError::diagnostic("INTERNAL_ERROR", super::replay::syntax(line, &e), None)
         })?;
         state.apply(row)
     }
 }
 pub struct InstructionStore(ValidatedJournal<InstructionFold>);
 impl InstructionStore {
+    #[cfg(test)]
+    pub(crate) fn fold_count() -> usize {
+        FOLDS.get()
+    }
     pub fn new(state: &Path) -> Self {
         Self(ValidatedJournal::new(
             state.join("orchestration/instructions.jsonl"),
@@ -139,16 +151,33 @@ impl InstructionStore {
     /// Called under the canonical writer. Preserve the TS ValidatedJournal
     /// append contract (no implicit tail repair or extra SQLite lock).
     pub(crate) fn put(&mut self, input: &Value) -> Result<Value> {
-        let row = wire::parse("instruction", input)?;
+        let row = wire::parse("instruction", input).map_err(|_| {
+            StoreError::diagnostic(
+                "INVALID_REQUEST",
+                wire::diagnostics("instruction", input, false),
+                None,
+            )
+        })?;
         let prior = self.get(string(&row, "id")?)?;
         validate(prior.as_ref(), &row)?;
         // P2-MERGE(p2-strigoi): guard all original/continuation session references
         // around append and capture the parsed instruction after journal sync.
-        self.0.append(&row, None)?;
+        self.0
+            .append_with(&row, None, super::notifications::writer::append_synced)
+            .map_err(|e| node::open(e, self.0.path()))?;
         Ok(row)
     }
+    fn select<T>(&mut self, query: impl FnOnce(&Mailbox) -> T) -> Result<T> {
+        self.0.read_selected(query).map_err(|error| {
+            if matches!(&error, StoreError::Io(e) if e.kind() == std::io::ErrorKind::IsADirectory) {
+                node::failure(error, "read", None)
+            } else {
+                node::open(error, self.0.path())
+            }
+        })
+    }
     pub fn list(&mut self, session: Option<&str>) -> Result<Vec<Value>> {
-        self.0.read_selected(|m| match session {
+        self.select(|m| match session {
             None => m.latest.values().cloned().collect(),
             Some(id) => m
                 .targets
@@ -158,10 +187,10 @@ impl InstructionStore {
         })
     }
     pub fn get(&mut self, id: &str) -> Result<Option<Value>> {
-        self.0.read_selected(|m| m.latest.get(id).cloned())
+        self.select(|m| m.latest.get(id).cloned())
     }
     pub fn list_unsettled(&mut self) -> Result<Vec<Value>> {
-        self.0.read_selected(|m| m.select(&m.unsettled))
+        self.select(|m| m.select(&m.unsettled))
     }
 }
 

@@ -1,8 +1,9 @@
-//! Write-side feed. One service per registry. Reopen the private inbox under
-//! canonical authority so an uncertain append can never allocate a stale cursor.
+//! Write-side feed. One service per writable registry.
+mod admission;
 mod attention;
 mod capture;
 mod delivery;
+mod inbox;
 mod instructions;
 mod legacy;
 mod producer;
@@ -10,6 +11,9 @@ mod results;
 mod schedule;
 mod settlement;
 mod succession;
+mod terminal;
+#[cfg(test)]
+mod tests;
 mod timers;
 mod wait;
 
@@ -150,6 +154,7 @@ impl Sources {
 }
 
 pub struct Feed {
+    pub(super) admission: Arc<super::strigoi::admission::Admission>,
     shared: Arc<Shared>,
     sources: Mutex<Arc<Sources>>,
     clock: Arc<dyn Stamps>,
@@ -158,6 +163,11 @@ pub struct Feed {
     updates: tokio::sync::broadcast::Sender<Arc<str>>,
     tickets: Mutex<HashMap<String, wait::Ticket>>,
     producer: Mutex<settlement::State>,
+    announced: Mutex<producer::Announced>,
+    instructions: Mutex<InstructionStore>,
+    inbox: Mutex<Option<Inbox>>,
+    #[cfg(test)]
+    replay_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     timers: Mutex<timers::Timers>,
     windows: Mutex<HashMap<String, legacy::Window>>,
 }
@@ -188,6 +198,12 @@ impl Feed {
             events: OnceLock::new(),
         };
         Self {
+            admission: Arc::default(),
+            instructions: Mutex::new(InstructionStore::new(&shared.ctx.state_dir)),
+            announced: Mutex::default(),
+            inbox: Mutex::default(),
+            #[cfg(test)]
+            replay_hook: Mutex::default(),
             shared,
             sources: Mutex::new(Arc::new(sources)),
             clock,
@@ -229,20 +245,20 @@ impl Feed {
             .map(Document)
             .map_err(store_error)
     }
-    fn inbox(&self) -> Result<Inbox> {
-        Inbox::load(self.root()).map_err(store_error)
-    }
     fn serialized<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         let gate = records::authority(self.root()).map_err(store_error)?;
         let _guard = gate.lock();
         work()
     }
     fn execute(&self, method: &str, p: &Value) -> MethodResult {
+        let _permit = self.admit(method, p)?;
         self.serialized(|| match method {
             "fleet.instruction.withdraw" => self.withdraw(p),
             "agent.attention.arm" => self.arm(p),
             "agent.attention.cancel" => self.cancel(p),
-            "agent.instruction.list" => self.sources().model.instructions(p),
+            "agent.instruction.list" => self
+                .instruction_list(p["targetSessionId"].as_str())
+                .map(Value::Array),
             "agent.notifications.read"
             | "agent.notifications.peek"
             | "agent.notifications.configure"

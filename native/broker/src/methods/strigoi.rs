@@ -1,6 +1,6 @@
 //! Durable Strigoi control. The provider wake is asynchronous in TypeScript:
 //! callers see the committed intent, not the result of a later launch.
-mod admission;
+pub(super) mod admission;
 mod continuity;
 mod params;
 
@@ -55,13 +55,21 @@ pub struct Control {
     store: StrigoiStore,
     env: Arc<dyn Environment>,
     runtime: Arc<dyn Runtime>,
-    admission: Admission,
+    admission: Arc<Admission>,
 }
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
+    // The writable registry installs the feed first. Both services must
+    // see exactly the same active permits and frozen resident generations.
+    let admission = registry
+        .feed
+        .as_ref()
+        .map(|feed| feed.admission.clone())
+        .unwrap_or_default();
     let service = Arc::new(Control::from_shared(
         registry.reads(ctx),
         Arc::new(System),
         Arc::new(Offline),
+        admission,
     ));
     for method in METHODS {
         let service = service.clone();
@@ -113,7 +121,7 @@ fn append(state: &mut Value, key: &str, row: Value) {
         state[key] = Value::Array(vec![row])
     }
 }
-fn identity(state: &Value) -> Value {
+pub(super) fn identity(state: &Value) -> Value {
     json!({"sessionId":state["activeBinding"]["sessionId"],"incarnation":state["incarnation"],"generation":state["activeGeneration"]})
 }
 impl Control {
@@ -124,12 +132,14 @@ impl Control {
             })),
             env,
             runtime,
+            Arc::default(),
         )
     }
     fn from_shared(
         shared: Arc<Shared>,
         env: Arc<dyn Environment>,
         runtime: Arc<dyn Runtime>,
+        admission: Arc<Admission>,
     ) -> Self {
         let catalog = shared.clone();
         let store = StrigoiStore::with_environment(&shared.ctx.state_dir, env.clone())
@@ -140,7 +150,7 @@ impl Control {
             store,
             env,
             runtime,
-            admission: Admission::default(),
+            admission,
         }
     }
     pub fn execute(&self, method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {

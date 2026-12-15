@@ -72,28 +72,29 @@ fn read(root: &Path, file: &Path, cid: Option<&str>) -> Result<Option<Value>> {
 pub(crate) fn get(root: &Path, cid: &str) -> Result<Option<Value>> {
     read(root, &path(root, cid), Some(cid))
 }
-// P2-MERGE(p2-startup): validate all committed attention records at
-// createOrchestratorAttention, before starting instruction recovery.
+/// Startup must validate every committed file. After startup, an individual
+/// failing controller must not prevent observations of other active waits.
 pub fn list_records(root: &Path) -> Result<Vec<Value>> {
-    let mut records = Vec::new();
-    if let Some(entries) = files::optional(fs::read_dir(root.join("orchestration/attention-v1")))? {
-        let mut paths = entries
-            .map(|entry| entry.map(|e| e.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        paths.sort();
-        for file in paths {
-            if file
-                .file_name()
+    iter_records(root)?.collect()
+}
+
+pub(crate) fn iter_records(root: &Path) -> Result<impl Iterator<Item = Result<Value>> + '_> {
+    let entries = files::optional(fs::read_dir(root.join("orchestration/attention-v1")))?;
+    let mut paths = entries
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .filter(|file| {
+            file.file_name()
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_suffix(".json"))
                 .is_some_and(hash)
-                && let Some(record) = read(root, &file, None)?
-            {
-                records.push(record);
-            }
-        }
-    }
-    Ok(records)
+        })
+        .filter_map(move |file| read(root, &file, None).transpose()))
 }
 
 /// None requests a new prepare pass. A lost sync result never becomes an in-memory commit.
@@ -221,7 +222,11 @@ fn parse(kind: &str, v: &Value) -> Option<Value> {
     }
     let len = jsjson::utf16_len(s);
     let valid = match kind {
-        "id" => wire::uuid(s),
+        // Zod accepts the max UUID only as the literal lowercase spelling.
+        "id" => {
+            const MAX: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+            wire::uuid(s) && (s == MAX || !s.eq_ignore_ascii_case(MAX))
+        }
         "hash" => hash(s),
         "time" => timestamp(s),
         "str" => len > 0,

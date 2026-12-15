@@ -25,6 +25,7 @@ import { OrchestratorNotificationProducer } from "../../../../../src/broker/orch
 import { agentMethods } from "../../../../../src/broker/server/agent-methods.js";
 import { fleetMethods } from "../../../../../src/broker/server/fleet-methods.js";
 import { projectWorkerTruth } from "../../../../../src/domain/worker-truth.js";
+import { compactTerminalResult } from "../../../../../src/domain/terminal-replay.js";
 import { SessionRecordSchema } from "../../../../../src/domain/session.js";
 import { OrchestratorBindingSchema } from "../../../../../src/domain/orchestrator.js";
 import { InstructionRecordSchema } from "../../../../../src/domain/instruction.js";
@@ -66,6 +67,7 @@ try {
   });
   await bindings.put(b);
   const row = SessionRecordSchema.parse({
+    latestPreview: "Tests passed\n› Explain this codebase",
     id: worker, name: "worker", provider: "cursor", cwd: "/work", sandbox: "read-only", detached: true,
     attachmentState: "detached", executionState: "exited", exitCode: 0, childIds: [], pid: 0,
     createdAt: stamp, updatedAt: stamp, pinned: true,
@@ -111,7 +113,7 @@ try {
   });
   let working = false;
   const snapshot = () => ({ sessionId: worker, name: "worker", provider: "cursor", completedTurns: 0,
-    text: "No useful provider output yet", truth: truth(working), status: working ? "working" : "exited" });
+    text: compactTerminalResult(working ? "" : row.latestPreview!), truth: truth(working), status: working ? "working" : "exited" });
   const turns = { waitStatus: () => snapshot().status, waitResult: snapshot, deliverResult: (_: number, r: unknown) => r };
   const waits = new SessionWaitCoordinator({ bus, catalog: {
     requireRuntime: () => ({ turns }), sessions: new Map([[worker, { turns }]]),

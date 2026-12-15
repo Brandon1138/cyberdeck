@@ -58,6 +58,7 @@ impl Feed {
             }
             return Ok((t.clone(), true));
         }
+        drop(tickets);
         let seconds = num(&p["timeoutSeconds"]);
         Ok((
             Ticket {
@@ -118,7 +119,7 @@ impl Feed {
         Ok((!page.is_empty()).then(|| json!({"events":page,"truncated":events.next().is_some()})))
     }
 
-    fn consume(&self, p: &Value, results: &[Value], cid: &str) {
+    fn consume(&self, p: &Value, results: &[Value], cid: &str, deadline: Instant) {
         let requested: HashMap<_, _> = rows(&p["targets"])
             .iter()
             .map(|t| (text(&t["sessionId"]), num(&t["completionTarget"])))
@@ -138,15 +139,18 @@ impl Feed {
         if keys.is_empty() {
             return;
         }
-        let Ok(mut inbox) = self.inbox() else { return };
         for key in keys {
-            match inbox.consume(self.clock(), cid, &key) {
-                Ok(true) => self.changed(&inbox, cid),
-                Ok(false) => {}
-                Err(_) => {
-                    let Ok(fresh) = self.inbox() else { return };
-                    inbox = fresh;
-                }
+            if Instant::now() >= deadline {
+                return;
+            }
+            let Ok(mut inbox) = self.inbox() else { return };
+            // A cold or invalidated store can take longer than the entire
+            // remaining RPC budget to replay on the blocking executor.
+            if Instant::now() >= deadline {
+                return;
+            }
+            if let Ok(true) = inbox.consume(self.clock(), cid, &key, deadline) {
+                self.changed(&inbox, cid);
             }
         }
     }
@@ -231,21 +235,30 @@ impl Feed {
                 }
             }
         };
-        tokio::task::spawn_blocking(move || {
-            self.serialized(|| {
-                self.sources().model.feed_binding(&ticket.actor, true)?;
-                let cid = self.check(&p)?;
-                // spawn_blocking tasks can outlive a timed-out caller.
+        let feed = self.clone();
+        let actor = ticket.actor.clone();
+        let (batch, wave) = tokio::task::spawn_blocking(move || {
+            let mut batch = batch;
+            let wave = feed.scout_wave(&mut batch.results);
+            let _permit = feed.mutation_permit(&actor)?;
+            feed.serialized(|| {
+                feed.sources().model.feed_binding(&actor, true)?;
+                let cid = feed.check(&p)?;
                 if Instant::now() >= deadline {
                     return Err(timeout(STAGE, budget + 250));
                 }
-                self.consume(&p, &batch.results, &cid);
-                Ok(())
-            })?;
-            Ok(self.envelope(ticket, resumed, batch))
+                feed.consume(&p, &batch.results, &cid, deadline);
+                Ok((batch, wave))
+            })
         })
         .await
-        .map_err(internal)?
+        .map_err(internal)??;
+        // Publish tickets only on the awaiting task. A detached blocking
+        // worker cannot change a timed-out caller's resume state.
+        if Instant::now() >= deadline {
+            return Err(timeout(STAGE, budget + 250));
+        }
+        Ok(self.envelope(ticket, resumed, batch, wave))
     }
 
     fn sample(
@@ -295,7 +308,7 @@ impl Feed {
         }))
     }
 
-    fn envelope(&self, ticket: Ticket, resumed: bool, mut batch: Batch) -> Value {
+    fn envelope(&self, ticket: Ticket, resumed: bool, batch: Batch, wave: Option<Value>) -> Value {
         let now = now_ms();
         let remaining = (ticket.deadline - now).max(0);
         let state = if batch.intervention.is_some() {
@@ -319,7 +332,6 @@ impl Feed {
         } else {
             self.tickets.lock().remove(&ticket.id);
         }
-        let wave = self.scout_wave(&mut batch.results);
         let mut output =
             json!({"timedOut":matches!(state,"timed-out"|"incomplete"),"results":batch.results});
         if let Some(summary) = batch.intervention {

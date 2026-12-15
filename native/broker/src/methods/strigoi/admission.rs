@@ -19,11 +19,11 @@ struct Gates {
 }
 /// Permits span unowned artifact I/O, but a drain never holds binding authority.
 #[derive(Default)]
-pub(super) struct Admission {
+pub(in crate::methods) struct Admission {
     gates: Mutex<Gates>,
     drained: Condvar,
 }
-pub(super) struct Permit<'a> {
+pub(in crate::methods) struct Permit<'a> {
     owner: &'a Admission,
     key: Key,
 }
@@ -40,7 +40,7 @@ impl Drop for Permit<'_> {
     }
 }
 impl Admission {
-    pub(super) fn acquire(&self, state: &Value, who: &Value) -> Result<Permit<'_>> {
+    pub(in crate::methods) fn acquire(&self, state: &Value, who: &Value) -> Result<Permit<'_>> {
         let key = key(who);
         let mut gates = self.gates.lock();
         if gates.closed.contains(&key) {

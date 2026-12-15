@@ -1,0 +1,166 @@
+{
+  "repaired": {
+    "configure": {
+      "actorSessionId": "00000000-0000-4000-8000-000000000003",
+      "policy": {
+        "quietMinutes": 3
+      }
+    },
+    "ids": [
+      "00000000-0000-4000-8000-000000000700"
+    ],
+    "bytes": "eyJzY2hlbWFWZXJzaW9uIjoxLCJyZWNvcmRJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDIwMiIsInBlcnNpc3RlZEF0IjoiMjAyNi0xMi0xNVQwMDowMDowMC4wMDBaIiwicmVjb3JkVHlwZSI6Im9yY2hlc3RyYXRvci1ub3RpZmljYXRpb24uYXBwZW5kIiwibm90aWZpY2F0aW9uIjp7ImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMjAxIiwiY3Vyc29yIjoxLCJjb250cm9sbGVySWQiOiJvcmNoZXN0cmF0b3I6ZmxlZXQiLCJraW5kIjoicHJvZ3Jlc3MiLCJzZXZlcml0eSI6ImluZm8iLCJzZXNzaW9uSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdW1tYXJ5Ijoi/2lyc3QiLCJyZWZzIjpbXSwid2FrZUVsaWdpYmxlIjpmYWxzZSwiY3JlYXRlZEF0IjoiMjAyNi0xMi0xNVQwMDowMDowMC4wMDBaIiwiZGVsaXZlcmVkVmlhIjpbXSwic2NoZW1hVmVyc2lvbiI6MSwiZGVkdXBlS2V5IjoicHJvZ3Jlc3M6b3JpZ2luYWwifX0KeyJzY2hlbWFWZXJzaW9uIjoxLCJyZWNvcmRJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDIwNCIsInBlcnNpc3RlZEF0IjoiMjAyNi0xMi0xNVQwMDowMDowMC4wMDBaIiwicmVjb3JkVHlwZSI6Im9yY2hlc3RyYXRvci1ub3RpZmljYXRpb24uYXBwZW5kIiwibm90aWZpY2F0aW9uIjp7ImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMjAzIiwiY3Vyc29yIjoyLCJjb250cm9sbGVySWQiOiJvcmNoZXN0cmF0b3I6ZmxlZXQiLCJraW5kIjoiaW50ZXJ2ZW50aW9uIiwic2V2ZXJpdHkiOiJjcml0aWNhbCIsInNlc3Npb25JZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN1bW1hcnkiOiJTZWNvbmRcclxubGluZSIsInJlZnMiOltdLCJ3YWtlRWxpZ2libGUiOnRydWUsImNyZWF0ZWRBdCI6IjIwMjYtMTItMTVUMDA6MDA6MDAuMDAwWiIsImRlbGl2ZXJlZFZpYSI6W10sInNjaGVtYVZlcnNpb24iOjEsImRlZHVwZUtleSI6InF1ZXN0aW9uIn19Cnsic2NoZW1hVmVyc2lvbiI6MSwicmVjb3JkSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAyMDYiLCJwZXJzaXN0ZWRBdCI6IjIwMjYtMTItMTVUMDA6MDA6MDAuMDAwWiIsInJlY29yZFR5cGUiOiJvcmNoZXN0cmF0b3Itbm90aWZpY2F0aW9uLmFwcGVuZCIsIm5vdGlmaWNhdGlvbiI6eyJpZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDIwNSIsImN1cnNvciI6MywiY29udHJvbGxlcklkIjoib3JjaGVzdHJhdG9yOmZsZWV0Iiwia2luZCI6InNldHRsZWQiLCJzZXZlcml0eSI6ImluZm8iLCJzZXNzaW9uSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdW1tYXJ5IjoiZmluaXNoZWQiLCJyZWZzIjpbXSwid2FrZUVsaWdpYmxlIjp0cnVlLCJjcmVhdGVkQXQiOiIyMDI2LTEyLTE1VDAwOjAwOjAwLjAwMFoiLCJkZWxpdmVyZWRWaWEiOltdLCJzY2hlbWFWZXJzaW9uIjoxLCJkZWR1cGVLZXkiOiJzZXR0bGVkOjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMTp0ZXJtaW5hbCJ9fQp7InNjaGVtYVZlcnNpb24iOjEsInJlY29yZElkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNzAwIiwicGVyc2lzdGVkQXQiOiIyMDI2LTEyLTE1VDAwOjAwOjAwLjAwMFoiLCJyZWNvcmRUeXBlIjoib3JjaGVzdHJhdG9yLW5vdGlmaWNhdGlvbi5wb2xpY3kiLCJjb250cm9sbGVySWQiOiJvcmNoZXN0cmF0b3I6ZmxlZXQiLCJwb2xpY3kiOnsid2FrZSI6InN0ZWVyaW5nLW9ubHkiLCJxdWlldE1pbnV0ZXMiOjMsIm1heFdha2VzUGVySG91ciI6MTIsImNvYWxlc2NlTXMiOjMwMDB9fQo=",
+    "summary": "�irst"
+  },
+  "notice": {
+    "method": "agent.notifications.notice",
+    "params": {
+      "actorSessionId": "00000000-0000-4000-8000-000000000003"
+    },
+    "code": "EISDIR",
+    "message": "EISDIR: illegal operation on a directory, rename '<state>/orchestrators/00000000-0000-4000-8000-000000000003/.notice.json.<uuid>.tmp' -> '<state>/orchestrators/00000000-0000-4000-8000-000000000003/notice.json'",
+    "ids": [
+      "00000000-0000-4000-8000-000000000700",
+      "00000000-0000-4000-8000-000000000701"
+    ],
+    "bytes": "{\"schemaVersion\":1,\"recordId\":\"00000000-0000-4000-8000-000000000202\",\"persistedAt\":\"2026-12-15T00:00:00.000Z\",\"recordType\":\"orchestrator-notification.append\",\"notification\":{\"id\":\"00000000-0000-4000-8000-000000000201\",\"cursor\":1,\"controllerId\":\"orchestrator:fleet\",\"kind\":\"progress\",\"severity\":\"info\",\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"summary\":\"first\",\"refs\":[],\"wakeEligible\":false,\"createdAt\":\"2026-12-15T00:00:00.000Z\",\"deliveredVia\":[],\"schemaVersion\":1,\"dedupeKey\":\"progress:original\"}}\n{\"schemaVersion\":1,\"recordId\":\"00000000-0000-4000-8000-000000000204\",\"persistedAt\":\"2026-12-15T00:00:00.000Z\",\"recordType\":\"orchestrator-notification.append\",\"notification\":{\"id\":\"00000000-0000-4000-8000-000000000203\",\"cursor\":2,\"controllerId\":\"orchestrator:fleet\",\"kind\":\"intervention\",\"severity\":\"critical\",\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"summary\":\"Second\\r\\nline\",\"refs\":[],\"wakeEligible\":true,\"createdAt\":\"2026-12-15T00:00:00.000Z\",\"deliveredVia\":[],\"schemaVersion\":1,\"dedupeKey\":\"question\"}}\n{\"schemaVersion\":1,\"recordId\":\"00000000-0000-4000-8000-000000000206\",\"persistedAt\":\"2026-12-15T00:00:00.000Z\",\"recordType\":\"orchestrator-notification.append\",\"notification\":{\"id\":\"00000000-0000-4000-8000-000000000205\",\"cursor\":3,\"controllerId\":\"orchestrator:fleet\",\"kind\":\"settled\",\"severity\":\"info\",\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"summary\":\"finished\",\"refs\":[],\"wakeEligible\":true,\"createdAt\":\"2026-12-15T00:00:00.000Z\",\"deliveredVia\":[],\"schemaVersion\":1,\"dedupeKey\":\"settled:00000000-0000-4000-8000-000000000001:terminal\"}}\n{\"schemaVersion\":1,\"recordId\":\"00000000-0000-4000-8000-000000000700\",\"persistedAt\":\"2026-12-15T00:00:00.000Z\",\"recordType\":\"orchestrator-notification.notice\",\"controllerId\":\"orchestrator:fleet\",\"cursor\":3,\"at\":\"2026-12-15T00:00:00.000Z\"}\n{\"schemaVersion\":1,\"recordId\":\"00000000-0000-4000-8000-000000000701\",\"persistedAt\":\"2026-12-15T00:00:00.000Z\",\"recordType\":\"orchestrator-notification.deliver\",\"controllerId\":\"orchestrator:fleet\",\"ids\":[\"00000000-0000-4000-8000-000000000201\",\"00000000-0000-4000-8000-000000000203\",\"00000000-0000-4000-8000-000000000205\"],\"via\":\"tool-result\",\"at\":\"2026-12-15T00:00:00.000Z\"}\n"
+  },
+  "errors": [
+    {
+      "body": "{}\n",
+      "method": "agent.instruction.list",
+      "params": {
+        "targetSessionId": "00000000-0000-4000-8000-000000000001",
+        "ack": true
+      },
+      "code": "INVALID_REQUEST",
+      "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"actorSessionId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetSessionId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"message\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"accepted\",\n      \"queued\",\n      \"rendered\",\n      \"submitted\",\n      \"acknowledged\",\n      \"completed\",\n      \"undelivered\",\n      \"cancelled\"\n    ],\n    \"path\": [\n      \"status\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"accepted\\\"|\\\"queued\\\"|\\\"rendered\\\"|\\\"submitted\\\"|\\\"acknowledged\\\"|\\\"completed\\\"|\\\"undelivered\\\"|\\\"cancelled\\\"\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"createdAt\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"updatedAt\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"messageId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"
+    },
+    {
+      "body": "{}\n",
+      "method": "fleet.instruction.withdraw",
+      "params": {
+        "targetSessionId": "00000000-0000-4000-8000-000000000003",
+        "instructionId": "00000000-0000-4000-8000-000000000042",
+        "messageId": "00000000-0000-4000-8000-000000000043",
+        "reason": " operator request ",
+        "authority": {
+          "path": "/mandate",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "code": "INVALID_REQUEST",
+      "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"id\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"actorSessionId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"targetSessionId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"message\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"accepted\",\n      \"queued\",\n      \"rendered\",\n      \"submitted\",\n      \"acknowledged\",\n      \"completed\",\n      \"undelivered\",\n      \"cancelled\"\n    ],\n    \"path\": [\n      \"status\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"accepted\\\"|\\\"queued\\\"|\\\"rendered\\\"|\\\"submitted\\\"|\\\"acknowledged\\\"|\\\"completed\\\"|\\\"undelivered\\\"|\\\"cancelled\\\"\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"createdAt\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"updatedAt\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"messageId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"
+    },
+    {
+      "body": "{\n",
+      "method": "agent.instruction.list",
+      "params": {
+        "targetSessionId": "00000000-0000-4000-8000-000000000001",
+        "ack": true
+      },
+      "code": "INTERNAL_ERROR",
+      "message": "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+    },
+    {
+      "body": "{\n",
+      "method": "fleet.instruction.withdraw",
+      "params": {
+        "targetSessionId": "00000000-0000-4000-8000-000000000003",
+        "instructionId": "00000000-0000-4000-8000-000000000042",
+        "messageId": "00000000-0000-4000-8000-000000000043",
+        "reason": " operator request ",
+        "authority": {
+          "path": "/mandate",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "code": "INTERNAL_ERROR",
+      "message": "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+    }
+  ],
+  "lower": "{\"schemaVersion\":1,\"controllerId\":\"orchestrator:fleet\",\"actorSessionId\":\"00000000-0000-4000-8000-000000000003\",\"bindingKey\":\"fleet\",\"epoch\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"armMutationId\":\"00000000-0000-4000-8000-000000000030\",\"armRequestHash\":\"41496bcfea997e0e3e888b1a71a103cea657b45c19d7f65358f72c2f6a4365dd\",\"statement\":{\"objective\":\"wait ✓\",\"targets\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"completionTarget\":1}],\"nextAction\":\"follow up\",\"reviewAt\":\"2026-12-16T00:00:00.000Z\"},\"authorities\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"leaseVersion\":1,\"cwd\":\"/work\"}],\"status\":\"armed\",\"recovery\":\"held-missing-process\",\"armedAt\":\"2026-12-15T00:00:00.000Z\",\"updatedAt\":\"2026-12-15T00:00:00.000Z\",\"actorTurnFloor\":0,\"snapshotId\":\"b4034e37360af98944f0251b38cfa188378d570f620f40cce53a19c458bf78a4\",\"coverage\":{\"captured\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"eventOrdinal\":1,\"completionTurn\":0,\"truthKey\":\"d7d405ef7a97d15d8c0d82c60481527d3395730b4cbf9415d33d906a0f66e8fd\"}],\"evaluated\":[],\"noticed\":[],\"submitted\":[],\"consumed\":[]},\"gaps\":[],\"readSequence\":0,\"receipts\":[]}\n",
+  "succession": {
+    "at": "2026-12-15T00:02:00.000Z",
+    "before": "{\"schemaVersion\":1,\"controllerId\":\"orchestrator:fleet\",\"actorSessionId\":\"10000000-0000-4000-8000-000000000001\",\"bindingKey\":\"resident:strigoi\",\"epoch\":\"00000000-0000-4000-8000-000000000100\",\"armMutationId\":\"00000000-0000-4000-8000-000000000030\",\"armRequestHash\":\"41496bcfea997e0e3e888b1a71a103cea657b45c19d7f65358f72c2f6a4365dd\",\"statement\":{\"objective\":\"wait ✓\",\"targets\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"completionTarget\":1}],\"nextAction\":\"follow up\",\"reviewAt\":\"2026-12-16T00:00:00.000Z\"},\"authorities\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"leaseVersion\":1,\"cwd\":\"/work\"}],\"status\":\"armed\",\"recovery\":\"held-missing-process\",\"armedAt\":\"2026-12-15T00:00:00.000Z\",\"updatedAt\":\"2026-12-15T00:00:00.000Z\",\"actorTurnFloor\":0,\"snapshotId\":\"b4034e37360af98944f0251b38cfa188378d570f620f40cce53a19c458bf78a4\",\"coverage\":{\"captured\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"eventOrdinal\":1,\"completionTurn\":0,\"truthKey\":\"d7d405ef7a97d15d8c0d82c60481527d3395730b4cbf9415d33d906a0f66e8fd\"}],\"evaluated\":[],\"noticed\":[],\"submitted\":[],\"consumed\":[]},\"gaps\":[],\"pendingIntent\":{\"epoch\":\"00000000-0000-4000-8000-000000000100\",\"messageId\":\"00000000-0000-4000-8000-000000000100\",\"coverage\":[],\"createdAt\":\"2026-12-15T00:00:00.000Z\"},\"lastWake\":{\"epoch\":\"00000000-0000-4000-8000-000000000100\",\"messageId\":\"00000000-0000-4000-8000-000000000003\",\"intendedAt\":\"2026-12-15T00:00:00.000Z\",\"holdReason\":\"prior evidence\"},\"readSequence\":0,\"receipts\":[]}\n",
+    "after": "{\"schemaVersion\":1,\"controllerId\":\"orchestrator:fleet\",\"actorSessionId\":\"10000000-0000-4000-8000-000000000001\",\"bindingKey\":\"resident:strigoi\",\"epoch\":\"00000000-0000-4000-8000-000000000100\",\"armMutationId\":\"00000000-0000-4000-8000-000000000030\",\"armRequestHash\":\"41496bcfea997e0e3e888b1a71a103cea657b45c19d7f65358f72c2f6a4365dd\",\"statement\":{\"objective\":\"wait ✓\",\"targets\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"completionTarget\":1}],\"nextAction\":\"follow up\",\"reviewAt\":\"2026-12-16T00:00:00.000Z\"},\"authorities\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"leaseVersion\":1,\"cwd\":\"/work\"}],\"status\":\"cancelled\",\"recovery\":\"held-missing-process\",\"armedAt\":\"2026-12-15T00:00:00.000Z\",\"updatedAt\":\"2026-12-15T00:02:00.000Z\",\"actorTurnFloor\":0,\"cancelledAt\":\"2026-12-15T00:02:00.000Z\",\"cancelReason\":\"Orchestrator turn cancelled after arming\",\"snapshotId\":\"b4034e37360af98944f0251b38cfa188378d570f620f40cce53a19c458bf78a4\",\"coverage\":{\"captured\":[{\"sessionId\":\"00000000-0000-4000-8000-000000000001\",\"eventOrdinal\":1,\"completionTurn\":0,\"truthKey\":\"d7d405ef7a97d15d8c0d82c60481527d3395730b4cbf9415d33d906a0f66e8fd\"}],\"evaluated\":[],\"noticed\":[],\"submitted\":[],\"consumed\":[]},\"gaps\":[],\"lastWake\":{\"epoch\":\"00000000-0000-4000-8000-000000000100\",\"messageId\":\"00000000-0000-4000-8000-000000000003\",\"intendedAt\":\"2026-12-15T00:00:00.000Z\",\"holdReason\":\"prior evidence\"},\"readSequence\":0,\"receipts\":[]}\n",
+    "state": "{\"revision\":1,\"mutationId\":\"initial\",\"requestHash\":\"41b91e0fb50f69b9d8407626689aa0070892dbb6927e90b7f993ac0c0e648847\",\"state\":{\"schemaVersion\":1,\"revision\":1,\"desired\":\"enabled\",\"selection\":{\"provider\":\"codex\",\"model\":\"test\",\"cwd\":\"/work\"},\"activeGeneration\":3,\"activeBinding\":{\"key\":\"resident:strigoi\",\"kind\":\"resident\",\"sessionId\":\"10000000-0000-4000-8000-000000000001\",\"provider\":\"codex\",\"cwd\":\"/work\",\"sandbox\":\"read-only\",\"scope\":{\"kind\":\"fleet\"},\"grant\":{\"subjectSessionId\":\"10000000-0000-4000-8000-000000000001\",\"capabilities\":[\"thread.read\",\"thread.enqueue\"],\"scope\":{\"kind\":\"fleet\"}},\"resident\":{\"name\":\"strigoi\",\"incarnation\":1},\"createdAt\":\"2026-12-15T00:00:00.123Z\",\"updatedAt\":\"2026-12-15T00:00:00.123Z\"},\"incarnation\":1,\"transition\":{\"id\":\"episode\",\"expectedIncarnation\":1,\"reason\":\"renew\",\"phase\":\"sealed\",\"predecessor\":{\"sessionId\":\"10000000-0000-4000-8000-000000000001\",\"incarnation\":1,\"generation\":3},\"attempts\":0},\"retainedSessionIds\":[\"10000000-0000-4000-8000-000000000001\"],\"updatedAt\":\"2026-12-15T00:00:00.123Z\"}}\n",
+    "ledger": {
+      "sessionId": "10000000-0000-4000-8000-000000000001",
+      "completedTurns": 1,
+      "canonicalTurns": 1,
+      "providerOccurredThrough": "2026-12-15T01:02:03.456Z",
+      "turns": [
+        {
+          "id": "20000000-0000-4000-8000-000000000006",
+          "cursor": 1,
+          "sessionId": "10000000-0000-4000-8000-000000000001",
+          "occurredAt": "2026-12-15T01:02:03.456Z",
+          "kind": "turn",
+          "source": "provider",
+          "text": "done",
+          "data": {
+            "turnNumber": 1,
+            "semanticTurnId": "codex:t1",
+            "transport": "provider-native",
+            "providerOccurredAt": "2026-12-15T01:02:03.456Z",
+            "outcome": "cancelled"
+          }
+        }
+      ],
+      "lastNativeTurn": {
+        "id": "20000000-0000-4000-8000-000000000006",
+        "cursor": 1,
+        "sessionId": "10000000-0000-4000-8000-000000000001",
+        "occurredAt": "2026-12-15T01:02:03.456Z",
+        "kind": "turn",
+        "source": "provider",
+        "text": "done",
+        "data": {
+          "turnNumber": 1,
+          "semanticTurnId": "codex:t1",
+          "transport": "provider-native",
+          "providerOccurredAt": "2026-12-15T01:02:03.456Z",
+          "outcome": "cancelled"
+        }
+      },
+      "instructionTargets": [
+        {
+          "instructionId": "20000000-0000-4000-8000-000000000004",
+          "expectedTurn": 1,
+          "renderedAt": "2026-12-15T01:02:03.456Z"
+        }
+      ]
+    }
+  },
+  "previews": [
+    {
+      "input": "Tests passed\n› Explain this codebase",
+      "result": "Tests passed"
+    },
+    {
+      "input": "› real prompt\nAnswer\n› Describe a task for a new session",
+      "result": "Answer"
+    },
+    {
+      "input": "old\n> user prompt\nAnswer\nAsk about this codebase",
+      "result": "Answer"
+    },
+    {
+      "input": "prior\n› real question",
+      "result": "No useful provider output yet"
+    },
+    {
+      "input": "old\u001b[2J\u001b[31mTests\u001b[2Cpassed\u001b[0m\r\nComposing 12 tokens\n> Plan mode: investigate",
+      "result": "Tests passed\n> Plan mode: investigate"
+    },
+    {
+      "input": "A\nA\nWorking...\nA\n15% context left\nComposer 2\nGemini test · high",
+      "result": "A\nA"
+    },
+    {
+      "input": "Worked for days\nReasoned for 3s\nhttps://chatgpt.com/codex?app-landing-page=true",
+      "result": "Worked for days"
+    }
+  ]
+}
