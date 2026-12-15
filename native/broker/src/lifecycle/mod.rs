@@ -59,9 +59,25 @@ impl Startup {
         runtime(RuntimeStep::TelemetryAndCapture);
         // P2-MERGE(p2-strigoi): evidence.startup(transcripts, catalog) reconciles
         // deletion fences and verifies retention pins before any compaction.
-        // P2-MERGE(p2-fleet): retainStartupThreads(root, pins, config.threadRetention,
-        // now) including compact_catalog_on_startup when nothing expired. Pass
-        // retained records to registry.ready and migration 0001 below.
+        // retainStartupThreads (p2-fleet): retention + conditional compaction, then
+        // durable lifecycle recovery of the retained rows. Deviation: this store
+        // instance is dropped before registration, so a space backoff observed here
+        // does not carry into the dispatch writer.
+        // P2-MERGE(p2-strigoi): pass the verified evidence protections and hold.
+        let retained = {
+            let mut catalog = crate::store::SessionStore::new(root);
+            let retained = crate::methods::sessions::compact_catalog_on_startup(
+                &mut catalog,
+                &config["threadRetention"],
+                (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+                &std::collections::HashSet::new(),
+                false,
+            )
+            .map_err(std::io::Error::other)?;
+            crate::methods::sessions::recover_catalog_on_startup(&mut catalog, &retained)
+                .map_err(std::io::Error::other)?;
+            retained
+        };
         execution_id::open(root)?;
         runtime(RuntimeStep::Execution);
         let mut methods =
@@ -79,10 +95,7 @@ impl Startup {
         drop(state);
         // Migration 0001 and liveness (p2-coord) run on the retained original
         // catalog records before interrupted-process relabeling, in catalog order.
-        // P2-MERGE(p2-fleet): pass the startup-retained records instead.
-        let sessions = crate::store::SessionStore::new(root)
-            .load()
-            .map_err(std::io::Error::other)?;
+        let sessions = retained;
         crate::methods::leases::run_startup_migration(root, &sessions)
             .map_err(|e| std::io::Error::other(e.message))?;
         if let Some(writer) = &mut recorder {

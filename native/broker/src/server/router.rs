@@ -100,7 +100,11 @@ impl MethodRegistry {
         if writable {
             crate::methods::orchestrators::register(&mut registry, ctx.clone(), sessions.clone());
         }
-        crate::methods::sessions::register_loaded(&mut registry, sessions);
+        if writable {
+            crate::methods::sessions::register_loaded(&mut registry, sessions);
+        } else {
+            crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
+        }
         if writable {
             crate::methods::control::register(&mut registry, ctx.clone());
         }
