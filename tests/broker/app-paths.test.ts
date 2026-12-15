@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   appStateDirectory,
   brokerConfigPath,
+  brokerSocketOverride,
   brokerSocketPath,
   resolveAppPaths,
 } from "../../src/broker/app-paths.js";
@@ -78,5 +79,12 @@ describe("application paths", () => {
     });
     expect({ brokerSocketPath, appStateDirectory, brokerConfigPath }).toEqual(paths);
     expect(compatibilityPaths).toMatchObject(paths);
+  });
+
+  it("isolates the broker socket only through an absolute CYBERDECK_BROKER_SOCKET", () => {
+    expect(brokerSocketOverride({ CYBERDECK_BROKER_SOCKET: "/tmp/trial/broker.sock" })).toBe("/tmp/trial/broker.sock");
+    expect(brokerSocketOverride({ CYBERDECK_BROKER_SOCKET: "relative/broker.sock" })).toBeUndefined();
+    expect(brokerSocketOverride({ CYBERDECK_BROKER_SOCKET: "" })).toBeUndefined();
+    expect(brokerSocketOverride({})).toBeUndefined();
   });
 });

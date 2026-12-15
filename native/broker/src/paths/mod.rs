@@ -14,12 +14,16 @@ impl AppPaths {
     pub fn from_env() -> io::Result<Self> {
         let home =
             env::home_dir().ok_or_else(|| io::Error::other("Cannot resolve home directory"))?;
-        Ok(resolve_app_paths(
+        let mut paths = resolve_app_paths(
             env::consts::OS,
             &home,
             env::var_os("XDG_STATE_HOME").as_deref().map(Path::new),
             Some(getuid().as_raw()),
-        ))
+        );
+        if let Some(socket) = socket_override(env::var_os("CYBERDECK_BROKER_SOCKET").as_deref()) {
+            paths.broker_socket_path = socket;
+        }
+        Ok(paths)
     }
 
     pub fn broker_config_path(&self) -> PathBuf {
@@ -76,6 +80,15 @@ pub fn resolve_app_paths(
     }
 }
 
+/// `brokerSocketOverride` in app-paths.ts: an absolute CYBERDECK_BROKER_SOCKET isolates the broker
+/// socket the same way for the TS CLI and this binary; relative or empty values are ignored.
+pub fn socket_override(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    value
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .map(Path::to_owned)
+}
+
 // Node path.join resolves ".." lexically, even when the path doesn't exist.
 fn normalize(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
@@ -111,6 +124,18 @@ mod tests {
     struct Case {
         input: Input,
         expected: Value,
+    }
+
+    #[test]
+    fn socket_override_accepts_only_absolute_paths() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            socket_override(Some(OsStr::new("/tmp/x/broker.sock"))),
+            Some(PathBuf::from("/tmp/x/broker.sock"))
+        );
+        assert_eq!(socket_override(Some(OsStr::new("rel/broker.sock"))), None);
+        assert_eq!(socket_override(Some(OsStr::new(""))), None);
+        assert_eq!(socket_override(None), None);
     }
 
     #[test]

@@ -39,6 +39,16 @@ const paths = resolveAppPaths({
   ...(process.getuid === undefined ? {} : { uid: process.getuid() }),
 });
 
-export const brokerSocketPath = paths.brokerSocketPath;
+/**
+ * An absolute CYBERDECK_BROKER_SOCKET isolates a whole broker (CLI, clients and the spawned broker,
+ * TS or Rust) from the operator's. Changing HOME alone moves state but not the socket, so a trial
+ * broker on a temp HOME would otherwise answer — or stop — the live one.
+ */
+export function brokerSocketOverride(environment: Readonly<NodeJS.ProcessEnv>): string | undefined {
+  const value = environment.CYBERDECK_BROKER_SOCKET;
+  return value && isAbsolute(value) ? value : undefined;
+}
+
+export const brokerSocketPath = brokerSocketOverride(process.env) ?? paths.brokerSocketPath;
 export const appStateDirectory = paths.appStateDirectory;
 export const brokerConfigPath = paths.brokerConfigPath;
