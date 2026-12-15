@@ -15,7 +15,7 @@ publish = false
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value", "unbounded_depth"] }
 sha2 = { version = "0.10", features = ["asm"] }
 hex = "0.4"
 base64 = "0.22"
@@ -27,6 +27,9 @@ futures = "0.3"
 bytes = "1"
 memchr = "2"
 ryu-js = "1"
+serde_stacker = "0.1"
+icu_collator = "2"
+icu_locale = "2"
 libc = "0.2"
 nix = { version = "0.30", features = ["fs", "signal", "process", "term", "socket", "user", "ioctl", "poll"] }
 parking_lot = "0.12"
