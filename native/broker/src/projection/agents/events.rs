@@ -12,7 +12,7 @@ struct Summary {
 // receipts, audit history, submission hashes, or credential material.
 pub(super) struct Events {
     pub(super) subjects: Rows,
-    events: Vec<Value>,
+    head: u64,
     summary: HashMap<String, Summary>,
     live: HashMap<String, Value>,
     handoffs: Vec<Value>,
@@ -25,29 +25,26 @@ impl Events {
         Ok(events)
     }
 
-    fn project(
-        history: &crate::projection::sessions::history::History,
-        durable: usize,
-    ) -> store::Result<Self> {
+    fn project(history: &crate::projection::sessions::history::History) -> store::Result<Self> {
         let state = &history.state;
         let mut summary = HashMap::<String, Summary>::new();
-        let mut events = Vec::new();
-        history.events(|e| {
-            let s = summary.entry(text(&e["workerId"]).to_owned()).or_default();
-            s.last = num(&e["ordinal"]);
-            if e["state"] == "active" && pinned(e) {
-                s.unresolved += 1
-            }
-            events.push(compact(e));
-            Ok(())
-        })?;
-        for c in &state.checkpoints {
-            if c["state"] == "pending" {
-                summary
-                    .entry(text(&c["workerId"]).to_owned())
-                    .or_default()
-                    .pending += 1
-            }
+        let mut head = 0;
+        let mut query = history.db.prepare(
+            "SELECT worker,max(ordinal),sum(active AND pinned) FROM events GROUP BY worker",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let item = summary.entry(row.get(0)?).or_default();
+            item.last = row.get(1)?;
+            item.unresolved = row.get(2)?;
+            head = head.max(item.last);
+        }
+        let mut counts = history
+            .db
+            .prepare("SELECT worker,count(*) FROM pending GROUP BY worker")?;
+        let mut rows = counts.query([])?;
+        while let Some(row) = rows.next()? {
+            summary.entry(row.get(0)?).or_default().pending = row.get(1)?;
         }
         let live = state
             .liveness
@@ -61,13 +58,14 @@ impl Events {
             .cloned()
             .collect();
         handoffs.sort_by(|a, b| jsjson::locale_compare(text(&a["issuedAt"]), text(&b["issuedAt"])));
-        let subjects = state.subjects[..durable]
+        let subjects = state
+            .subjects
             .iter()
             .map(|s| (text(&s["subjectId"]).to_owned(), s.clone()))
             .collect();
         Ok(Self {
             subjects,
-            events,
+            head,
             summary,
             live,
             handoffs,
@@ -163,18 +161,53 @@ impl Agents {
         }
         let cursor = num(&p["cursor"]);
         let limit = num(&p["limit"]) as usize;
-        let start = data
-            .events
-            .partition_point(|e| num(&e["ordinal"]) <= cursor);
-        let mut matches = data.events[start..]
-            .iter()
-            .filter(|e| selected.contains(text(&e["workerId"])) && visible(e, p));
-        let events: Vec<_> = matches.by_ref().take(limit).collect();
-        let more = matches.next().is_some();
+        let (events, more) = self
+            .shared
+            .events(|history| {
+                // Seek in stable order. Evaluate filters against scalar columns and
+                // decode only the returned page, never the skipped report bodies.
+                let mut query = history.db.prepare_cached(
+                    "SELECT worker,kind,severity,page FROM events
+                 WHERE ordinal>? AND (? IS NULL OR wave=?)
+                 AND CASE ? WHEN 'all' THEN 1 WHEN 'unresolved' THEN active AND pinned
+                     WHEN 'resolved' THEN NOT active AND pinned ELSE active END
+                 ORDER BY ordinal,rowid",
+                )?;
+                let wave = p["waveId"].as_str();
+                let mut rows = query.query(rusqlite::params![
+                    cursor.min(i64::MAX as u64),
+                    wave,
+                    wave,
+                    text(&p["view"])
+                ])?;
+                let mut events = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let field = |i: usize| {
+                        row.get_ref(i)?
+                            .as_str()
+                            .map_err(|_| store::StoreError::Invalid("Invalid projected event"))
+                    };
+                    let matches = |k: &str, value: &str| {
+                        p.get(k).is_none_or(|v| array(v).iter().any(|e| e == value))
+                    };
+                    if !selected.contains(field(0)?)
+                        || !matches("kinds", field(1)?)
+                        || !matches("severities", field(2)?)
+                    {
+                        continue;
+                    }
+                    if events.len() == limit {
+                        return Ok((events, true));
+                    }
+                    events.push(jsjson::parse(field(3)?)?);
+                }
+                Ok((events, false))
+            })
+            .map_err(store_error)?;
         let next = if more {
             events.last().map(|e| num(&e["ordinal"]))
         } else {
-            data.events.last().map(|e| num(&e["ordinal"]))
+            Some(data.head)
         };
         let mut out = json!({"cursor":cursor,"nextCursor":cursor.max(next.unwrap_or_default()),"hasMore":more,
             "returned":events.len(),"view":p["view"],"state":state});
@@ -194,35 +227,17 @@ impl Agents {
             item["briefing"] = json!(briefing(h));
             out["handoffs"] = json!([item]);
         }
-        out["events"] = json!(events);
+        out["events"] = Value::Array(events);
         Ok(out)
     }
 }
 
-fn pinned(e: &Value) -> bool {
+pub(in crate::projection) fn pinned(e: &Value) -> bool {
     matches!(text(&e["kind"]), "EXCEPTION" | "DECISION_REQUEST")
         || e["interventionRequired"] == true
 }
 
-fn visible(e: &Value, p: &Value) -> bool {
-    if p.get("waveId").is_some_and(|v| v != &e["waveId"])
-        || p.get("kinds")
-            .is_some_and(|v| !array(v).contains(&e["kind"]))
-        || p.get("severities")
-            .is_some_and(|v| !array(v).contains(&e["severity"]))
-    {
-        return false;
-    }
-    let active = e["state"] == "active";
-    match text(&p["view"]) {
-        "all" => true,
-        "unresolved" => active && pinned(e),
-        "resolved" => !active && pinned(e),
-        _ => active,
-    }
-}
-
-fn compact(e: &Value) -> Value {
+pub(in crate::projection) fn compact(e: &Value) -> Value {
     let mut out = select(
         e,
         &[

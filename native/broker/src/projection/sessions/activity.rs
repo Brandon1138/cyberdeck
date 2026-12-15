@@ -1,7 +1,7 @@
 //! Coordination is authoritative. Capture the post-commit gap only in a
 //! private, disposable projection, keeping source keys and attribution proofs.
 use super::{
-    Result, Sessions, StoreError,
+    Result, StoreError, View as Sessions,
     backfill::Backfill,
     history::{History, Scratch},
     number, optional_json, rows, text, timestamp,

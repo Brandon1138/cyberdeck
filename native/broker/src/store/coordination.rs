@@ -1,3 +1,4 @@
+pub(crate) use super::replay::CoordinationCursor;
 use super::{
     JournalFold, Result, append_synced, files, number, replay::Log, require, string, wire,
 };

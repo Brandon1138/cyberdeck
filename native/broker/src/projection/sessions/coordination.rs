@@ -1,4 +1,4 @@
-use super::{Result, Sessions, history::History, millis, text};
+use super::{Result, View as Sessions, history::History, millis, text};
 use crate::jsjson;
 use crate::store::{
     WorkerCoordinationState,
@@ -7,7 +7,7 @@ use crate::store::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use uuid::Uuid;
+use uuid::Builder;
 
 const GRACE_MS: i64 = 15_000;
 
@@ -110,8 +110,18 @@ pub(super) fn migrate(sessions: &Sessions, state: &mut WorkerCoordinationState) 
             lease = json!({"state":"active","controller":c});
         }
         item["lease"] = lease;
+        // The same shadow registration may be projected again after an
+        // unrelated append. Keep its source key stable for this startup.
+        let hash = Sha256::digest(format!(
+            "{}:{}",
+            sessions.started_at,
+            text(&item["subjectId"])
+        ));
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash[..16]);
+        let audit_id = Builder::from_custom_bytes(id).into_uuid();
         state.audits.push(
-            json!({"operation":"register","actor":item["actor"],"auditId":Uuid::new_v4(),
+            json!({"operation":"register","actor":item["actor"],"auditId":audit_id,
             "subjectId":item["subjectId"],"occurredAt":sessions.started_at}),
         );
         state.subjects.push(item);

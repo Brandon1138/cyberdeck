@@ -1,19 +1,9 @@
-//! Agent-facing projections for an immutable copy. No lock database, append,
-//! recovery side effect or provider discovery belongs on these read paths.
-mod actors;
-mod catalog;
-mod control;
-mod events;
-mod migration;
-mod notifications;
-mod packets;
-mod pages;
-mod pins;
-mod records;
-mod scout;
-mod workflows;
-
-use super::shared::{Shared, archive_digest, iso, now_ms as now, source_digest, valid_datetime};
+//! Every handler holds one immutable generation of the borrowed projections.
+//! Swapping the Arc leaves in-flight readers safe. Cursor fences and independent
+//! stores survive a catalog or coordination write.
+use super::shared::{
+    Generation, Shared, archive_digest, iso, now_ms as now, source_digest, valid_datetime,
+};
 use crate::jsjson;
 use crate::protocol::{MethodResult, RpcError};
 use crate::store::{
@@ -33,49 +23,187 @@ type Lazy<T> = OnceLock<Result<T>>;
 
 pub(crate) struct Agents {
     shared: Arc<Shared>,
-    started: i64,
-    instructions: Mutex<InstructionStore>,
-    cursors: Mutex<HashMap<(String, String, String), u64>>,
-    catalog: Lazy<catalog::Catalog>,
-    inbox: Lazy<notifications::Inbox>,
-    events: Lazy<events::Events>,
-    control: Lazy<control::Control>,
-    runs: Lazy<Rows>,
-    messages: Lazy<HashMap<String, Vec<Value>>>,
+    current: Mutex<Arc<view::Agents>>,
 }
+
+pub(super) use view::{compact, pinned};
 
 impl Agents {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
-        let path = &shared.ctx.state_dir;
         Self {
-            started: shared.started,
-            instructions: Mutex::new(InstructionStore::new(path)),
-            cursors: Mutex::default(),
-            catalog: OnceLock::new(),
-            inbox: OnceLock::new(),
-            events: OnceLock::new(),
-            control: OnceLock::new(),
-            runs: OnceLock::new(),
-            messages: OnceLock::new(),
+            current: Mutex::new(Arc::new(view::Agents::new(shared.clone()))),
             shared,
         }
     }
-    fn root(&self) -> &Path {
-        &self.shared.ctx.state_dir
+
+    fn view(&self) -> Arc<view::Agents> {
+        let mut current = self.current.lock();
+        let generation = self.shared.generations();
+        if current.generation != generation {
+            *current = Arc::new(current.refresh(generation));
+        }
+        current.clone()
     }
-    fn config(&self) -> Result<Arc<jsjson::Document>> {
-        self.shared.config().map_err(internal)
-    }
-    pub(crate) fn instructions(&self, p: &Value) -> MethodResult {
-        let rows = self
-            .instructions
-            .lock()
-            .list(p["targetSessionId"].as_str())
-            .map_err(store_error)?;
-        Ok(Value::Array(rows))
+
+    // The page and the cached summary are selected separately. If a
+    // concurrent write crossed them, discard the mixed response and retry.
+    pub(crate) fn events(&self, p: &Value) -> MethodResult {
+        for _ in 0..3 {
+            let view = self.view();
+            let result = view.events(p);
+            if view.generation == self.shared.generations() {
+                return result;
+            }
+        }
+        Err(internal("Journal changed during validation"))
     }
 }
 
+macro_rules! reads {
+    ($($method:ident),*) => {
+        impl Agents {
+            $(pub(crate) fn $method(&self,p:&Value) -> MethodResult {
+                self.view().$method(p)
+            })*
+        }
+    }
+}
+reads!(
+    describe,
+    instructions,
+    peek,
+    notifications,
+    inspect,
+    scout,
+    packet,
+    threads,
+    thread,
+    changes,
+    participant_runs,
+    runs,
+    job,
+    jobs,
+    reports,
+    budget,
+    queue,
+    reconciliation,
+    resident
+);
+
+#[path = "agents"]
+mod view {
+    use super::*;
+    pub(in crate::projection) use events::{compact, pinned};
+    mod actors;
+    mod catalog;
+    mod control;
+    mod events;
+    mod migration;
+    mod notifications;
+    mod packets;
+    mod pages;
+    mod pins;
+    mod records;
+    mod scout;
+    mod workflows;
+
+    type Cursors = Mutex<HashMap<(String, String, String), u64>>;
+    pub(super) struct Agents {
+        pub(super) generation: Generation,
+        shared: Arc<Shared>,
+        started: i64,
+        instructions: Arc<Mutex<InstructionStore>>,
+        cursors: Arc<Cursors>,
+        catalog: Arc<Lazy<catalog::Catalog>>,
+        inbox: Lazy<notifications::Inbox>,
+        events: Lazy<events::Events>,
+        control: Arc<Lazy<control::Control>>,
+        runs: Arc<Lazy<Rows>>,
+        messages: Arc<Lazy<HashMap<String, Vec<Value>>>>,
+    }
+
+    impl Agents {
+        pub(super) fn new(shared: Arc<Shared>) -> Self {
+            Self {
+                generation: shared.generations(),
+                started: shared.started,
+                instructions: Arc::new(Mutex::new(InstructionStore::new(&shared.ctx.state_dir))),
+                cursors: Default::default(),
+                catalog: Default::default(),
+                inbox: OnceLock::new(),
+                events: OnceLock::new(),
+                control: Default::default(),
+                runs: Default::default(),
+                messages: Default::default(),
+                shared,
+            }
+        }
+
+        pub(super) fn refresh(&self, generation: Generation) -> Self {
+            Self {
+                generation,
+                catalog: if self.generation.catalog == generation.catalog {
+                    self.catalog.clone()
+                } else {
+                    // Drops retention, recovered Scout state and lazy turn truth.
+                    Default::default()
+                },
+                // Both depend on recovered sessions as well as durable custody.
+                inbox: OnceLock::new(),
+                events: OnceLock::new(),
+                shared: self.shared.clone(),
+                started: self.started,
+                instructions: self.instructions.clone(),
+                cursors: self.cursors.clone(),
+                control: self.control.clone(),
+                runs: self.runs.clone(),
+                messages: self.messages.clone(),
+            }
+        }
+        fn root(&self) -> &Path {
+            &self.shared.ctx.state_dir
+        }
+        fn config(&self) -> Result<Arc<jsjson::Document>> {
+            self.shared.config().map_err(internal)
+        }
+        pub(crate) fn instructions(&self, p: &Value) -> MethodResult {
+            let rows = self
+                .instructions
+                .lock()
+                .list(p["targetSessionId"].as_str())
+                .map_err(store_error)?;
+            Ok(Value::Array(rows))
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::projection::{context::ReadContext, shared::Cache};
+
+        #[test]
+        fn cursor_fences_outlive_views_and_only_catalog_dependencies_replace_truth() {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = Shared::new(Arc::new(ReadContext {
+                state_dir: dir.path().to_owned(),
+            }));
+            let agents = super::super::Agents::new(shared.clone());
+            let original = agents.view();
+            let cursor = ("actor".into(), "thread".into(), "card".into());
+            original.cursors.lock().insert(cursor.clone(), 99);
+            shared.invalidate(Cache::Replay);
+            let replay = agents.view();
+            assert!(!Arc::ptr_eq(&original, &replay));
+            assert!(Arc::ptr_eq(&original.catalog, &replay.catalog));
+            shared.invalidate(Cache::Catalog);
+            let catalog = agents.view();
+            assert!(!Arc::ptr_eq(&replay.catalog, &catalog.catalog));
+            shared.invalidate(Cache::Config);
+            let config = agents.view();
+            assert!(!Arc::ptr_eq(&catalog.catalog, &config.catalog));
+            assert_eq!(config.cursors.lock()[&cursor], 99);
+        }
+    }
+}
 fn cached<T>(cell: &Lazy<T>, init: impl FnOnce() -> Result<T>) -> Result<&T> {
     cell.get_or_init(init)
         .as_ref()
