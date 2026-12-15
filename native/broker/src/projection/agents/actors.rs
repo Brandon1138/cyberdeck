@@ -2,7 +2,7 @@ use super::*;
 
 /// One binding key, one controller. Never substitute a peer's primary for it.
 pub(super) fn controller(binding: &Value) -> String {
-    let identity = crate::projection::sessions::coordination::orchestrator_controller(binding);
+    let identity = Agents::controller_identity(binding);
     text(&identity["controllerId"]).to_owned()
 }
 
@@ -20,6 +20,11 @@ pub(super) fn allows(b: &Value, cap: &str, id: Option<&str>, cwd: Option<&str>) 
 }
 
 impl Agents {
+    /// Expose the same total derivation used for Fleet and lease migration.
+    pub(crate) fn controller_identity(binding: &Value) -> Value {
+        crate::projection::sessions::coordination::orchestrator_controller(binding)
+    }
+
     fn binding(&self, id: &str) -> Result<Option<Value>> {
         self.shared
             .bindings

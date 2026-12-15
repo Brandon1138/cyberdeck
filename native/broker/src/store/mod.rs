@@ -136,6 +136,8 @@ pub use coordination::{LeaseStore, WorkerCoordinationState, WorkerCoordinationSt
 pub mod notifications;
 pub use notifications::OrchestratorNotificationStore;
 mod bindings;
+pub mod orchestrator_grants;
+pub mod worker_preferences;
 pub use bindings::OrchestratorStore;
 mod activity;
 mod activity_index;

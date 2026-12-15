@@ -1,10 +1,13 @@
+use super::orchestrator_grants::{parse_binding, parse_with_lineage};
 use super::{
     JournalFold, Result, StoreError, ValidatedJournal, list, number, require, string, wire,
 };
 use indexmap::{IndexMap, IndexSet};
+use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Weak};
 
 const RESIDENT: &str = "resident:strigoi";
 #[derive(Default)]
@@ -53,19 +56,8 @@ impl JournalFold for Ordinary {
             state.remove_index(key)?;
             state.latest.shift_remove(key);
         } else {
-            let mut row = wire::parse("binding", &raw).map_err(|_| {
-                StoreError::diagnostic(
-                    "STORE_CORRUPT",
-                    wire::diagnostics("binding", &raw, false),
-                    None,
-                )
-            })?;
+            let row = parse_binding(&raw)?;
             let key = string(&row, "key")?.to_owned();
-            let peer = key.ends_with(&format!(":peer:{}", string(&row, "sessionId")?));
-            if row.get("kind").is_none() {
-                row["kind"] = if peer { "peer" } else { "primary" }.into();
-            }
-            require((row["kind"] != "peer" || peer) && row.get("resident").is_none())?;
             state.remove_index(&key)?;
             state
                 .keys_by_session
@@ -100,7 +92,7 @@ impl JournalFold for ResidentFold {
         if line.is_empty() {
             return Ok(());
         }
-        let mut row = wire::parse("resident", &*crate::jsjson::document(line)?)?;
+        let mut row = parse_with_lineage("resident", &*crate::jsjson::document(line)?)?;
         let next = row["state"].take();
         let expected = number(&state.state, "revision");
         require(
@@ -209,7 +201,40 @@ fn validate_advance(previous: &Value, next: &Value) -> Result<()> {
     Ok(())
 }
 
+type Authorities = HashMap<PathBuf, Weak<ReentrantMutex<()>>>;
+static AUTHORITIES: LazyLock<Mutex<Authorities>> = LazyLock::new(Mutex::default);
+
+/// Resolve aliases even when the last components have yet to be created.
+fn canonical(path: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        if component == std::path::Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(component);
+        }
+    }
+    let mut missing = vec![];
+    let mut existing = resolved.as_path();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut root) => {
+                root.extend(missing.into_iter().rev());
+                return Ok(root);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && existing.file_name().is_some() =>
+            {
+                missing.push(existing.file_name().expect("checked above"));
+                existing = existing.parent().expect("absolute child");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 pub struct OrchestratorStore {
+    state: PathBuf,
     ordinary: ValidatedJournal<Ordinary>,
     resident: ValidatedJournal<ResidentFold>,
 }
@@ -217,10 +242,86 @@ impl OrchestratorStore {
     pub fn new(state: &Path) -> Self {
         let dir = state.join("orchestration");
         Self {
+            state: state.into(),
             ordinary: ValidatedJournal::new(dir.join("bindings.jsonl"), Ordinary),
             resident: ValidatedJournal::new(dir.join("strigoi/records.jsonl"), ResidentFold),
         }
     }
+    /// Attention must classify activation reentry before reserving its
+    /// per-controller queue. A detached thread never inherits ownership.
+    pub fn binding_authority_held(state: &Path) -> Result<bool> {
+        let key = canonical(state)?;
+        Ok(AUTHORITIES
+            .lock()
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .is_some_and(|authority| authority.is_owned_by_current_thread()))
+    }
+
+    /// Shared by ordinary, resident and evidence transactions. Only run
+    /// synchronous work on this blocking thread. Acquire admission first.
+    pub fn with_binding_authority<T>(state: &Path, work: impl FnOnce() -> T) -> Result<T> {
+        let key = canonical(state)?;
+        let authority = {
+            let mut map = AUTHORITIES.lock();
+            map.retain(|_, slot| slot.strong_count() != 0);
+            let slot = map.entry(key).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(ReentrantMutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let guard = authority.lock();
+        let value = work();
+        ReentrantMutexGuard::unlock_fair(guard);
+        Ok(value)
+    }
+
+    pub fn with_authority<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        Self::with_binding_authority(&self.state.clone(), || work(self))
+    }
+
+    pub fn put(&mut self, binding: &Value) -> Result<()> {
+        let row = parse_binding(binding)?;
+        if row["kind"] == "resident" || row["key"] == RESIDENT {
+            return Err(resident_cas_required());
+        }
+        let key = string(&row, "key")?;
+        let id = string(&row, "sessionId")?;
+        self.with_authority(|store| {
+            let established = store.ordinary.read_selected(|b| {
+                b.latest.get(key).is_some_and(|v| v["sessionId"] == id)
+                    && b.keys_by_session
+                        .get(id)
+                        .is_some_and(|keys| keys.len() == 1)
+            })?;
+            if established {
+                // A corrupt resident shard must not disable unrelated existing grants.
+                store.check_session(id)?;
+            } else if store.resident()?.is_some_and(|r| r["sessionId"] == id) {
+                return Err(StoreError::diagnostic(
+                    "STRIGOI_SESSION_CONFLICT",
+                    "Resident session conflicts with ordinary binding",
+                    None,
+                ));
+            }
+            // No CAS token or tail rewrite in the ordinary TS journal.
+            store.ordinary.append(&row, None)
+        })?
+    }
+
+    pub fn reset(&mut self, key: &str, at: &str) -> Result<()> {
+        if key == RESIDENT {
+            return Err(resident_cas_required());
+        }
+        let row = wire::parse(
+            "reset",
+            &json!({"recordType":"reset","key":key,"resetAt":at}),
+        )?;
+        self.with_authority(|s| s.ordinary.append(&row, None))?
+    }
+
     fn select_resident<T>(&mut self, select: impl FnOnce(&Resident) -> T) -> Result<T> {
         let (active, value) = self
             .resident
@@ -266,12 +367,15 @@ impl OrchestratorStore {
         self.select_resident(|s| s.state.get("activeBinding").cloned())
     }
     pub fn resident_state(&mut self) -> Result<Value> {
-        self.select_resident(|s| s.state.clone())
+        self.with_authority(|s| s.select_resident(|r| r.state.clone()))?
     }
     pub fn retention_pins(&mut self) -> Result<IndexSet<String>> {
-        self.select_resident(|s| s.pins.clone())
+        self.with_authority(|s| s.select_resident(|r| r.pins.clone()))?
     }
     pub fn list(&mut self) -> Result<Vec<Value>> {
+        self.with_authority(Self::list_locked)?
+    }
+    fn list_locked(&mut self) -> Result<Vec<Value>> {
         let mut rows: Vec<_> = self
             .ordinary
             .read_selected(|b| b.latest.values().cloned().collect())?;
@@ -295,7 +399,7 @@ impl OrchestratorStore {
         }
         Ok(rows)
     }
-    fn checked(&mut self, ordinary: Value) -> Result<Option<Value>> {
+    fn check_session(&mut self, id: &str) -> Result<()> {
         match self.resident() {
             Ok(_)
             | Err(StoreError::Diagnostic {
@@ -305,14 +409,17 @@ impl OrchestratorStore {
             Err(StoreError::Diagnostic {
                 code: "STRIGOI_SESSION_CONFLICT",
                 ..
-            }) if self.resident.read_selected(|s| {
-                s.state["activeBinding"]["sessionId"] != ordinary["sessionId"]
-            })? => {}
+            }) if self
+                .resident
+                .read_selected(|s| s.state["activeBinding"]["sessionId"] != id)? => {}
             Err(e) => return Err(e),
         }
-        Ok(Some(ordinary))
+        Ok(())
     }
     pub fn get(&mut self, key: &str) -> Result<Option<Value>> {
+        self.with_authority(|s| s.get_locked(key))?
+    }
+    fn get_locked(&mut self, key: &str) -> Result<Option<Value>> {
         if key == RESIDENT {
             return self.resident();
         }
@@ -320,14 +427,31 @@ impl OrchestratorStore {
             .ordinary
             .read_selected(|b| b.latest.get(key).cloned())?
         {
-            Some(row) => self.checked(row),
+            Some(row) => {
+                self.check_session(string(&row, "sessionId")?)?;
+                Ok(Some(row))
+            }
             None => Ok(None),
         }
     }
     pub fn find_by_session_id(&mut self, id: &str) -> Result<Option<Value>> {
+        self.with_authority(|s| s.find_locked(id))?
+    }
+    fn find_locked(&mut self, id: &str) -> Result<Option<Value>> {
         match self.ordinary.read_selected(|b| b.find(id).cloned())? {
-            Some(row) => self.checked(row),
+            Some(row) => {
+                self.check_session(string(&row, "sessionId")?)?;
+                Ok(Some(row))
+            }
             None => Ok(self.resident()?.filter(|r| r["sessionId"] == id)),
         }
     }
+}
+
+fn resident_cas_required() -> StoreError {
+    StoreError::diagnostic(
+        "INTERNAL_ERROR",
+        "Resident binding requires Strigoi CAS",
+        None,
+    )
 }
