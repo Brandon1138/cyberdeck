@@ -1,6 +1,7 @@
 //! Direct Phase 1 replay. Uses B2's actual TS seeds and substitutions, with
 //! no broker process, sockets, provider state, or pre-existing HOME.
 use cyberdeck_broker::{
+    jsjson,
     methods::sessions::{METHODS, Model, handle},
     projection::{context::ReadContext, sessions::Sessions},
 };
@@ -68,11 +69,11 @@ fn normalize(dir: &Path, input: Value) -> Value {
         .stdin
         .take()
         .unwrap()
-        .write_all(&serde_json::to_vec(&input).unwrap())
+        .write_all(jsjson::stringify(&input).unwrap().as_bytes())
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
-    serde_json::from_slice(&result.stdout).unwrap()
+    jsjson::parse_slice(&result.stdout).unwrap()
 }
 
 // Avoid printing hundreds of kilobytes for one divergent record.
@@ -114,7 +115,7 @@ fn direct_b2_sessions() {
     let mut status = 0;
     for name in ["empty", "errors", "sessions", "fleet", "local", "big-state"] {
         let path = repo().join(format!("test/fixtures/broker-parity/golden/{name}.json"));
-        let oracle: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let oracle: Value = jsjson::parse_slice(&fs::read(path).unwrap()).unwrap();
         let scenario = &oracle["scenario"];
         let state_dir = dir.path().join(scenario["seed"].as_str().unwrap());
         let registry = Arc::new(Sessions::open(Arc::new(ReadContext { state_dir })).unwrap());
@@ -217,7 +218,7 @@ fn retention_respects_resident_and_packet_sources_and_fails_closed() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected: Value = jsjson::parse_slice(&output.stdout).unwrap();
     let check = |count: usize| {
         let before = fingerprint(root);
         let registry = Sessions::open(Arc::new(ReadContext {
@@ -299,15 +300,15 @@ fn request_diagnostics_match_ts_handlers() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let cases: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(cases.len(), 198);
+    let cases = jsjson::parse_slice(&output.stdout).unwrap();
+    assert_eq!(cases.as_array().unwrap().len(), 198);
     let model = Model::new(Arc::new(
         Sessions::open(Arc::new(ReadContext {
             state_dir: dir.path().to_owned(),
         }))
         .unwrap(),
     ));
-    for case in cases {
+    for case in cases.as_array().unwrap() {
         let result = handle(&model, case["name"].as_str().unwrap(), &case["params"]);
         let error = result.err().filter(|e| e.code == "INVALID_REQUEST");
         assert_eq!(
@@ -368,7 +369,7 @@ fn budgets_match_ts_for_terminal_workers() {
         String::from_utf8_lossy(&output.stderr)
     );
     let before = fingerprint(dir.path());
-    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected: Value = jsjson::parse_slice(&output.stdout).unwrap();
     let sessions = Sessions::open(Arc::new(ReadContext {
         state_dir: dir.path().to_owned(),
     }))

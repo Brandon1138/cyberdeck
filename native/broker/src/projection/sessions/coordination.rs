@@ -1,9 +1,9 @@
 use super::{Result, Sessions, history::History, millis, text};
+use crate::jsjson;
 use crate::store::{
     WorkerCoordinationState,
     coordination::{LegacyWorkerCoordination, migrate_legacy_worker_sessions},
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -13,23 +13,19 @@ const GRACE_MS: i64 = 15_000;
 
 fn bounded_key(key: &str) -> String {
     const MAX: usize = 256 - "orchestrator:".len();
-    if key.encode_utf16().count() <= MAX {
+    if jsjson::utf16_len(key) <= MAX {
         return key.to_owned();
     }
-    let head: Vec<_> = key
-        .encode_utf16()
-        .take(MAX - ":sha256:".len() - 64)
-        .collect();
+    let head = jsjson::utf16_slice(key, 0, Some((MAX - ":sha256:".len() - 64) as isize));
     format!(
-        "{}:sha256:{}",
-        String::from_utf16_lossy(&head),
-        hex::encode(Sha256::digest(key))
+        "{head}:sha256:{}",
+        hex::encode(Sha256::digest(jsjson::node_utf8(key).as_bytes()))
     )
 }
 
 /// Same total derivation for primary, peer and resident. Only the family
 /// uses the primary key. Never grant a peer its primary's controller id.
-pub fn orchestrator_controller(binding: &Value) -> Value {
+pub(in crate::projection) fn orchestrator_controller(binding: &Value) -> Value {
     let key = text(&binding["key"]);
     let family = if binding["kind"] == "peer" {
         key.rsplit_once(":peer:")
@@ -57,7 +53,7 @@ pub(super) fn owner(b: &Value) -> Value {
 }
 
 // Migration sees original lifecycle labels, before registry recovery.
-pub(super) fn legacy_record(row: &Value) -> Value {
+pub(in crate::projection) fn legacy_record(row: &Value) -> Value {
     [
         "id",
         "kind",
@@ -130,7 +126,6 @@ struct View {
 }
 
 pub(super) struct Coordination {
-    pub pending: Mutex<Option<History>>,
     workers: Vec<View>,
     pub budgets: HashMap<String, Value>,
 }
@@ -178,7 +173,7 @@ fn deadlines(sessions: &Sessions, observations: &[Value]) -> HashMap<String, Opt
 }
 
 impl Coordination {
-    pub fn new(sessions: &Sessions, mut history: History) -> Result<Self> {
+    pub fn new(sessions: &Sessions, history: &mut History) -> Result<Self> {
         let state = &mut history.state;
         migrate(sessions, state)?;
         let observed = deadlines(sessions, &state.liveness);
@@ -244,26 +239,7 @@ impl Coordination {
                 terminal,
             });
         }
-        // Keep only attribution data for the pending projection. In particular
-        // it must not need a lease or any controller credentials.
-        state.receipts.clear();
-        state.checkpoints.clear();
-        state.liveness.clear();
-        for subject in &mut state.subjects {
-            if let Some(fields) = subject.as_object_mut() {
-                fields.retain(|name, _| {
-                    matches!(
-                        name.as_str(),
-                        "subjectId" | "subjectKind" | "resources" | "budget"
-                    )
-                });
-            }
-        }
-        Ok(Self {
-            pending: Mutex::new(Some(history)),
-            workers,
-            budgets,
-        })
+        Ok(Self { workers, budgets })
     }
 
     pub fn next_deadline(&self, now: i64) -> Option<i64> {

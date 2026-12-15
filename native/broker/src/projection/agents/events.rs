@@ -20,25 +20,28 @@ pub(super) struct Events {
 
 impl Events {
     fn load(model: &Agents) -> Result<Self> {
-        let state = store::WorkerCoordinationStore::new(model.root())
-            .replay_copy()
-            .map_err(store_error)?;
-        drop(state.audits);
-        drop(state.receipts);
+        let mut events = model.shared.events(Self::project).map_err(store_error)?;
+        migration::recover(model, &mut events.subjects, &mut events.live)?;
+        Ok(events)
+    }
+
+    fn project(
+        history: &crate::projection::sessions::history::History,
+        durable: usize,
+    ) -> store::Result<Self> {
+        let state = &history.state;
         let mut summary = HashMap::<String, Summary>::new();
-        let events = state
-            .events
-            .iter()
-            .map(|e| {
-                let s = summary.entry(text(&e["workerId"]).to_owned()).or_default();
-                s.last = num(&e["ordinal"]);
-                if e["state"] == "active" && pinned(e) {
-                    s.unresolved += 1
-                }
-                compact(e)
-            })
-            .collect();
-        for c in state.checkpoints {
+        let mut events = Vec::new();
+        history.events(|e| {
+            let s = summary.entry(text(&e["workerId"]).to_owned()).or_default();
+            s.last = num(&e["ordinal"]);
+            if e["state"] == "active" && pinned(e) {
+                s.unresolved += 1
+            }
+            events.push(compact(e));
+            Ok(())
+        })?;
+        for c in &state.checkpoints {
             if c["state"] == "pending" {
                 summary
                     .entry(text(&c["workerId"]).to_owned())
@@ -46,28 +49,22 @@ impl Events {
                     .pending += 1
             }
         }
-        let mut live = state
+        let live = state
             .liveness
-            .into_iter()
-            .map(|l| (text(&l["controller"]["controllerId"]).to_owned(), l))
+            .iter()
+            .map(|l| (text(&l["controller"]["controllerId"]).to_owned(), l.clone()))
             .collect();
         let mut handoffs: Vec<_> = state
             .handoffs
-            .into_iter()
+            .iter()
             .filter(|h| h["state"] == "pending")
+            .cloned()
             .collect();
-        handoffs.sort_by(|a, b| text(&a["issuedAt"]).cmp(text(&b["issuedAt"])));
-        let mut subjects = state
-            .subjects
-            .into_iter()
-            .map(|mut s| {
-                if let Some(fields) = s["lease"].as_object_mut() {
-                    fields.shift_remove("tokenHash");
-                }
-                (text(&s["subjectId"]).to_owned(), s)
-            })
+        handoffs.sort_by(|a, b| jsjson::locale_compare(text(&a["issuedAt"]), text(&b["issuedAt"])));
+        let subjects = state.subjects[..durable]
+            .iter()
+            .map(|s| (text(&s["subjectId"]).to_owned(), s.clone()))
             .collect();
-        migration::recover(model, &mut subjects, &mut live)?;
         Ok(Self {
             subjects,
             events,

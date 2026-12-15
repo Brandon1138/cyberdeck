@@ -3,3 +3,4 @@
 pub mod agents;
 pub mod context;
 pub mod sessions;
+pub(crate) mod shared;

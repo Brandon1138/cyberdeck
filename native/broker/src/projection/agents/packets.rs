@@ -4,7 +4,12 @@ use std::io::Read;
 
 impl Agents {
     pub(crate) fn resident(&self, _: &Value) -> MethodResult {
-        let state = self.bindings.lock().resident_state().map_err(store_error)?;
+        let state = self
+            .shared
+            .bindings
+            .lock()
+            .resident_state()
+            .map_err(store_error)?;
         let id = state["activeBinding"]["sessionId"]
             .as_str()
             .or_else(|| state["transition"]["successor"]["sessionId"].as_str());
@@ -19,7 +24,7 @@ impl Agents {
         if let Some(id) = id
             && let Some(runtime) = self.catalog()?.get(id)
         {
-            out["runtime"] = runtime.clone()
+            out["runtime"] = runtime.as_ref().clone()
         }
         // A shadow reader cannot claim ownership or a ready runtime.
         out["ownership"] = json!(if id.is_some() { "unknown" } else { "none" });
@@ -40,7 +45,12 @@ impl Agents {
     }
     pub(crate) fn packet(&self, p: &Value) -> MethodResult {
         let id = text(&p["actorSessionId"]);
-        let state = self.bindings.lock().resident_state().map_err(store_error)?;
+        let state = self
+            .shared
+            .bindings
+            .lock()
+            .resident_state()
+            .map_err(store_error)?;
         let b = &state["activeBinding"];
         if b["sessionId"] != id || self.session(id)?["generation"] != state["activeGeneration"] {
             return Err(code("STRIGOI_STALE_INCARNATION"));
@@ -54,7 +64,14 @@ impl Agents {
         }
         let page = self.packet_page(reference, p["cursor"].as_str())?;
         // Never publish evidence on a different incarnation after I/O.
-        if self.bindings.lock().resident_state().map_err(store_error)? != state {
+        if self
+            .shared
+            .bindings
+            .lock()
+            .resident_state()
+            .map_err(store_error)?
+            != state
+        {
             return Err(code("STRIGOI_STALE_INCARNATION"));
         }
         Ok(page)
@@ -71,7 +88,7 @@ impl Agents {
         }
         let count = num(&packet["sourceCount"]);
         let v2 = packet["schemaVersion"] == 2;
-        if text(&packet["prose"]).len() > 32768
+        if jsjson::node_utf8(text(&packet["prose"])).len() > 32768
             || (count == 0) != packet["inventory"].is_null()
             || (v2 && count != 0) != packet.get("inventoryPages").is_some()
         {
@@ -105,7 +122,7 @@ impl Agents {
             if bytes > 32768 {
                 return Err(internal("STRIGOI_SOURCE_TOO_LARGE"));
             }
-            source["text"] = json!(content);
+            source["text"] = jsjson::from_utf16(content.encode_utf16()).into();
             sources.push(source);
         }
         out["sources"] = Value::Array(sources);
@@ -176,7 +193,8 @@ impl Agents {
             let bytes = URL_SAFE_NO_PAD
                 .decode(s.strip_prefix("v2:").ok_or_else(invalid)?)
                 .map_err(|_| invalid())?;
-            let token: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let token =
+                jsjson::document(&String::from_utf8_lossy(&bytes)).map_err(|_| invalid())?;
             let index = token["index"].as_u64().ok_or_else(invalid)?;
             let nodes = token["path"].as_array().ok_or_else(invalid)?;
             if token.as_object().is_none_or(|o| o.len() != 3)
@@ -263,18 +281,11 @@ impl Agents {
     }
 
     pub(super) fn source_text(&self, row: &Value) -> Result<String> {
-        let key = json!([
-            row["kind"],
-            row["id"],
-            row["revision"],
-            row["sha256"],
-            row["part"]
-        ]);
         if row.get("text").is_some()
             || !row["sessionIds"].is_array()
             || !row["part"].is_number()
             || !row["sha256"].is_string()
-            || row["coverageSourceId"] != digest(&store::stringify(&key).map_err(store_error)?)
+            || row["coverageSourceId"] != source_digest(row, true).map_err(store_error)?
         {
             return Err(internal("STRIGOI_SOURCE_CORRUPT"));
         }
@@ -297,7 +308,7 @@ impl Agents {
         .ok_or_else(|| {
             RpcError::new("ARTIFACT_MISSING", format!("Artifact {id} does not exist"))
         })?;
-        let raw: Value = serde_json::from_reader(metadata.take(1024 * 1024)).map_err(internal)?;
+        let raw = jsjson::document_reader(metadata.take(1024 * 1024)).map_err(internal)?;
         let corrupt = || {
             RpcError::new(
                 "ARTIFACT_CORRUPT",
@@ -363,7 +374,7 @@ fn invalid() -> RpcError {
     internal("STRIGOI_INVALID_CURSOR")
 }
 fn decode_record(name: &str, body: &str) -> MethodResult {
-    records::parse(name, &serde_json::from_str(body).map_err(internal)?)
+    records::parse(name, &*jsjson::document(body).map_err(internal)?)
 }
 pub(super) fn references(state: &Value) -> impl Iterator<Item = &Value> {
     [&state["latestPacket"], &state["transition"]["packet"]]

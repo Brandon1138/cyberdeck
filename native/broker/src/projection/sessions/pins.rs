@@ -1,7 +1,11 @@
 //! Startup retention is conditional on the integrity of Strigoi's evidence.
 //! Read only files inside the copy. A damaged reference inhibits retirement.
 use super::{Result, StoreError, rows, text, valid_uuid};
-use crate::store::{complete_jsonl_lines, stringify};
+use crate::{
+    jsjson::{self, Document, clone_value, stringify},
+    projection::shared::{archive_digest, source_digest},
+    store::complete_jsonl_lines,
+};
 use indexmap::IndexSet;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -43,7 +47,7 @@ fn artifact(root: &Path, reference: &Value, limit: u64) -> Result<String> {
     dir(&root, "metadata")?;
     dir(&root, "sha256")?;
     let meta = optional(&root.join("metadata"), &format!("{id}.json"))?.ok_or(BAD)?;
-    let raw: Value = serde_json::from_str(&meta)?;
+    let raw = jsjson::document(&meta)?;
     let descriptor = &raw["descriptor"];
     let file = root.join("sha256").join(digest);
     let info = fs::symlink_metadata(&file)?;
@@ -72,20 +76,13 @@ fn add_ids(pins: &mut IndexSet<String>, ids: &Value) -> Result<()> {
 
 fn source(root: &Path, pins: &mut IndexSet<String>, row: &Value) -> Result<String> {
     add_ids(pins, &row["sessionIds"])?;
-    let key = json!([
-        row["kind"],
-        row["id"],
-        row["revision"],
-        row["sha256"],
-        row["part"]
-    ]);
-    check(row["coverageSourceId"] == hash(&key)? && row.get("text").is_none())?;
+    check(row["coverageSourceId"] == source_digest(row, true)? && row.get("text").is_none())?;
     artifact(root, &row["copy"], 32768)
 }
 
 // Walk both the linked legacy inventory and the v2 tree in page order.
 fn packet(root: &Path, pins: &mut IndexSet<String>, reference: &Value) -> Result<()> {
-    let manifest: Value = serde_json::from_str(&artifact(root, reference, 256 * 1024)?)?;
+    let manifest = jsjson::document(&artifact(root, reference, 256 * 1024)?)?;
     let v2 = manifest["schemaVersion"] == 2;
     check(
         (v2 || manifest["schemaVersion"] == 1) && manifest["coverageId"] == reference["coverageId"],
@@ -95,7 +92,7 @@ fn packet(root: &Path, pins: &mut IndexSet<String>, reference: &Value) -> Result
         return check(manifest["inventory"].is_null());
     }
     let mut work = vec![(
-        manifest["inventory"].clone(),
+        Document(clone_value(&manifest["inventory"])),
         if v2 {
             manifest["inventoryPages"].as_u64().ok_or(BAD)?
         } else {
@@ -106,15 +103,15 @@ fn packet(root: &Path, pins: &mut IndexSet<String>, reference: &Value) -> Result
     let mut offset = 0;
     while let Some((next, n)) = work.pop() {
         check(seen.insert(text(&next["artifactId"]).to_owned()))?;
-        let item: Value = serde_json::from_str(&artifact(root, &next, 256 * 1024)?)?;
+        let item = jsjson::document(&artifact(root, &next, 256 * 1024)?)?;
         let page = if !v2 {
             if let Some(next) = item.get("next") {
-                work.push((next.clone(), 0))
+                work.push((Document(clone_value(next)), 0))
             }
             item
         } else if n == 1 {
             check(item["offset"] == offset)?;
-            let page: Value = serde_json::from_str(&artifact(root, &item["page"], 256 * 1024)?)?;
+            let page = jsjson::document(&artifact(root, &item["page"], 256 * 1024)?)?;
             check(page.get("next").is_none())?;
             page
         } else {
@@ -122,7 +119,7 @@ fn packet(root: &Path, pins: &mut IndexSet<String>, reference: &Value) -> Result
             for child in [&item["right"], &item["left"]] {
                 let length = child["count"].as_u64().filter(|v| *v > 0).ok_or(BAD)?;
                 size = size.checked_add(length).ok_or(BAD)?;
-                work.push((child["ref"].clone(), length));
+                work.push((Document(clone_value(&child["ref"])), length));
             }
             check(size == n)?;
             continue;
@@ -143,7 +140,7 @@ fn safety(root: &Path, pins: &mut IndexSet<String>) -> Result<()> {
     let Some(body) = optional(root, "evidence-safety.json")? else {
         return check(optional(root, "evidence-safety.json.initialized")?.is_none());
     };
-    let envelope: Value = serde_json::from_str(&body)?;
+    let envelope = jsjson::document(&body)?;
     let state = &envelope["state"];
     check(state["schemaVersion"] == 1 && envelope["sha256"] == hash(state)?)?;
     add_ids(pins, &state["retainedSessionIds"])?;
@@ -166,7 +163,7 @@ fn archive(root: &Path, mut add: impl FnMut(&Value) -> Result<()>) -> Result<()>
     let base = optional(root, "sources.json")?;
     if let Some(body) = &base {
         check(matches!(marker.as_deref(), Some("1\n" | "2\n")))?;
-        let record: Value = serde_json::from_str(body)?;
+        let record = jsjson::document(body)?;
         check(record["schemaVersion"] == 1 && record["sha256"] == hash(&record["sources"])?)?;
         for entry in record["sources"].as_array().ok_or(BAD)? {
             add(entry)?
@@ -182,7 +179,7 @@ fn archive(root: &Path, mut add: impl FnMut(&Value) -> Result<()>) -> Result<()>
     check(
         base.is_some() && ready.as_deref() == Some("1\n") && fs::symlink_metadata(&path)?.is_file(),
     )?;
-    let head: Value = serde_json::from_str(&body)?;
+    let head = jsjson::document(&body)?;
     let mut previous = hash(&json!([]))?;
     let mut n = 0u64;
     let mut confirmed = head["count"] == 0 && head["sha256"] == previous;
@@ -190,10 +187,10 @@ fn archive(root: &Path, mut add: impl FnMut(&Value) -> Result<()>) -> Result<()>
         if line.is_empty() {
             return Ok(());
         }
-        let row: Value = serde_json::from_str(line)?;
+        let row = jsjson::document(line)?;
         let entries = row["sources"].as_array().ok_or(BAD)?;
         check(!entries.is_empty() && row["previous"] == previous)?;
-        previous = hash(&json!({"previous":previous,"sources":entries}))?;
+        previous = archive_digest(&previous, &row["sources"])?;
         check(row["sha256"] == previous)?;
         for entry in entries {
             add(entry)?
@@ -213,18 +210,13 @@ pub(super) fn extend(root: &Path, state: &Value, pins: &mut IndexSet<String>) ->
     dir(&root.join("orchestration"), "strigoi")?;
     let store = root.join("orchestration/strigoi");
     safety(&store, pins)?;
-    let mut groups = HashMap::<String, BTreeMap<u64, Value>>::new();
+    let mut groups = HashMap::<String, BTreeMap<u64, Document>>::new();
     archive(&store, |row| {
-        let key = hash(&json!([
-            row["kind"],
-            row["id"],
-            row["revision"],
-            row["sha256"]
-        ]))?;
+        let key = source_digest(row, false)?;
         let entry = groups.entry(key).or_default();
         check(
             entry
-                .insert(row["part"].as_u64().ok_or(BAD)?, row.clone())
+                .insert(row["part"].as_u64().ok_or(BAD)?, Document(clone_value(row)))
                 .is_none(),
         )
     })?;
@@ -234,7 +226,7 @@ pub(super) fn extend(root: &Path, state: &Value, pins: &mut IndexSet<String>) ->
         for (index, (part, row)) in group.into_iter().enumerate() {
             check(part == index as u64)?;
             digest.update(source(root, pins, &row)?);
-            expected = row["sha256"].clone();
+            expected = row["sha256"].as_str().ok_or(BAD)?.into();
         }
         check(expected == hex::encode(digest.finalize()))?;
     }

@@ -83,7 +83,9 @@ fn card(body: &str) -> Option<String> {
         "CAVEAT",
         "NEXT PROBE",
     ];
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = jsjson::from_utf16(body.encode_utf16())
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let last = normalized.rsplit("CYBERDECK_SCOUT_CARD_BEGIN").next()?;
     let content = last.split("CYBERDECK_SCOUT_CARD_END").next()?;
     let mut sections = HashMap::new();
@@ -154,7 +156,7 @@ fn legacy(body: &str) -> Option<()> {
     };
     let json = json.trim_end();
     let json = json.strip_suffix("```").unwrap_or(json).trim();
-    let report = records::parse("report", &serde_json::from_str(json).ok()?).ok()?;
+    let report = records::parse("report", &*jsjson::document(json).ok()?).ok()?;
     for finding in array(&report["findings"]) {
         for e in array(&finding["evidence"]) {
             if let Some(range) = e.get("lineRange") {
@@ -166,5 +168,5 @@ fn legacy(body: &str) -> Option<()> {
             }
         }
     }
-    (serde_json::to_vec_pretty(&report).ok()?.len() < REPORT_BYTES).then_some(())
+    crate::projection::shared::report_fits(&report, REPORT_BYTES).then_some(())
 }

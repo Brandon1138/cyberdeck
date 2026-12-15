@@ -1,5 +1,5 @@
-use super::{Result, Sessions, StoreError, millis, number, text, valid_uuid};
-use crate::store::complete_jsonl_lines;
+use super::{Result, Sessions, StoreError, number, text, valid_uuid};
+use crate::{jsjson, projection::shared::valid_datetime, store::complete_jsonl_lines};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -50,7 +50,7 @@ fn budget(path: &Path, config: &Value) -> Option<(String, u64, u64)> {
         return None;
     }
     let mut lines = body.split_terminator('\n');
-    let first: Value = serde_json::from_str(lines.next()?).ok()?;
+    let first = jsjson::document(lines.next()?).ok()?;
     let day = first["day"].as_str()?.to_owned();
     let mut used = first["used"].as_u64()?;
     let mut seen: HashSet<_> = first["seen"]
@@ -62,9 +62,9 @@ fn budget(path: &Path, config: &Value) -> Option<(String, u64, u64)> {
         return None;
     }
     for line in lines {
-        let id: Option<String> = serde_json::from_str(line).ok()?;
+        let id = jsjson::document(line).ok()?;
         used = used.checked_add(1)?;
-        if used > 100_000 || id.is_some_and(|s| !seen.insert(s)) {
+        if used > 100_000 || !id.is_null() && !seen.insert(id.as_str()?.to_owned()) {
             return None;
         }
     }
@@ -116,14 +116,14 @@ fn execution_valid(row: &Value) -> bool {
             || guest.as_object().is_some_and(|o| o.len() == 2)
                 && guest["exitCode"].is_i64()
                 && guest["oomKilled"].is_boolean())
-        && millis(&row["updatedAt"]).is_some()
+        && valid_datetime(text(&row["updatedAt"]))
         && [
             "cleanupEligibleAt",
             "attemptDeadline",
             "renewedLeaseExpiresAt",
         ]
         .iter()
-        .all(|k| row.get(k).is_none_or(|v| millis(v).is_some()))
+        .all(|k| row.get(k).is_none_or(|v| valid_datetime(text(v))))
 }
 
 fn execution_records(root: &Path) -> Result<IndexMap<String, Value>> {
@@ -138,7 +138,7 @@ fn execution_records(root: &Path) -> Result<IndexMap<String, Value>> {
         if line.is_empty() {
             return Ok(());
         }
-        let mut row: Value = serde_json::from_str(line)?;
+        let mut row = jsjson::document(line)?;
         if !execution_valid(&row) {
             return Err(StoreError::Record {
                 code: "Invalid execution record",
@@ -162,8 +162,8 @@ fn execution_records(root: &Path) -> Result<IndexMap<String, Value>> {
             return Err(StoreError::Invalid("EXECUTION_BINDING_CONFLICT"));
         }
         if let Some(fields) = row.as_object_mut() {
-            fields.retain(|k, _| {
-                matches!(
+            fields.retain(|k, v| {
+                let keep = matches!(
                     k.as_str(),
                     "schemaVersion"
                         | "ref"
@@ -177,12 +177,16 @@ fn execution_records(root: &Path) -> Result<IndexMap<String, Value>> {
                         | "renewedLeaseExpiresAt"
                         | "guestOutcome"
                         | "manifestRef"
-                )
+                );
+                if !keep {
+                    jsjson::discard(v.take());
+                }
+                keep
             });
         }
         if let Some(fields) = row["ref"].as_object_mut() {
-            fields.retain(|k, _| {
-                matches!(
+            fields.retain(|k, v| {
+                let keep = matches!(
                     k.as_str(),
                     "brokerId"
                         | "executionId"
@@ -192,10 +196,14 @@ fn execution_records(root: &Path) -> Result<IndexMap<String, Value>> {
                         | "executor"
                         | "workspaceId"
                         | "backendId"
-                )
+                );
+                if !keep {
+                    jsjson::discard(v.take());
+                }
+                keep
             });
         }
-        records.insert(id, row);
+        records.insert(id, row.into_value());
         Ok(())
     })?;
     Ok(records)
@@ -203,8 +211,10 @@ fn execution_records(root: &Path) -> Result<IndexMap<String, Value>> {
 
 pub(super) fn execution(sessions: &Sessions) -> Result<Value> {
     let records = execution_records(&sessions.ctx.state_dir)?;
-    let mut health = json!({"configured":sessions.container.is_some(),"reachable":sessions.container.is_none(),"failures":0});
-    if let Some(config) = &sessions.container {
+    let container = sessions.config.get("containerRuntime");
+    let mut health =
+        json!({"configured":container.is_some(),"reachable":container.is_none(),"failures":0});
+    if let Some(config) = container {
         // No gateway or external backend is running in this broker.
         health["slots"] =
             json!({"running":[],"queued":[],"capacity":config["slots"].as_u64().unwrap_or(2)});

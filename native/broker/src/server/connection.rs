@@ -54,7 +54,16 @@ async fn read_chunk<S: AsyncRead + Unpin>(
 }
 
 async fn write<S: AsyncWrite + Unpin>(stream: &mut S, frame: ServerFrame) -> io::Result<()> {
-    stream.write_all(&encode_frame(&frame)?).await
+    // Thread replies can contain arbitrarily nested event.data. Release the
+    // tree iteratively before the first await, even on an encoding error.
+    let bytes = encode_frame(&frame);
+    if let ServerFrame::Response {
+        outcome: Ok(value), ..
+    } = frame
+    {
+        crate::jsjson::discard(value);
+    }
+    stream.write_all(&bytes?).await
 }
 
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(

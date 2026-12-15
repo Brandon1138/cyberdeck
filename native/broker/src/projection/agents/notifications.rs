@@ -302,7 +302,7 @@ fn render(pending: usize, counts: &Value, age: i64, dropped: u64) -> String {
     if dropped > 0 {
         end.push_str(&format!(" · {dropped} dropped"))
     }
-    let space = 200usize.saturating_sub(start.encode_utf16().count() + end.encode_utf16().count());
+    let space = 200usize.saturating_sub(jsjson::utf16_len(&start) + jsjson::utf16_len(&end));
     format!("{start}{}{end}", truncate(&kinds, space))
 }
 fn one_line(s: &str) -> String {
@@ -342,14 +342,13 @@ fn notice(page: &[Value], pending: usize, dropped: u64, at: i64) -> Value {
         .min_by_key(|r| (millis(&r["createdAt"]), num(&r["cursor"])))
     {
         let first = render(page.len(), &counts, age, dropped);
-        let space =
-            400usize.saturating_sub(first.encode_utf16().count() + LABEL.encode_utf16().count());
+        let space = 400usize.saturating_sub(jsjson::utf16_len(&first) + jsjson::utf16_len(LABEL));
         let summary = truncate(&one_line(text(&row["summary"])), space);
         out["inline"] = json!({"kind":row["kind"],"severity":row["severity"],"summary":summary});
         body.push_str(LABEL);
         body.push_str(&truncate(
             &summary,
-            400usize.saturating_sub(body.encode_utf16().count()),
+            400usize.saturating_sub(jsjson::utf16_len(&body)),
         ));
     }
     out["text"] = json!(body);

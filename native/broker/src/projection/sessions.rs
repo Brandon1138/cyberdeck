@@ -2,20 +2,21 @@
 //! repository discovery or journal mutation is needed to serve these queries.
 mod activity;
 mod backfill;
-mod coordination;
+pub(super) mod coordination;
 mod fleet;
 mod health;
-mod history;
+pub(super) mod history;
 mod local;
 mod pins;
-mod registry;
+pub(super) mod registry;
 mod scout;
 
-use super::context::ReadContext;
-use crate::store::{
-    FleetDetachStore, FleetPreferenceStore, FleetPreferences, OrchestratorStore, Result,
-    SessionStore, StoreError, ThreadTranscriptStore,
+use super::{
+    context::ReadContext,
+    shared::{Shared, iso, now_ms},
 };
+use crate::jsjson;
+use crate::store::{FleetDetachStore, FleetPreferenceStore, FleetPreferences, Result, StoreError};
 use activity::Activity;
 use coordination::Coordination;
 use fleet::Fleet;
@@ -24,10 +25,9 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339, macros::format_description};
 use uuid::{Uuid, Variant};
 
-fn text(v: &Value) -> &str {
+pub(super) fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
@@ -40,20 +40,11 @@ fn number(v: &Value) -> u64 {
 }
 
 fn millis(v: &Value) -> Option<i64> {
-    let date = OffsetDateTime::parse(text(v), &Rfc3339).ok()?;
-    Some((date.unix_timestamp_nanos() / 1_000_000) as i64)
-}
-
-fn now_ms() -> i64 {
-    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+    jsjson::date_parse_ms(text(v))
 }
 
 fn timestamp() -> String {
-    OffsetDateTime::now_utc()
-        .format(format_description!(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-        ))
-        .expect("UTC time always has date and time components")
+    iso(now_ms())
 }
 
 pub(crate) fn valid_uuid(value: &str) -> bool {
@@ -65,16 +56,16 @@ pub(crate) fn valid_uuid(value: &str) -> bool {
         })
 }
 
-fn optional_json(path: &Path) -> Result<Value> {
+pub(super) fn optional_json(path: &Path) -> Result<jsjson::Document> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Ok(bytes) => Ok(jsjson::document(&String::from_utf8_lossy(&bytes))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(jsjson::Document::default()),
         Err(e) => Err(e.into()),
     }
 }
 
 struct Session {
-    record: Value,
+    record: Arc<Value>,
     truth: Value,
 }
 
@@ -83,9 +74,9 @@ struct Session {
 pub struct Sessions {
     ctx: Arc<ReadContext>,
     catalog: IndexMap<String, Session>,
-    threads: Mutex<ThreadTranscriptStore>,
+    pub(crate) shared: Arc<Shared>,
     owners: Vec<Value>,
-    legacy: Vec<Value>,
+    legacy: Arc<Vec<Value>>,
     resident: Value,
     preferences: Mutex<FleetPreferenceStore>,
     coordination: Mutex<Option<Arc<Coordination>>>,
@@ -94,24 +85,28 @@ pub struct Sessions {
     activity: Mutex<Option<Activity>>,
     execution: OnceLock<Value>,
     telemetry: Value,
-    container: Option<Value>,
+    config: Arc<jsjson::Document>,
     started_at: String,
     updates: tokio::sync::watch::Sender<u64>,
 }
 
 impl Sessions {
     pub fn open(ctx: Arc<ReadContext>) -> Result<Self> {
+        Self::from_shared(Shared::new(ctx))
+    }
+
+    pub(crate) fn from_shared(shared: Arc<Shared>) -> Result<Self> {
+        let ctx = shared.ctx.clone();
         let root = &ctx.state_dir;
-        let config = optional_json(&root.join("config.json"))?;
-        let started_at = timestamp();
-        let mut threads = ThreadTranscriptStore::new(root);
+        let config = shared.config()?;
+        let started_at = iso(shared.started);
+        let mut threads = shared.transcript.lock();
         threads.init()?;
-        let mut bindings = OrchestratorStore::new(root);
-        let mut records = SessionStore::new(root).load()?;
+        let source = shared.catalog()?;
+        let mut bindings = shared.bindings.lock();
         let resident = bindings.resident_state().unwrap_or_default();
-        // Keep all rows when the evidence fence is incomplete. Only open
-        // archived objects if there are retirement candidates to check.
-        let expired = registry::expired(&records, &config["threadRetention"], now_ms())?;
+        let mut records = source.records.clone();
+        let expired = &source.expired;
         if !expired.is_empty()
             && let Ok(mut protected) = bindings.retention_pins()
             && pins::extend(root, &resident, &mut protected).is_ok()
@@ -121,32 +116,30 @@ impl Sessions {
             });
         }
         let owners = bindings.list()?;
-        let legacy = records
-            .iter()
-            .filter(|r| r["kind"] != "orchestrator")
-            .map(coordination::legacy_record)
-            .collect();
+        drop(bindings);
         let mut catalog = IndexMap::with_capacity(records.len());
         for mut record in records {
             let id = text(&record["id"]).to_owned();
-            let ledger = threads.read_completion_ledger(&id)?;
-            registry::recover(&mut record, &started_at);
-            let scout_completed = scout::recover(root, &mut record, &started_at);
+            let ledger = jsjson::Document(threads.read_completion_ledger(&id)?);
+            let scout_completed = record["profile"] == "scout"
+                && scout::recover(root, Arc::make_mut(&mut record), &started_at);
             let truth = registry::truth(&record, &ledger, scout_completed);
             catalog.insert(id, Session { record, truth });
         }
+        drop(threads);
+        let legacy = source.legacy(|id| catalog.contains_key(id));
         Ok(Self {
             updates: tokio::sync::watch::channel(0).0,
             preferences: Mutex::new(FleetPreferenceStore::new(root)),
             telemetry: health::telemetry(root, &config["sentry"]),
-            container: config.get("containerRuntime").cloned(),
+            config,
             execution: OnceLock::new(),
             coordination: Mutex::default(),
             activity: Mutex::default(),
             fleet: Mutex::default(),
             fleet_readers: tokio::sync::Semaphore::new(64),
             catalog,
-            threads: Mutex::new(threads),
+            shared,
             owners,
             legacy,
             resident,
@@ -179,15 +172,20 @@ impl Sessions {
     }
 
     pub fn list(&self) -> Value {
-        Value::Array(self.catalog.values().map(|s| s.record.clone()).collect())
+        Value::Array(
+            self.catalog
+                .values()
+                .map(|s| s.record.as_ref().clone())
+                .collect(),
+        )
     }
 
     pub fn record(&self, id: &str) -> Option<&Value> {
-        self.catalog.get(id).map(|s| &s.record)
+        self.catalog.get(id).map(|s| s.record.as_ref())
     }
 
     pub fn thread_page(&self, id: Option<&str>, after: u64, limit: usize) -> Result<Value> {
-        let mut threads = self.threads.lock();
+        let mut threads = self.shared.transcript.lock();
         match id {
             Some(id) => threads.read(id, after, limit),
             None => threads.changes(after, limit),
@@ -225,8 +223,10 @@ impl Sessions {
             return Ok(value.clone());
         }
         // load() would acquire a SQLite lock and repair permissions in the copy.
-        let state = history::History::open(&self.ctx.state_dir)?;
-        let value = Arc::new(Coordination::new(self, state)?);
+        let value = Arc::new(
+            self.shared
+                .fleet(|history| Coordination::new(self, history))?,
+        );
         *cached = Some(value.clone());
         Ok(value)
     }
@@ -254,13 +254,11 @@ impl Sessions {
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
         let mut cache = self.activity.lock();
         if cache.is_none() {
-            let custody = self.custody()?;
-            let mut pending = custody.pending.lock();
-            let history = pending
-                .as_ref()
-                .expect("history retained until activity succeeds");
-            *cache = Some(Activity::open(self, history)?);
-            *pending = None;
+            self.custody()?;
+            *cache = Some(
+                self.shared
+                    .activity(|history| Activity::open(self, history))?,
+            );
         }
         cache.as_mut().expect("initialized above").read(query)
     }

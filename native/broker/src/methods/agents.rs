@@ -1,33 +1,32 @@
 //! R3b read-only requests. Parsing and projection run off the socket reactor.
 mod params;
 
+use crate::methods::RequestParams;
 use crate::projection::{agents::Agents, context::ReadContext};
 use crate::protocol::{MethodResult, RpcError};
 use crate::server::MethodRegistry;
-use serde::Serialize;
 use std::sync::Arc;
 
-// The pre-fix spine supplies Value. R1's new spine supplies Box<RawValue>.
-// Serialize lets these same handlers take &RawValue directly on the new spine.
-// serde_json's RawValue serializer parses the fragment into a Value exactly once.
 macro_rules! methods {
     ($($name:literal => $handler:ident),+ $(,)?) => {
         $(
-            fn $handler<P: Serialize + ?Sized>(model: &Agents, params: &P) -> MethodResult {
+            fn $handler<P: RequestParams + ?Sized>(model: &Agents, params: &P) -> MethodResult {
                 let p = params::parse($name, params)?;
                 model.$handler(&p)
             }
         )+
 
         pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
-            let model = Arc::new(Agents::new(ctx));
+            let model = Arc::new(Agents::new(registry.reads(ctx)));
             $(
                 let shared = model.clone();
-                registry.register($name, move |_, params| {
+                registry.register($name, move |_, params: Box<serde_json::value::RawValue>| {
                     let model = shared.clone();
                     async move {
-                        tokio::task::spawn_blocking(move || $handler(&model, &params)).await
-                            .map_err(|e| RpcError::new("INTERNAL_ERROR",e.to_string()))?
+                        tokio::task::spawn_blocking(move || {
+                            $handler(&model, params.as_ref()).map(crate::jsjson::Document)
+                        }).await.map_err(|e| RpcError::new("INTERNAL_ERROR",e.to_string()))?
+                            .map(crate::jsjson::Document::into_value)
                     }
                 });
             )+

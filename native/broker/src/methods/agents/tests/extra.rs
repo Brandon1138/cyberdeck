@@ -7,7 +7,7 @@ fn rows(path: &Path, name: &str, items: &[Value]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let data = items
         .iter()
-        .map(|row| format!("{row}\n"))
+        .map(|row| format!("{}\n", jsjson::stringify(row).unwrap()))
         .collect::<String>();
     fs::write(path, data).unwrap();
 }
@@ -45,7 +45,7 @@ fn retry_fragments_then_advance_at_the_confirmed_cursor() {
     let temp = tempdir().unwrap();
     let root = temp.path();
     fixture(root, json!({"kind":"fleet"}), None);
-    let row = json!({"id":ACTOR,"cursor":1,"sessionId":WORKER,"occurredAt":TIME,"kind":"output","source":"provider","text":"雪\n\\\"".repeat(680),"data":{}});
+    let row = json!({"id":ACTOR,"cursor":1,"sessionId":WORKER,"occurredAt":TIME,"kind":"output","source":"provider","text":jsjson::parse(r#""雪\n\\\"\ud800\ufdd0d800""#).unwrap().as_str().unwrap().repeat(280),"data":{}});
     rows(
         root,
         "threads/semantic-transcript.jsonl",
@@ -57,7 +57,7 @@ fn retry_fragments_then_advance_at_the_confirmed_cursor() {
     loop {
         let page = thread(&model, &request).unwrap();
         assert_eq!(thread(&model, &request).unwrap(), page);
-        assert!(page.to_string().len() <= 1024);
+        assert!(jsjson::stringify(&page).unwrap().len() <= 1024);
         whole.push_str(page["fragment"]["json"].as_str().unwrap());
         if page["nextCursor"] == 1 {
             break;
@@ -70,7 +70,7 @@ fn retry_fragments_then_advance_at_the_confirmed_cursor() {
             "STALE_THREAD_DETAIL"
         );
     }
-    assert_eq!(whole, row.to_string());
+    assert_eq!(jsjson::node_utf8(&whole), jsjson::stringify(&row).unwrap());
     let after = json!({"actorSessionId":ACTOR,"sessionId":WORKER,"afterCursor":1});
     assert_eq!(
         thread(&model, &after).unwrap(),
@@ -148,7 +148,7 @@ fn oldest_directed_handoff_repeats_until_an_explicit_write() {
     let temp = tempdir().unwrap();
     let root = temp.path();
     fixture(root, json!({"kind":"fleet"}), None);
-    let original: Value = serde_json::from_str(include_str!(
+    let original: Value = jsjson::parse(include_str!(
         "../../../../tests/fixtures/store/ts/expected.json"
     ))
     .unwrap();
@@ -227,7 +227,7 @@ fn interrupted_jobs_reconcile_in_memory_only() {
 fn strigoi_index_proofs_and_source_bytes_match_ts() {
     let temp = tempdir().unwrap();
     let root = temp.path();
-    let expected:Value=serde_json::from_slice(&node(r#"
+    let expected:Value=jsjson::parse_slice(&node(r#"
         import {ArtifactStore} from './src/persistence/artifact-store.ts';
         import {StrigoiPackets} from './src/persistence/strigoi-packets.ts';
         import {StrigoiStore} from './src/persistence/strigoi-store.ts';
@@ -277,7 +277,7 @@ fn legacy_worker_catch_up_never_delivers_a_completed_turn() {
     let root = temp.path();
     fixture(root, json!({"kind":"fleet"}), None);
     let path = root.join("sessions/catalog.jsonl");
-    let mut row: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let mut row: Value = jsjson::parse_slice(&fs::read(path).unwrap()).unwrap();
     row["record"]["parentSessionId"] = json!(ACTOR);
     rows(root, "sessions/catalog.jsonl", &[row]);
     let input = json!({"actorSessionId":ACTOR});
@@ -295,7 +295,18 @@ fn legacy_worker_catch_up_never_delivers_a_completed_turn() {
     assert_eq!(page, notifications(&m, &input).unwrap());
     assert_eq!(before, snapshot(root));
 
-    let row = json!({"id":ACTOR,"cursor":1,"sessionId":WORKER,"occurredAt":TIME,"kind":"turn","source":"provider","text":"done","data":{"turnNumber":1,"semanticTurnId":"cursor:one"}});
+    let mut row = json!({"id":ACTOR,"cursor":1,"sessionId":WORKER,"occurredAt":TIME,"kind":"turn","source":"provider","text":"done","data":{"turnNumber":1,"semanticTurnId":"cursor:one"}});
+    // TS validates the transport on the rebuilt receipt before publishing it.
+    rows(
+        root,
+        "threads/semantic-transcript.jsonl",
+        std::slice::from_ref(&row),
+    );
+    assert_eq!(
+        peek(&model(root), &input).unwrap_err().code,
+        "WORKER_LEDGER_INVALID"
+    );
+    row["data"]["transport"] = json!("terminal-replay-fallback");
     rows(root, "threads/semantic-transcript.jsonl", &[row]);
     let before = snapshot(root);
     let m = model(root);
@@ -317,7 +328,7 @@ fn bench_inbox_catch_up() {
     } else {
         "small"
     };
-    let data: Value = serde_json::from_slice(&node(
+    let data: Value = jsjson::parse_slice(&node(
         r#"
         import {withFixture} from './scripts/bench-broker-port/fixture.ts';
         import {cp} from 'node:fs/promises';
@@ -393,4 +404,61 @@ fn recover_scout_card_without_promoting_unverified_headless_runs() {
         }
         assert_eq!(before, snapshot(root));
     }
+}
+
+#[test]
+fn raw_params_and_deep_thread_data_keep_js_spelling() {
+    use serde_json::value::RawValue;
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fixture(root, json!({"kind":"fleet"}), None);
+    let nested = format!("{}1{}", "[".repeat(4096), "]".repeat(4096));
+    let line = format!(
+        r#"{{"id":"{ACTOR}","cursor":1e0,"sessionId":"{WORKER}","occurredAt":"{TIME}","kind":"output","source":"provider","data":{{"n":9007199254740993,"raw":"\udc00","deep":{nested}}}}}"#
+    );
+    fs::create_dir(root.join("threads")).unwrap();
+    fs::write(
+        root.join("threads/semantic-transcript.jsonl"),
+        format!("{line}\n"),
+    )
+    .unwrap();
+    let model = model(root);
+    let params = RawValue::from_string(format!(r#"{{"actorSessionId":"{ACTOR}","sessionId":"{WORKER}","maxBytes":65536.0,"extra":{nested}}}"#)).unwrap();
+    let page = jsjson::Document(thread(&model, params.as_ref()).unwrap());
+    assert_eq!(page["nextCursor"], 1);
+    let bytes = jsjson::stringify(&page).unwrap();
+    assert!(bytes.contains(r#""n":9007199254740992,"raw":"\udc00""#));
+    assert!(bytes.contains(&nested));
+    let invalid = RawValue::from_string(format!(
+        r#"{{"actorSessionId":"{ACTOR}","kinds":[{nested}]}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        events(&model, invalid.as_ref()).unwrap_err().code,
+        "INVALID_REQUEST"
+    );
+}
+
+#[test]
+fn raw_wave_id_counts_a_lone_unit_once_and_errors_escape_it_inside_json() {
+    use serde_json::value::RawValue;
+    let raw = RawValue::from_string(format!(
+        r#"{{"actorSessionId":"{ACTOR}","waveId":"{}\ud800"}}"#,
+        "x".repeat(255)
+    ))
+    .unwrap();
+    let parsed = params::parse("agent.worker.events", raw.as_ref()).unwrap();
+    assert!(
+        jsjson::stringify(&parsed["waveId"])
+            .unwrap()
+            .ends_with(r#"\ud800""#)
+    );
+    let raw = RawValue::from_string(r#"{"\ud800":1}"#.to_owned()).unwrap();
+    let error = params::parse("strigoi.inspect", raw.as_ref()).unwrap_err();
+    assert!(error.message.contains(r#""\ud800""#));
+    let issues = jsjson::parse(&error.message).unwrap();
+    assert_eq!(
+        jsjson::stringify(&issues[0]["keys"]).unwrap(),
+        r#"["\ud800"]"#
+    );
 }

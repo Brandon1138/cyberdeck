@@ -1,5 +1,6 @@
 //! Host-only test for subscription push delivery and connection isolation.
 use super::*;
+use crate::jsjson;
 use crate::{
     protocol::ServerFrame,
     server::{BrokerServer, ShutdownReason},
@@ -16,14 +17,14 @@ async fn read(reader: &mut BufReader<UnixStream>) -> Value {
         .await
         .unwrap()
         .unwrap();
-    serde_json::from_str(&line).unwrap()
+    jsjson::parse(&line).unwrap()
 }
 
 async fn rpc(reader: &mut BufReader<UnixStream>, method: &str, params: Value) -> Value {
     let request = json!({"type":"request","id":1,"method":method,"params":params});
     reader
         .get_mut()
-        .write_all(format!("{request}\n").as_bytes())
+        .write_all(format!("{}\n", jsjson::stringify(&request).unwrap()).as_bytes())
         .await
         .unwrap();
     let response = read(reader).await;
@@ -41,14 +42,10 @@ async fn socket_subscription_pushes_and_retained_base_are_connection_local() {
     let ctx = Arc::new(ReadContext {
         state_dir: dir.path().join("seed"),
     });
-    let sessions = Arc::new(Sessions::open(ctx.clone()).unwrap());
+    let sessions = Arc::new(Sessions::open(ctx).unwrap());
     let status = sessions.clone();
     let mut registry = MethodRegistry::broker(Some(64), move || status.active_workers());
-    install(
-        &mut registry,
-        ctx,
-        OnceCell::new_with(Some(sessions.clone())),
-    );
+    register_loaded(&mut registry, sessions.clone());
     let mut server = BrokerServer::bind(&socket, registry).await.unwrap();
     let task = tokio::spawn(async move {
         let reason = server.serve_until(std::future::pending()).await.unwrap();
