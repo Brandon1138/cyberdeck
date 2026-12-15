@@ -55,12 +55,12 @@ fn validate_selection(p: &Value) -> Result<(), RpcError> {
 }
 
 impl<R: Runtime> Orchestrators<R> {
-    fn active(&self, actor: &str) -> bool {
-        self.runtime.session(actor).is_some_and(|s| {
+    fn active(&self, actor: &str) -> Result<bool, RpcError> {
+        Ok(self.runtime.session(actor)?.is_some_and(|s| {
             s["kind"] == "orchestrator"
                 && s["executionState"] == "active"
                 && s.get("exitCode").is_some_and(Value::is_null)
-        })
+        }))
     }
 
     fn admission(&self, store: &mut OrchestratorStore, p: &Value) -> Result<Admission, RpcError> {
@@ -82,7 +82,7 @@ impl<R: Runtime> Orchestrators<R> {
                 format!("{actor} is not an active Cyberdeck orchestrator"),
             )
         };
-        if !self.active(actor) {
+        if !self.active(actor)? {
             return inactive();
         }
         if p.get("approval").is_none() {
@@ -121,7 +121,7 @@ impl<R: Runtime> Orchestrators<R> {
                 ),
             );
         }
-        if !self.active(actor) {
+        if !self.active(actor)? {
             return inactive();
         }
         Ok(Admission::Granted(b))
@@ -409,7 +409,7 @@ impl<R: Runtime> Orchestrators<R> {
         }
         if self
             .runtime
-            .session(actor)
+            .session(actor)?
             .is_none_or(|s| s["generation"].as_u64().unwrap_or(1) != state["activeGeneration"])
         {
             return deny("STRIGOI_STALE_INCARNATION");

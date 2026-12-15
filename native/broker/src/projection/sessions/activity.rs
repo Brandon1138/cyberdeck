@@ -27,14 +27,35 @@ enum Reader {
 pub(super) struct Activity {
     reader: Reader,
     health: Value,
-    _scratch: Option<Scratch>,
+    overlay: Option<Overlay>,
 }
 
-impl Scratch {
+// A stored journal may still lack some committed coordination sources.
+// Only replay the synthetic suffix, never a copy of the durable prefix.
+struct Overlay {
+    scratch: Scratch,
+    name: String,
+    offset: u64,
+}
+
+impl Overlay {
+    fn visit(&self, mut capture: impl FnMut(Value) -> Result<bool>) -> Result<()> {
+        let file = File::open(self.scratch.0.join(&self.name))?;
+        crate::store::lines::committed_file_lines(
+            &file,
+            self.offset,
+            None,
+            |_| {},
+            |line, _, _| capture(crate::jsjson::parse(line)?).map(|_| ()),
+            |_| Ok(()),
+        )?;
+        Ok(())
+    }
+
     // A copy is only needed if at least one source is missing. Never link to
     // input files. Only copy journal components, no provider or telemetry data.
     fn stage(source: &Path) -> Result<(Self, BufWriter<File>)> {
-        let scratch = Self::new(source.parent().unwrap_or(source))?;
+        let scratch = Scratch::new(source.parent().unwrap_or(source))?;
         let manifest = optional_json(&source.join("activity-health.json"))?;
         let active = number(&manifest["active"]);
         let name = if active == 0 {
@@ -69,7 +90,8 @@ impl Scratch {
             .write(true)
             .mode(0o600)
             .open(scratch.0.join(&name))?;
-        let input = source.join(name);
+        let input = source.join(&name);
+        let mut offset = 0;
         if input.try_exists()? {
             let file = File::open(input)?;
             let end = crate::store::lines::committed_file_lines(
@@ -80,23 +102,34 @@ impl Scratch {
                 |_, _, _| Ok(()),
                 |_| Ok(()),
             )?;
-            std::io::copy(&mut file.take(end.committed_bytes), &mut output)?;
+            offset = std::io::copy(&mut file.take(end.committed_bytes), &mut output)?;
         }
-        Ok((scratch, BufWriter::new(output)))
+        Ok((
+            Self {
+                scratch,
+                name,
+                offset,
+            },
+            BufWriter::new(output),
+        ))
     }
 }
 
 impl Activity {
-    pub fn open(sessions: &Sessions, history: &History) -> Result<Self> {
+    pub fn open(sessions: &Sessions, history: &History, prior: Option<&Self>) -> Result<Self> {
         let root = &sessions.ctx.state_dir;
         let dir = root.join("activity");
         if matches!(fs::symlink_metadata(&dir),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
         {
-            let (store, health) = Backfill::build(root, history)?;
+            let previous = match prior.map(|a| &a.reader) {
+                Some(Reader::Rebuilt(index)) => Some(index.as_ref()),
+                _ => None,
+            };
+            let (store, health) = Backfill::build(root, history, previous)?;
             return Ok(Self {
                 reader: Reader::Rebuilt(Box::new(store)),
                 health,
-                _scratch: None,
+                overlay: None,
             });
         }
         let Ok(mut reader) = AgentActivityStore::open(&dir) else {
@@ -108,15 +141,15 @@ impl Activity {
             return Ok(Self {
                 reader: Reader::Missing,
                 health: json!({"degraded":true,"dropped":lost,"retained":0,"uncertain":true}),
-                _scratch: None,
+                overlay: None,
             });
         };
-        let prior = reader.health()?;
+        let base = reader.health()?;
         let mut sequence = reader.sequence;
         let mut staged = None;
         let mut seen = HashSet::new();
-        let mut dropped = number(&prior["dropped"]);
-        project(history, |mut event| {
+        let mut dropped = number(&base["dropped"]);
+        let mut capture = |mut event: Value| {
             if event["sessionId"].is_null() {
                 // The durable dropped count already includes each retired
                 // gap key. Only simulate missing, not-yet-committed losses.
@@ -141,24 +174,34 @@ impl Activity {
             }
             let (_, output) = match staged.as_mut() {
                 Some(s) => s,
-                None => staged.insert(Scratch::stage(&dir)?),
+                None => staged.insert(Overlay::stage(&dir)?),
             };
             sequence += 1;
             event["sequence"] = sequence.into();
             writeln!(output, "{}", stringify(&event)?)?;
             Ok(true)
-        })?;
-        let scratch = if let Some((scratch, mut file)) = staged {
+        };
+        // Refresh pins and the authoritative prefix from disk. Fill remaining
+        // gaps in their previously published order before admitting new keys.
+        if let Some(prior) = prior {
+            if let Some(overlay) = &prior.overlay {
+                overlay.visit(&mut capture)?;
+            } else if let Reader::Rebuilt(index) = &prior.reader {
+                index.visit(&mut capture)?;
+            }
+        }
+        project(history, capture)?;
+        let overlay = if let Some((overlay, mut file)) = staged {
             file.flush()?;
             drop(file);
-            reader = AgentActivityStore::open(&scratch.0)?;
-            Some(scratch)
+            reader = AgentActivityStore::open(&overlay.scratch.0)?;
+            Some(overlay)
         } else {
             None
         };
         let mut health = reader.health()?;
         health["dropped"] = dropped.into();
-        if dropped == number(&prior["dropped"]) {
+        if dropped == number(&base["dropped"]) {
             health["pendingGap"] = false.into()
         }
         health["degraded"] =
@@ -166,7 +209,7 @@ impl Activity {
         Ok(Self {
             reader: Reader::Stored(Box::new(reader)),
             health,
-            _scratch: scratch,
+            overlay,
         })
     }
 

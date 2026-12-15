@@ -9,7 +9,7 @@ use super::{
     millis, text,
 };
 use crate::jsjson::{self, Js};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ const CAP: u64 = 2 << 30;
 pub(super) struct Backfill {
     db: Connection,
     file: File,
+    high_water: u64,
     // Preserve logical TS segment and offset columns (they affect page count)
     // while storing the bytes contiguously in one unlinked temporary file.
     starts: HashMap<u64, u64>,
@@ -38,7 +39,7 @@ fn blob(id: &str) -> Result<[u8; 16]> {
 }
 
 impl Backfill {
-    pub fn build(root: &Path, history: &History) -> Result<(Self, Value)> {
+    pub fn build(root: &Path, history: &History, prior: Option<&Self>) -> Result<(Self, Value)> {
         let scratch = Scratch::new(root)?;
         let file = OpenOptions::new()
             .create_new(true)
@@ -66,6 +67,16 @@ impl Backfill {
         let (mut segment, mut offset, mut bytes, mut count, mut dropped) =
             (0u64, 0usize, 0u64, 0u64, 0u64);
         let mut gap_bytes = 0u64;
+        // Reuse the prior disposable index as the source-to-cursor map.
+        // Replaying audits before reports must not move existing reports.
+        let mut high_water = prior.map_or(0, |p| p.high_water);
+        let mut lookup = prior
+            .map(|p| {
+                p.db.prepare(
+                    "SELECT sequence, CAST(observed AS INTEGER) FROM activity WHERE source=?",
+                )
+            })
+            .transpose()?;
         project(history, |mut event| {
             if event["sessionId"].is_null() {
                 // A missing attribution is a single retired gap per source key.
@@ -83,7 +94,19 @@ impl Backfill {
                 }
                 return Ok(true);
             }
-            let sequence = count + 1;
+            let source = Sha256::digest(jsjson::node_utf8(text(&event["sourceKey"])).as_bytes());
+            let prior = match &mut lookup {
+                Some(q) => q
+                    .query_row([source.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?,
+                None => None,
+            };
+            let sequence = if let Some((seq, observed)) = prior {
+                event["observedAt"] = super::iso(observed).into();
+                seq
+            } else {
+                high_water + 1
+            };
             event["sequence"] = sequence.into();
             let mut line = jsjson::to_vec(&Js(&event))?;
             line.push(b'\n');
@@ -93,7 +116,6 @@ impl Backfill {
             }
             let observed = millis(&event["observedAt"])
                 .ok_or(StoreError::Invalid("Invalid observation time"))?;
-            let source = Sha256::digest(jsjson::node_utf8(text(&event["sourceKey"])).as_bytes());
             let run = blob(text(&event["runId"]))?;
             let session = blob(text(&event["sessionId"]))?;
             if let Some(fields) = event.as_object_mut() {
@@ -132,7 +154,8 @@ impl Backfill {
                 offset = 0
             }
             output.write_all(&line)?;
-            count = sequence;
+            high_water = high_water.max(sequence);
+            count += 1;
             offset += line.len();
             bytes += line.len() as u64;
             Ok(true)
@@ -145,7 +168,43 @@ impl Backfill {
         let health = json!({"degraded":dropped>0,"dropped":dropped,"retained":count,
             "journalBytes":bytes+gap_bytes,"indexBytes":pages*1024,"capBytes":CAP,
             "pinned":0,"uncertain":false,"pendingGap":false});
-        Ok((Self { db, file, starts }, health))
+        Ok((
+            Self {
+                db,
+                file,
+                starts,
+                high_water,
+            },
+            health,
+        ))
+    }
+
+    fn frame(&self, row: &rusqlite::Row<'_>) -> Result<Value> {
+        let start = self
+            .starts
+            .get(&row.get::<_, u64>(0)?)
+            .ok_or(StoreError::Invalid("ACTIVITY_INDEX_CONFLICT"))?;
+        let mut line = vec![0; row.get::<_, usize>(2)?];
+        self.file
+            .read_exact_at(&mut line, start + row.get::<_, u64>(1)?)?;
+        let hash: Vec<u8> = row.get(3)?;
+        if hash != Sha256::digest(&line).as_slice() {
+            return Err(StoreError::Invalid("ACTIVITY_JOURNAL_CHANGED"));
+        }
+        Ok(jsjson::parse_slice(&line)?)
+    }
+
+    // When the durable directory first appears, the overlay inherits the
+    // published cursor order, which can differ from physical replay order.
+    pub fn visit(&self, mut capture: impl FnMut(Value) -> Result<bool>) -> Result<()> {
+        let mut query = self
+            .db
+            .prepare("SELECT segment, offset, bytes, frameHash FROM activity ORDER BY sequence")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            capture(self.frame(row)?)?;
+        }
+        Ok(())
     }
 
     pub fn read(&self, id: &str, session: bool, after: u64, limit: usize) -> Result<Vec<Value>> {
@@ -158,18 +217,7 @@ impl Backfill {
         let mut rows = query.query(params![blob(id)?.as_slice(), after, limit])?;
         let mut page = vec![];
         while let Some(row) = rows.next()? {
-            let start = self
-                .starts
-                .get(&row.get::<_, u64>(0)?)
-                .ok_or(StoreError::Invalid("ACTIVITY_INDEX_CONFLICT"))?;
-            let mut line = vec![0; row.get::<_, usize>(2)?];
-            self.file
-                .read_exact_at(&mut line, start + row.get::<_, u64>(1)?)?;
-            let hash: Vec<u8> = row.get(3)?;
-            if hash != Sha256::digest(&line).as_slice() {
-                return Err(StoreError::Invalid("ACTIVITY_JOURNAL_CHANGED"));
-            }
-            page.push(jsjson::parse_slice(&line)?);
+            page.push(self.frame(row)?);
         }
         Ok(page)
     }
@@ -186,7 +234,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store/ts");
         let history = History::open(&seed).unwrap();
-        let (index, health) = Backfill::build(root.path(), &history).unwrap();
+        let (index, health) = Backfill::build(root.path(), &history, None).unwrap();
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
         let id = "00000000-0000-4000-8000-000000000001";
         let mut bytes = vec![0; health["journalBytes"].as_u64().unwrap() as usize];

@@ -47,21 +47,12 @@ impl Agents {
         current.clone()
     }
 
-    // The page and the cached summary are selected separately. If a
-    // concurrent write crossed them, discard the mixed response and retry.
     pub(crate) fn events(&self, p: &Value) -> MethodResult {
         self.events_at(p, now)
     }
 
     pub(crate) fn events_at(&self, p: &Value, clock: impl Fn() -> i64) -> MethodResult {
-        for _ in 0..3 {
-            let view = self.view();
-            let result = view.events_at(p, &clock);
-            if view.generation == self.shared.generations() {
-                return result;
-            }
-        }
-        Err(internal("Journal changed during validation"))
+        self.view().events_at(p, clock)
     }
 
     pub(crate) fn retained_sessions(&self) -> Result<Vec<Arc<Value>>> {
@@ -151,7 +142,7 @@ mod view {
         instructions: Arc<Mutex<InstructionStore>>,
         cursors: Arc<Cursors>,
         catalog: Arc<Lazy<catalog::Catalog>>,
-        inbox: Lazy<notifications::Inbox>,
+        inbox: Arc<Lazy<notifications::Inbox>>,
         events: Lazy<events::Events>,
         control: Arc<Lazy<control::Control>>,
         runs: Arc<Lazy<Rows>>,
@@ -170,7 +161,7 @@ mod view {
                 instructions: Arc::new(Mutex::new(InstructionStore::new(&shared.ctx.state_dir))),
                 cursors: Default::default(),
                 catalog: Default::default(),
-                inbox: OnceLock::new(),
+                inbox: Default::default(),
                 events: OnceLock::new(),
                 control: Default::default(),
                 runs: Default::default(),
@@ -188,8 +179,15 @@ mod view {
                     // Drops retention, recovered Scout state and lazy turn truth.
                     Default::default()
                 },
-                // Both depend on recovered sessions as well as durable custody.
-                inbox: OnceLock::new(),
+                // Shadow catch-up delivers once. Later renames and handoffs
+                // cannot rewrite its recipient, ID, content or cursor. Writable
+                // reads are registered separately against the committed feed.
+                inbox: match self.inbox.get() {
+                    // A failed attempt published no deliveries. Let repaired
+                    // input retry catch-up on the next generation.
+                    Some(Err(_)) => Default::default(),
+                    _ => self.inbox.clone(),
+                },
                 events: OnceLock::new(),
                 shared: self.shared.clone(),
                 started: self.started,

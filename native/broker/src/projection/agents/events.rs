@@ -1,5 +1,6 @@
 use super::actors::{allows, controller};
 use super::*;
+use crate::projection::sessions::history::History;
 
 #[derive(Default)]
 struct Summary {
@@ -19,8 +20,8 @@ pub(super) struct Events {
 }
 
 impl Events {
-    fn load(model: &Agents) -> Result<Self> {
-        let mut events = model.shared.events(Self::project).map_err(store_error)?;
+    fn load(model: &Agents, history: &History) -> Result<Self> {
+        let mut events = Self::project(history).map_err(store_error)?;
         // Writable startup already persisted migration and liveness. Replaying
         // shadow recovery here would disconnect a controller on every refresh.
         if model.shared.publication.get().is_none() {
@@ -29,7 +30,7 @@ impl Events {
         Ok(events)
     }
 
-    fn project(history: &crate::projection::sessions::history::History) -> store::Result<Self> {
+    fn project(history: &History) -> store::Result<Self> {
         let state = &history.state;
         let mut summary = HashMap::<String, Summary>::new();
         let mut head = 0;
@@ -120,7 +121,14 @@ impl Events {
 
 impl Agents {
     pub(super) fn coordination(&self) -> Result<&Events> {
-        cached(&self.events, || Events::load(self))
+        if let Some(Ok(events)) = self.events.get() {
+            return Ok(events);
+        }
+        // Always acquire replay before initializing this cell. A page may
+        // already hold that guard while another reader requests the summary.
+        self.shared
+            .events(|history| Ok(cached(&self.events, || Events::load(self, history))))
+            .map_err(store_error)?
     }
     pub(crate) fn events(&self, p: &Value) -> MethodResult {
         self.events_at(p, now)
@@ -137,11 +145,36 @@ impl Agents {
                 format!("{actor} holds no Cyberdeck orchestrator binding, so it has no controller identity"),
             )
         })?;
-        let data = self.coordination()?;
+        self.catalog()?;
+        // The fold is immutable while this callback runs. A commit may
+        // invalidate it immediately, but the next reader cannot advance the
+        // SQLite tables underneath this summary and its page. If the view
+        // predates the pinned fold, bypass its cached summary for this call.
+        self.shared
+            .with_replay(|history, generation| {
+                let local = OnceLock::new();
+                let slot = if generation == self.generation.replay {
+                    &self.events
+                } else {
+                    &local
+                };
+                let data = cached(slot, || Events::load(self, history));
+                Ok(data.and_then(|data| self.page(p, &binding, data, history, clock())))
+            })
+            .map_err(store_error)?
+    }
+
+    fn page(
+        &self,
+        p: &Value,
+        binding: &Value,
+        data: &Events,
+        history: &History,
+        at: i64,
+    ) -> MethodResult {
         let catalog = self.catalog()?;
         let mut selected = HashSet::new();
         let mut state = Vec::new();
-        let at = clock();
         for subject in data
             .subjects
             .values()
@@ -152,7 +185,7 @@ impl Agents {
             let cwd = row
                 .and_then(|r| r["cwd"].as_str())
                 .or_else(|| subject["resources"]["worktreePath"].as_str());
-            if !allows(&binding, "thread.read", Some(id), cwd)
+            if !allows(binding, "thread.read", Some(id), cwd)
                 || p.get("workerId").is_some_and(|v| v != id)
                 || p.get("waveId")
                     .is_some_and(|v| v != &subject["origin"]["waveId"])
@@ -172,49 +205,47 @@ impl Agents {
         }
         let cursor = num(&p["cursor"]);
         let limit = num(&p["limit"]) as usize;
-        let (events, more) = self
-            .shared
-            .events(|history| {
-                // Seek in stable order. Evaluate filters against scalar columns and
-                // decode only the returned page, never the skipped report bodies.
-                let mut query = history.db.prepare_cached(
-                    "SELECT worker,kind,severity,page FROM events
+        let scan = || -> store::Result<_> {
+            // Seek in stable order. Evaluate filters against scalar columns and
+            // decode only the returned page, never the skipped report bodies.
+            let mut query = history.db.prepare_cached(
+                "SELECT worker,kind,severity,page FROM events
                  WHERE ordinal>? AND (? IS NULL OR wave=?)
                  AND CASE ? WHEN 'all' THEN 1 WHEN 'unresolved' THEN active AND pinned
                      WHEN 'resolved' THEN NOT active AND pinned ELSE active END
                  ORDER BY ordinal,rowid",
-                )?;
-                let wave = p["waveId"].as_str();
-                let mut rows = query.query(rusqlite::params![
-                    cursor.min(i64::MAX as u64),
-                    wave,
-                    wave,
-                    text(&p["view"])
-                ])?;
-                let mut events = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let field = |i: usize| {
-                        row.get_ref(i)?
-                            .as_str()
-                            .map_err(|_| store::StoreError::Invalid("Invalid projected event"))
-                    };
-                    let matches = |k: &str, value: &str| {
-                        p.get(k).is_none_or(|v| array(v).iter().any(|e| e == value))
-                    };
-                    if !selected.contains(field(0)?)
-                        || !matches("kinds", field(1)?)
-                        || !matches("severities", field(2)?)
-                    {
-                        continue;
-                    }
-                    if events.len() == limit {
-                        return Ok((events, true));
-                    }
-                    events.push(jsjson::parse(field(3)?)?);
+            )?;
+            let wave = p["waveId"].as_str();
+            let mut rows = query.query(rusqlite::params![
+                cursor.min(i64::MAX as u64),
+                wave,
+                wave,
+                text(&p["view"])
+            ])?;
+            let mut events = Vec::new();
+            while let Some(row) = rows.next()? {
+                let field = |i: usize| {
+                    row.get_ref(i)?
+                        .as_str()
+                        .map_err(|_| store::StoreError::Invalid("Invalid projected event"))
+                };
+                let matches = |k: &str, value: &str| {
+                    p.get(k).is_none_or(|v| array(v).iter().any(|e| e == value))
+                };
+                if !selected.contains(field(0)?)
+                    || !matches("kinds", field(1)?)
+                    || !matches("severities", field(2)?)
+                {
+                    continue;
                 }
-                Ok((events, false))
-            })
-            .map_err(store_error)?;
+                if events.len() == limit {
+                    return Ok((events, true));
+                }
+                events.push(jsjson::parse(field(3)?)?);
+            }
+            Ok((events, false))
+        };
+        let (events, more) = scan().map_err(store_error)?;
         let next = if more {
             events.last().map(|e| num(&e["ordinal"]))
         } else {
@@ -225,7 +256,7 @@ impl Agents {
         if selected.len() > state.len() {
             out["stateTruncated"] = json!(true)
         }
-        let cid = controller(&binding);
+        let cid = controller(binding);
         let mut pending = data
             .handoffs
             .iter()

@@ -93,7 +93,7 @@ pub trait LaunchInstructions: Send + Sync {
 /// Phase 3 prepares a session outside binding authority and starts the
 /// process only after activation has been durably recorded.
 pub trait Runtime: Send + Sync {
-    fn session(&self, id: &str) -> Option<&Value>;
+    fn session(&self, id: &str) -> Result<Option<Arc<Value>>, RpcError>;
 
     // P2-MERGE(p2-strigoi): use the shared draining barrier's permit in
     // resident_admission. A frozen identity takes precedence over suspension.
@@ -132,8 +132,8 @@ pub trait Runtime: Send + Sync {
 }
 
 impl Runtime for Arc<Sessions> {
-    fn session(&self, id: &str) -> Option<&Value> {
-        self.binding_record(id)
+    fn session(&self, id: &str) -> Result<Option<Arc<Value>>, RpcError> {
+        self.binding_record(id).map_err(store_error)
     }
 }
 
@@ -308,7 +308,7 @@ impl<R: Runtime> Orchestrators<R> {
         }
         let id = text(&binding["sessionId"]);
         if !deleting
-            && self.runtime.session(id).is_some_and(|s| {
+            && self.runtime.session(id)?.is_some_and(|s| {
                 matches!(s["executionState"].as_str(), Some("active" | "starting"))
             })
         {

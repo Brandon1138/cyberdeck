@@ -151,8 +151,8 @@ impl<R: Runtime> Orchestrators<R> {
             }) else {
                 return Ok(None);
             };
-            let session = self.runtime.session(text(&b["sessionId"]));
-            let result = created(b, session, p, true);
+            let session = self.runtime.session(text(&b["sessionId"]))?;
+            let result = created(b, session.as_deref(), p, true);
             let receipt = b["initialInstructionId"].as_str();
             self.record(p, &result, receipt);
             (result, receipt.map(str::to_owned))

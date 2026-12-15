@@ -2,6 +2,7 @@ use cyberdeck_broker::{
     jsjson,
     methods::orchestrators::{OrchestratorControllerDirectory, Orchestrators, Runtime},
     projection::context::ReadContext,
+    protocol::RpcError,
     store::{
         OrchestratorStore,
         orchestrator_grants::{
@@ -160,8 +161,8 @@ fn missing_state_aliases_serialize_and_allow_nested_calls() {
 
 struct NoRuntime;
 impl Runtime for NoRuntime {
-    fn session(&self, _: &str) -> Option<&Value> {
-        None
+    fn session(&self, _: &str) -> Result<Option<Arc<Value>>, RpcError> {
+        Ok(None)
     }
 }
 
