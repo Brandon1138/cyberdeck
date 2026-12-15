@@ -1,0 +1,338 @@
+[
+  {
+    "line": "{\"type\":\"request\",\"id\":1,\"method\":\"session.list\",\"params\":{}}",
+    "expected": "{\"type\":\"request\",\"id\":1,\"method\":\"session.list\",\"params\":{}}\n"
+  },
+  {
+    "line": "{\"type\":\"input\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\",\"data\":\"aGVsbG8=\"}",
+    "expected": "{\"type\":\"input\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\",\"data\":\"aGVsbG8=\"}\n"
+  },
+  {
+    "line": "{\"type\":\"detach\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\"}",
+    "expected": "{\"type\":\"detach\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\"}\n"
+  },
+  {
+    "line": "{\"type\":\"resize\",\"sessionId\":\"A001F009-B250-497D-8891-37079CF2D65A\",\"cols\":80,\"rows\":24,\"unknown\":true}",
+    "expected": "{\"type\":\"resize\",\"sessionId\":\"A001F009-B250-497D-8891-37079CF2D65A\",\"cols\":80,\"rows\":24}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":2,\"method\":\"session.list\",\"params\":{}}",
+    "expected": "{\"type\":\"request\",\"id\":2,\"method\":\"session.list\",\"params\":{}}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":0,\"method\":\"test.é\",\"params\":{\"z\":\"🦀\\n🚀\",\"a\":[null,true,1,1e-7,1e+21,0.000001]}}",
+    "expected": "{\"type\":\"request\",\"id\":0,\"method\":\"test.é\",\"params\":{\"z\":\"🦀\\n🚀\",\"a\":[null,true,1,1e-7,1e+21,0.000001]}}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":9007199254740991,\"method\":\"ok\",\"params\":null,\"extra\":\"drop\"}",
+    "expected": "{\"type\":\"request\",\"id\":9007199254740991,\"method\":\"ok\",\"params\":null}\n"
+  },
+  {
+    "line": "{\"type\":\"detach\",\"sessionId\":\"00000000-0000-0000-0000-000000000000\"}",
+    "expected": "{\"type\":\"detach\",\"sessionId\":\"00000000-0000-0000-0000-000000000000\"}\n"
+  },
+  {
+    "line": "{\"type\":\"detach\",\"sessionId\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\"}",
+    "expected": "{\"type\":\"detach\",\"sessionId\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\"}\n"
+  },
+  {
+    "line": "{\"type\":\"detach\",\"sessionId\":\"not-a-uuid\"}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_format\\\",\\n    \\\"format\\\": \\\"uuid\\\",\\n    \\\"pattern\\\": \\\"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid UUID\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"detach\",\"sessionId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_format\\\",\\n    \\\"format\\\": \\\"uuid\\\",\\n    \\\"pattern\\\": \\\"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid UUID\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"input\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\",\"data\":null}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"data\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received null\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"resize\",\"cols\":0,\"rows\":-1}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 0,\\n    \\\"inclusive\\\": false,\\n    \\\"path\\\": [\\n      \\\"cols\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected number to be >0\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 0,\\n    \\\"inclusive\\\": false,\\n    \\\"path\\\": [\\n      \\\"rows\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected number to be >0\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":-1,\"method\":\"\"}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"origin\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 0,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected number to be >=0\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 1,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected string to have >=1 characters\\\"\\n  },\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"nonoptional\\\",\\n    \\\"path\\\": [\\n      \\\"params\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected nonoptional, received undefined\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":-0.1,\"method\":100,\"params\":null}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"int\\\",\\n    \\\"format\\\": \\\"safeint\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected int, received number\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received number\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":9007199254740992,\"method\":\"unsafe\",\"params\":null}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"too_big\\\",\\n    \\\"maximum\\\": 9007199254740991,\\n    \\\"note\\\": \\\"Integers must be within the safe integer range.\\\",\\n    \\\"origin\\\": \\\"int\\\",\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Too big: expected int to be <=9007199254740991\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":-9007199254740992,\"method\":\"unsafe\",\"params\":null}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": -9007199254740991,\\n    \\\"note\\\": \\\"Integers must be within the safe integer range.\\\",\\n    \\\"origin\\\": \\\"int\\\",\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected int to be >=-9007199254740991\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 0,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected number to be >=0\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":\"bad\",\"method\":[],\"params\":null}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected number, received string\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received array\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"array\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 1,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected array to have >=1 items\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\"}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected number, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"nonoptional\\\",\\n    \\\"path\\\": [\\n      \\\"params\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected nonoptional, received undefined\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{}}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_union\\\",\\n    \\\"errors\\\": [],\\n    \\\"note\\\": \\\"No matching discriminator\\\",\\n    \\\"discriminator\\\": \\\"type\\\",\\n    \\\"options\\\": [\\n      \\\"request\\\",\\n      \\\"input\\\",\\n      \\\"resize\\\",\\n      \\\"detach\\\"\\n    ],\\n    \\\"path\\\": [\\n      \\\"type\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid discriminator value. Expected 'request' | 'input' | 'resize' | 'detach'\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_union\\\",\\n    \\\"errors\\\": [],\\n    \\\"note\\\": \\\"No matching discriminator\\\",\\n    \\\"discriminator\\\": \\\"type\\\",\\n    \\\"options\\\": [\\n      \\\"request\\\",\\n      \\\"input\\\",\\n      \\\"resize\\\",\\n      \\\"detach\\\"\\n    ],\\n    \\\"path\\\": [\\n      \\\"type\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid discriminator value. Expected 'request' | 'input' | 'resize' | 'detach'\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "null",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"object\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Invalid input: expected object, received null\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "1",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"object\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Invalid input: expected object, received number\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "false",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"object\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Invalid input: expected object, received boolean\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "[]",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"object\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Invalid input: expected object, received array\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":1.0,\"method\":\"foo\",\"params\":{\"a\":1.0,\"b\":-0}}\r",
+    "expected": "{\"type\":\"request\",\"id\":1,\"method\":\"foo\",\"params\":{\"a\":1,\"b\":0}}\n"
+  },
+  {
+    "line": "not-json",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'o', \\\"not-json\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "bad",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'b', \\\"bad\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "undefined",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"\\\"undefined\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "NaN",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"\\\"NaN\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "[object Object]",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"\\\"[object Object]\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "not valid json",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'o', \\\"not valid json\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "broken long long long long long long",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'b', \\\"broken lon\\\"... is not valid JSON\"}\n"
+  },
+  {
+    "line": " ",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected end of JSON input\"}\n"
+  },
+  {
+    "line": "{",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected property name or '}' in JSON at position 1 (line 1 column 2)\"}\n"
+  },
+  {
+    "line": "{bad",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected property name or '}' in JSON at position 1 (line 1 column 2)\"}\n"
+  },
+  {
+    "line": "{\"a\":",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected end of JSON input\"}\n"
+  },
+  {
+    "line": "{\"a\"",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ':' after property name in JSON at position 4 (line 1 column 5)\"}\n"
+  },
+  {
+    "line": "{\"a\":1",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)\"}\n"
+  },
+  {
+    "line": "{\"a\":1,}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected double-quoted property name in JSON at position 7 (line 1 column 8)\"}\n"
+  },
+  {
+    "line": "{\"a\": 1,",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected double-quoted property name in JSON at position 8 (line 1 column 9)\"}\n"
+  },
+  {
+    "line": "true false",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected non-whitespace character after JSON at position 5 (line 1 column 6)\"}\n"
+  },
+  {
+    "line": "[",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected end of JSON input\"}\n"
+  },
+  {
+    "line": "[1",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ',' or ']' after array element in JSON at position 2 (line 1 column 3)\"}\n"
+  },
+  {
+    "line": "[1,",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected end of JSON input\"}\n"
+  },
+  {
+    "line": "[1,]",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token ']', \\\"[1,]\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "[}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token '}', \\\"[}\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "[1 2]",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)\"}\n"
+  },
+  {
+    "line": "no",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'o', \\\"no\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "falsX",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'X', \\\"falsX\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "\"test",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unterminated string in JSON at position 5 (line 1 column 6)\"}\n"
+  },
+  {
+    "line": "\"\\z\"",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Bad escaped character in JSON at position 2 (line 1 column 3)\"}\n"
+  },
+  {
+    "line": "\"a\tb\"",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Bad control character in string literal in JSON at position 2 (line 1 column 3)\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":1,\"method\":\"xx\",\"params\":x}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'x', ...\\\",\\\"params\\\":x}\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "{\"🦀\":\"test\",}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected double-quoted property name in JSON at position 13 (line 1 column 14)\"}\n"
+  },
+  {
+    "line": "0.",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unterminated fractional number in JSON at position 2 (line 1 column 3)\"}\n"
+  },
+  {
+    "line": "-",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"No number after minus sign in JSON at position 1 (line 1 column 2)\"}\n"
+  },
+  {
+    "line": "3e-",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Exponent part is missing a number in JSON at position 3 (line 1 column 4)\"}\n"
+  },
+  {
+    "line": "01",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected number in JSON at position 1 (line 1 column 2)\"}\n"
+  },
+  {
+    "line": "\"\\u12x4\"",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Bad Unicode escape in JSON at position 5 (line 1 column 6)\"}\n"
+  },
+  {
+    "line": "{\r",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected property name or '}' in JSON at position 2 (line 2 column 1)\"}\n"
+  },
+  {
+    "line": "true\rfalse",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected non-whitespace character after JSON at position 5 (line 2 column 1)\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":0,\"method\":\"echo\",\"params\":[{\"b\":0,\"2\":9007199254740993,\"1\":-9007199254740993,\"01\":1,\"a\":2,\"4294967294\":3,\"4294967295\":4}]}",
+    "expected": "{\"type\":\"request\",\"id\":0,\"method\":\"echo\",\"params\":[{\"1\":-9007199254740992,\"2\":9007199254740992,\"4294967294\":3,\"b\":0,\"01\":1,\"a\":2,\"4294967295\":4}]}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":42,\"method\":\"echo\",\"params\":{\"a\":1,\"a\":2}}",
+    "expected": "{\"type\":\"request\",\"id\":42,\"method\":\"echo\",\"params\":{\"a\":2}}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":42,\"method\":\"echo\",\"params\":[1e+21,1e-6,1e-7,1.005,-0,1.7976931348623157e308,5e-324]}",
+    "expected": "{\"type\":\"request\",\"id\":42,\"method\":\"echo\",\"params\":[1e+21,0.000001,1e-7,1.005,0,1.7976931348623157e+308,5e-324]}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":-0,\"method\":\"echo\",\"params\":false}",
+    "expected": "{\"type\":\"request\",\"id\":0,\"method\":\"echo\",\"params\":false}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":0.0,\"method\":\"echo\",\"params\":\"a\\b\\r\\t\\n\\u0000\"}",
+    "expected": "{\"type\":\"request\",\"id\":0,\"method\":\"echo\",\"params\":\"a\\b\\r\\t\\n\\u0000\"}\n"
+  },
+  {
+    "line": "{\"type\":\"input\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\",\"data\":\"\"}",
+    "expected": "{\"type\":\"input\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\",\"data\":\"\"}\n"
+  },
+  {
+    "line": "{\"type\":\"resize\",\"sessionId\":\"a001f009-b250-497d-8891-37079cf2d65a\",\"cols\":1.1,\"rows\":9007199254740992}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"int\\\",\\n    \\\"format\\\": \\\"safeint\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"cols\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected int, received number\\\"\\n  },\\n  {\\n    \\\"code\\\": \\\"too_big\\\",\\n    \\\"maximum\\\": 9007199254740991,\\n    \\\"note\\\": \\\"Integers must be within the safe integer range.\\\",\\n    \\\"origin\\\": \\\"int\\\",\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"rows\\\"\\n    ],\\n    \\\"message\\\": \\\"Too big: expected int to be <=9007199254740991\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"detach\",\"sessionId\":\"a001f009-b250-097d-8891-37079cf2d65a\"}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_format\\\",\\n    \\\"format\\\": \\\"uuid\\\",\\n    \\\"pattern\\\": \\\"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid UUID\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":null,\"method\":\"ok\",\"params\":{}}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected number, received null\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":3,\"method\":\"ok\"}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"nonoptional\\\",\\n    \\\"path\\\": [\\n      \\\"params\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected nonoptional, received undefined\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"x\":[],\"y\"",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ':' after property name in JSON at position 11 (line 1 column 12)\"}\n"
+  },
+  {
+    "line": "{\"x\":\"text\"",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ',' or '}' after property value in JSON at position 11 (line 1 column 12)\"}\n"
+  },
+  {
+    "line": "[1, { \"a\" : \"b\",",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected double-quoted property name in JSON at position 16 (line 1 column 17)\"}\n"
+  },
+  {
+    "line": "{\"x\":[1,",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected end of JSON input\"}\n"
+  },
+  {
+    "line": "[\"🦀\",no]",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'o', \\\"[\\\"🦀\\\",no]\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "{ \"x\" : [3}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ',' or ']' after array element in JSON at position 10 (line 1 column 11)\"}\n"
+  },
+  {
+    "line": "{ \"key\": -}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"No number after minus sign in JSON at position 10 (line 1 column 11)\"}\n"
+  },
+  {
+    "line": "{\"k\":\"z\" 12}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Expected ',' or '}' after property value in JSON at position 9 (line 1 column 10)\"}\n"
+  },
+  {
+    "line": "fals",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected end of JSON input\"}\n"
+  },
+  {
+    "line": "truee",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)\"}\n"
+  },
+  {
+    "line": "n",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected end of JSON input\"}\n"
+  },
+  {
+    "line": "bad bad \"json\" here and there",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'b', \\\"bad bad \\\"j\\\"... is not valid JSON\"}\n"
+  }
+]

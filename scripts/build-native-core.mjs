@@ -14,9 +14,11 @@ const build = spawnSync(
     "--release",
     "--locked",
     "--manifest-path",
-    join(root, "native/core/Cargo.toml"),
+    join(root, "native/Cargo.toml"),
     "--target-dir",
-    join(root, "native/core/target"),
+    join(root, "native/target"),
+    "-p", "cyberdeck-index",
+    "-p", "cyberdeck-broker",
   ],
   { stdio: "inherit" },
 );
@@ -25,7 +27,9 @@ if (build.status !== 0) process.exit(build.status ?? 1);
 for (const base of ["native/bin", "dist/native/bin"]) {
   const target = join(root, base, `${process.platform}-${process.arch}`);
   mkdirSync(target, { recursive: true });
-  const binary = join(target, "cyberdeck-index");
-  copyFileSync(join(root, "native/core/target/release/cyberdeck-index"), binary);
-  chmodSync(binary, 0o755);
+  for (const name of ["cyberdeck-index", "cyberdeck-broker"]) {
+    const binary = join(target, name);
+    copyFileSync(join(root, "native/target/release", name), binary);
+    chmodSync(binary, 0o755);
+  }
 }
