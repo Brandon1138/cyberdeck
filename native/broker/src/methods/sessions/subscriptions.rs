@@ -26,11 +26,21 @@ impl Subscription {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Client {
     pub retained: Mutex<Option<String>>,
     fleet: Mutex<Subscription>,
+    rpc: tokio::sync::watch::Sender<u64>,
     local: Mutex<Subscription>,
+}
+impl Default for Client {
+    fn default() -> Self {
+        Self {
+            retained: Mutex::default(),
+            fleet: Mutex::default(),
+            local: Mutex::default(),
+            rpc: tokio::sync::watch::channel(0).0,
+        }
+    }
 }
 impl Client {
     pub fn fleet(&self, on: bool) {
@@ -47,23 +57,42 @@ impl Client {
 #[derive(Default, Clone)]
 pub(super) struct Clients(Arc<Mutex<HashMap<Uuid, Arc<Client>>>>);
 impl Clients {
-    pub fn model(&self, sessions: Arc<Sessions>, connection: Connection) -> Model {
+    // Successful matching RPCs invalidate Fleet only. They are not session
+    // bus updates and must not increment the local-worker telemetry cursor.
+    pub(super) fn invalidate(&self) {
+        for client in self.0.lock().values() {
+            if let Some(generation) = client.fleet.lock().current() {
+                client.rpc.send_replace(generation);
+            }
+        }
+    }
+    pub fn model(
+        &self,
+        sessions: Arc<Sessions>,
+        connection: Connection,
+        writers: Option<Arc<super::Writers>>,
+    ) -> Model {
         let mut clients = self.0.lock();
         if let Some(client) = clients.get(&connection.id) {
             return Model {
                 sessions,
                 client: client.clone(),
+                writers,
             };
         }
-        let model = Model::new(sessions);
+        let model = Model {
+            writers,
+            ..Model::new(sessions)
+        };
         clients.insert(connection.id, model.client.clone());
         let registry = self.clone();
         let observer = model.clone();
         let updates = model.sessions.updates();
+        let rpc = model.client.rpc.subscribe();
         tokio::spawn(async move {
             tokio::select! {
                 _=connection.closed()=>{},
-                _=observe(observer,updates,|frame| {let _=connection.try_push(frame);})=>{},
+                _=observe(observer,updates,rpc,|frame| {let _=connection.try_push(frame);})=>{},
             }
             registry.0.lock().remove(&connection.id);
         });
@@ -82,6 +111,7 @@ async fn wait_until(next: Option<(Instant, u64)>) {
 async fn observe(
     model: Model,
     mut changes: tokio::sync::watch::Receiver<u64>,
+    mut rpc: tokio::sync::watch::Receiver<u64>,
     mut push: impl FnMut(ServerFrame),
 ) {
     let mut fleet = None;
@@ -100,12 +130,21 @@ async fn observe(
                 if let Some((_,generation))=local.take()
                     && model.client.local.lock().current()==Some(generation) {
                     let cursor=*changes.borrow();
-                    let sessions=model.sessions.clone();
-                    if let Ok(Ok(snapshot))=tokio::task::spawn_blocking(move||sessions.local_snapshot(cursor)).await
+                    let reader=model.clone();
+                    if let Ok(Ok(snapshot))=tokio::task::spawn_blocking(move||{
+                        reader.current()?.sessions.local_snapshot(cursor).map_err(super::store_error)
+                    }).await
                         && model.client.local.lock().current()==Some(generation) {
                         push(ServerFrame::LocalWorkerTelemetry{snapshot});
                         last_local=Some((Instant::now(),generation));
                     }
+                }
+            }
+            Ok(())=rpc.changed()=>{
+                let generation=*rpc.borrow_and_update();
+                if model.client.fleet.lock().current()==Some(generation)
+                    && fleet.is_none_or(|(_,old)|old!=generation) {
+                    fleet=Some((Instant::now()+INTERVAL,generation));
                 }
             }
             result=changes.changed()=>{
@@ -146,9 +185,12 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         model.client.fleet(true);
         model.client.local(true);
-        let task = tokio::spawn(observe(model.clone(), sessions.updates(), move |frame| {
-            tx.send(frame).unwrap()
-        }));
+        let task = tokio::spawn(observe(
+            model.clone(),
+            sessions.updates(),
+            model.client.rpc.subscribe(),
+            move |frame| tx.send(frame).unwrap(),
+        ));
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
         sessions.session_updated();
@@ -169,6 +211,44 @@ mod tests {
             timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
             Some(ServerFrame::FleetInvalidated)
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn successful_rpc_invalidations_coalesce_without_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(
+            Sessions::open(Arc::new(ReadContext {
+                state_dir: dir.path().to_owned(),
+            }))
+            .unwrap(),
+        );
+        let clients = Clients::default();
+        let model = Model::new(sessions.clone());
+        clients
+            .0
+            .lock()
+            .insert(Uuid::new_v4(), model.client.clone());
+        model.client.fleet(true);
+        model.client.local(true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(observe(
+            model.clone(),
+            sessions.updates(),
+            model.client.rpc.subscribe(),
+            move |event| tx.send(event).unwrap(),
+        ));
+        clients.invalidate();
+        clients.invalidate();
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(ServerFrame::FleetInvalidated)
+        );
+        clients.invalidate();
+        model.client.fleet(false);
+        model.client.fleet(true);
+        assert!(timeout(INTERVAL * 2, rx.recv()).await.is_err());
+        assert_eq!(sessions.cursor(), 0);
         task.abort();
     }
 }

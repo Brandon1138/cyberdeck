@@ -29,7 +29,7 @@ pub struct Params {
     pub timing: bool,
 }
 
-fn wrong_type(path: Option<&str>, expected: &str, value: Option<&Value>) -> Value {
+pub(super) fn wrong_type(path: Option<&str>, expected: &str, value: Option<&Value>) -> Value {
     let received = match value {
         None => "undefined",
         Some(Value::Null) => "null",
