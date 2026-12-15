@@ -1,0 +1,10 @@
+{
+  "phase": 2,
+  "seed": "small",
+  "requests": [
+    {"method":"activity.pin","params":{"runId":"00000000-0000-4000-8000-000000000002","pinned":true},"expect":{"pinned":true}},
+    {"method":"activity.read","params":{"runId":"00000000-0000-4000-8000-000000000002"}},
+    {"method":"activity.pin","params":{"runId":"00000000-0000-4000-8000-000000000002","pinned":"yes"},"error":"INVALID_REQUEST"},
+    {"method":"activity.health","params":{}}
+  ]
+}

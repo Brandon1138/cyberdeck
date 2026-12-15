@@ -1,0 +1,12 @@
+{
+  "phase": 2,
+  "seed": "leases",
+  "requests": [
+    {"method":"agent.lease.control","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","action":"acquire","scope":"worker","workerId":"00000000-0000-4000-8000-000000000002","reason":"Replay synthetic grant","mutationId":"parity-acquired"},"expect":{"idempotentReplay":true,"results.0.code":"ACQUIRED"}},
+    {"method":"fleet.workerCoordination","params":{}},
+    {"method":"agent.lease.control","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","action":"release","scope":"worker","workerId":"00000000-0000-4000-8000-000000000002","reason":"Replay synthetic grant","mutationId":"parity-release"},"expect":{"results.0.code":"RELEASED"}},
+    {"method":"fleet.workerCoordination","params":{},"expect":{"0.leaseHealth":"released"}},
+    {"method":"agent.lease.control","params":{"actorSessionId":"00000000-0000-4000-8000-000000000002","action":"acquire","scope":"worker","workerId":"00000000-0000-4000-8000-000000000002","reason":"Replay synthetic grant","mutationId":"parity-acquired"},"error":"ACTOR_NOT_AUTHORIZED"},
+    {"method":"agent.worker.events","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}}
+  ]
+}

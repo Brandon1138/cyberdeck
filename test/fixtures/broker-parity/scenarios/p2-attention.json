@@ -1,0 +1,13 @@
+{
+  "phase": 2,
+  "seed": "leases",
+  "requests": [
+    {"method":"agent.attention.arm","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","objective":"Inspect status","targets":[{"sessionId":"00000000-0000-4000-8000-000000000002","completionTarget":1}],"nextAction":"Review result","mutationId":"00000000-0000-4000-8010-000000000007"},"expect":{"status":"armed"}},
+    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","attentionEpoch":"$result.0.epoch"},"expect":{"attention.statement.objective":"Inspect status","attention.recovery":"held-missing-process"}},
+    {"method":"agent.attention.arm","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","objective":"Conflicting request","targets":[{"sessionId":"00000000-0000-4000-8000-000000000002","completionTarget":1}],"nextAction":"Review result","mutationId":"00000000-0000-4000-8010-000000000007"},"error":"MUTATION_ID_CONFLICT"},
+    {"method":"agent.attention.cancel","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","epoch":"00000000-0000-4000-8000-000000000063"},"error":"STALE_ATTENTION_EPOCH"},
+    {"method":"agent.attention.cancel","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","epoch":"$result.0.epoch","reason":"Complete"},"expect":{"status":"cancelled"}},
+    {"method":"agent.notifications.read","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000","attentionEpoch":"$result.0.epoch"},"error":"ATTENTION_CANCELLED"},
+    {"method":"agent.notifications.peek","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"}}
+  ]
+}

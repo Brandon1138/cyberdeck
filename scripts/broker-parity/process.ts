@@ -56,14 +56,14 @@ async function ready(socket: string, pid: number, done: () => boolean) {
 }
 
 export async function converse<T>(box: Sandbox, impl: "ts" | "rust", entry: string | undefined,
-  work: (client: Wire) => Promise<T>): Promise<T> {
+  work: (client: Wire, crash: () => void) => Promise<T>): Promise<T> {
   const { file, args } = command(impl, entry, box.socket);
   const child = spawn(file, args, { cwd: repo, env: box.env, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   const record = (data: Buffer) => { log = (log + data.toString()).slice(-4000); };
   child.stderr.on("data", record);
   child.stdout.on("data", record);
-  let stopped = false;
+  let stopped = false, killed = false;
   const exit = new Promise<string>(resolveExit => {
     child.once("error", err => { stopped = true; resolveExit(err.message); });
     child.once("exit", (code, signal) => { stopped = true; resolveExit(signal ?? String(code)); });
@@ -74,18 +74,23 @@ export async function converse<T>(box: Sandbox, impl: "ts" | "rust", entry: stri
   try {
     if (!child.pid) throw new Error("Cannot spawn " + file);
     client = await ready(box.socket, child.pid, () => stopped);
-    result = await work(client);
-    client.check();
-    if (stopped) throw new Error("Unexpected broker exit");
+    result = await work(client, () => {
+      if (stopped || killed || !child.kill("SIGKILL")) throw new Error("Could not kill owned child");
+      killed = true;
+    });
+    if (!killed) {
+      client.check();
+      if (stopped) throw new Error("Unexpected broker exit");
+    }
   } catch (error) { failure = error; }
   finally {
     client?.close();
     // Never use a pid returned over the wire or a global broker control command.
-    if (!stopped && child.pid) child.kill("SIGTERM");
+    if (!stopped && !killed && child.pid) child.kill("SIGTERM");
     const timer = setTimeout(() => { if (!stopped) child.kill("SIGKILL"); }, 15_000);
     const status = await exit;
     clearTimeout(timer);
-    if (failure || status !== "0") {
+    if (failure || status !== (killed ? "SIGKILL" : "0")) {
       throw new Error([failure, file + " exit=" + status, log.trim()].filter(Boolean).join("\n"));
     }
   }

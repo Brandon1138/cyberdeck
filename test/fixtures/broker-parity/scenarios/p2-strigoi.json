@@ -1,0 +1,15 @@
+{
+  "phase": 2,
+  "seed": "empty",
+  "requests": [
+    {"method":"strigoi.suspend","params":{"mutationId":"parity-suspend"}},
+    {"method":"strigoi.inspect","params":{},"expect":{"state.desired":"suspended"}},
+    {"method":"strigoi.suspend","params":{"mutationId":""},"error":"INVALID_REQUEST"},
+    {"method":"strigoi.disable","params":{"mutationId":"parity-disable"}},
+    {"method":"strigoi.inspect","params":{},"expect":{"state.desired":"disabled"}},
+    {"method":"strigoi.disable","params":{"extra":true},"error":"INVALID_REQUEST"},
+    {"method":"strigoi.resume","params":{"mutationId":"parity-resume"},"error":"STRIGOI_NOT_CONFIGURED"},
+    {"method":"strigoi.renew","params":{"expectedIncarnation":1,"mutationId":"parity-renew"},"error":"STRIGOI_SUSPENDED"},
+    {"method":"strigoi.inspect","params":{}}
+  ]
+}

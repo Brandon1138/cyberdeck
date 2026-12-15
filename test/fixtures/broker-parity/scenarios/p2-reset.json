@@ -1,0 +1,10 @@
+{
+  "phase": 2,
+  "seed": "small",
+  "requests": [
+    {"method":"orchestrator.reset","params":{"cwd":"/fixture/project","scope":"fleet"},"expect":{"reset":true}},
+    {"method":"agent.actor.describe","params":{"actorSessionId":"00000000-0000-4000-8000-000000000000"},"expect":{"bound":false}},
+    {"method":"orchestrator.reset","params":{"scope":"bad"},"error":"INVALID_REQUEST"},
+    {"method":"fleet.orchestratorOwnership","params":{}}
+  ]
+}

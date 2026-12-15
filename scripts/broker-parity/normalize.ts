@@ -9,6 +9,8 @@
  * field order, duplicate keys, spaces, escapes, CRLF and incomplete tails all matter.
  * SQLite's disposable activity index has a separate logical encoding (see digest.ts).
  */
+import { snapshot } from "./proofs.js";
+
 const uuid = /(?<![a-f0-9])[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![a-f0-9])/gi;
 const instant = /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)/g;
 const numberField = /("(?:[\w-]+)"\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
@@ -44,7 +46,16 @@ export class Normalizer {
     if (typeof value === "string") return this.text(value);
     if (Array.isArray(value)) return value.map(item => this.value(item));
     if (value !== null && typeof value === "object") {
-      const row = value as Record<string, unknown>;
+      let row = value as Record<string, unknown>;
+      if (typeof row.epoch === "string" && typeof row.snapshotId === "string" && ("coverage" in row || "captured" in row)) {
+        row = { ...row, snapshotId: snapshot(row) };
+      }
+      if (key === "wait" && typeof row.waitId === "string") {
+        row = { ...row };
+        for (const k of ["remainingSeconds", "segmentSeconds"]) {
+          if (typeof row[k] === "number" && row[k] >= 0) row[k] = "<duration>";
+        }
+      }
       return Object.fromEntries(Object.keys(row).sort().map(k => [this.text(k), this.value(row[k], k)]));
     }
     return value;
