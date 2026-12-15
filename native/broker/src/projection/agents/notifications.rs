@@ -354,3 +354,127 @@ fn notice(page: &[Value], pending: usize, dropped: u64, at: i64) -> Value {
     out["text"] = json!(body);
     out
 }
+
+// Writable feed adapters keep controller identity, grant evaluation, session
+// recovery and turn projection shared with the existing read-only registry.
+impl Agents {
+    pub(crate) fn feed_binding(&self, actor: &str, write: bool) -> Result<Option<Value>> {
+        self.admitted(actor, write)
+    }
+    pub(crate) fn feed_wait_binding(&self, actor: &str) -> MethodResult {
+        self.require_binding(actor)
+    }
+    pub(crate) fn feed_allows(binding: &Value, cap: &str, id: Option<&str>, cwd: &Value) -> bool {
+        allows(binding, cap, id, cwd.as_str())
+    }
+    pub(crate) fn feed_controller(binding: &Value) -> String {
+        controller(binding)
+    }
+    pub(crate) fn feed_owner(&self, cid: &str) -> Result<Option<Value>> {
+        Ok(self
+            .shared
+            .bindings
+            .lock()
+            .list()
+            .map_err(store_error)?
+            .into_iter()
+            .find(|b| controller(b) == cid))
+    }
+    pub(crate) fn feed_session(&self, id: &str) -> Result<&Value> {
+        self.session(id)
+    }
+    pub(crate) fn feed_truth(&self, row: &Value) -> MethodResult {
+        self.truth(row)
+    }
+    pub(crate) fn feed_time(ms: i64) -> String {
+        iso(ms)
+    }
+    pub(crate) fn feed_notice(page: &[Value], total: usize, dropped: u64, at: i64) -> Value {
+        notice(page, total, dropped, at)
+    }
+    pub(crate) fn feed_summary(s: &str) -> String {
+        prefix(&one_line(s), 512)
+    }
+    pub(crate) fn feed_workers(&self) -> Result<Vec<&Value>> {
+        Ok(self
+            .catalog()?
+            .values()
+            .filter(|r| r["kind"] != "orchestrator")
+            .map(Arc::as_ref)
+            .collect())
+    }
+    pub(crate) fn feed_subjects(&self) -> Result<&Rows> {
+        Ok(&self.coordination()?.subjects)
+    }
+    pub(crate) fn feed_held(&self, binding: &Value, id: &str) -> Result<Option<u64>> {
+        let Some(s) = self.feed_subjects()?.get(id) else {
+            return Ok(None);
+        };
+        let lease = &s["lease"];
+        if lease["state"] != "active" || lease["controller"]["controllerId"] != controller(binding)
+        {
+            return Ok(None);
+        }
+        // Use the ordinary live lease projection, including the startup
+        // disconnect horizon and elapsed orphan grace.
+        let page =
+            self.events(&json!({"actorSessionId":binding["sessionId"],"workerId":id,"limit":0}))?;
+        Ok((page["state"][0]["leaseState"] == "active")
+            .then(|| lease["version"].as_u64().unwrap_or(1)))
+    }
+    pub(crate) fn feed_events(&self) -> Result<Vec<Value>> {
+        // Compact worker.events clips summaries, omits sequence and task.
+        // Capture the necessary fields before that presentation transform.
+        self.shared
+            .fleet(|history| {
+                let mut records = Vec::new();
+                history.events(|e| {
+                    records.push(select(
+                        e,
+                        &[
+                            "eventId",
+                            "ordinal",
+                            "workerId",
+                            "taskId",
+                            "waveId",
+                            "sequence",
+                            "kind",
+                            "severity",
+                            "interventionRequired",
+                            "summary",
+                            "continuation",
+                            "recommendedAction",
+                            "timestamp",
+                            "state",
+                        ],
+                    ));
+                    Ok(())
+                })?;
+                Ok(records)
+            })
+            .map_err(store_error)
+    }
+    pub(crate) fn feed_scout(&self, id: &str) -> Result<Option<String>> {
+        use std::io::Read;
+        let s = &self.session(id)?["scout"];
+        let Some(name) = pages::scout_file(s, id, "card")? else {
+            return Ok(None);
+        };
+        let Some(file) = pages::open_copy(self.root(), &["scouts", id, name]).map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.take(96 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(internal)?;
+        Ok((bytes.len() <= 96 * 1024)
+            .then(|| jsjson::from_utf16(String::from_utf8_lossy(&bytes).encode_utf16())))
+    }
+}
+
+impl Agents {
+    pub(crate) fn feed_card(v: &Value) -> MethodResult {
+        records::parse("card", v)
+    }
+}

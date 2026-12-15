@@ -127,8 +127,10 @@ fn append_synced(path: &Path, row: &Value) -> Result<()> {
     file.write_all(&bytes)?;
     files::sync_and_close(file)
 }
+pub mod attention;
 mod instructions;
 mod ledger;
+pub mod notices;
 pub use instructions::{InstructionStore, InstructionTargetIndex, indexed_instruction_receipt};
 pub use ledger::{WorkerLedgerStore, merge_worker_ledgers};
 pub mod coordination;
