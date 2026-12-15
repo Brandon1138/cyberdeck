@@ -25,6 +25,7 @@ tokio-util.workspace = true
 futures.workspace = true
 bytes.workspace = true
 memchr.workspace = true
+ryu-js.workspace = true
 libc.workspace = true
 nix.workspace = true
 parking_lot.workspace = true

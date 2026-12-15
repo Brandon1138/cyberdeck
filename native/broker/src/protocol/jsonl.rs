@@ -1,39 +1,45 @@
-use super::{ClientFrame, RpcError, syntax, validate};
-use bytes::{Buf, BytesMut};
+use super::{ClientFrame, RpcError, validate};
+use bytes::BytesMut;
 use memchr::memchr;
 use serde::Serialize;
 use serde_json::ser::{Formatter, Serializer};
 use std::io::{self, Write};
 use tokio_util::codec::Decoder;
 
-// TS has no explicit limit. Bound unterminated input while leaving room for a
-// base64-encoded 20 MiB payload. Never interpret a tail of a rejected line as a request.
-pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-
 #[derive(Default)]
 pub struct JsonlDecoder {
     scanned: usize,
-    discarding: bool,
     large_buffer: bool,
 }
 
 impl JsonlDecoder {
-    fn consume(&mut self, src: &mut BytesMut, count: usize) {
-        // advance() slides a window over the same allocation. Once the tail
-        // is small, free the large backing store, including on an error path.
+    // Separate framing from parsing so a large complete line can be moved
+    // to a blocking worker without copying it or moving the next request.
+    pub(crate) fn next_line(&mut self, src: &mut BytesMut) -> Option<BytesMut> {
         const KEEP: usize = 64 * 1024;
-        self.large_buffer |= src.capacity() > KEEP;
-        if !self.large_buffer && count == src.len() {
-            src.clear();
-            return;
+        loop {
+            let Some(offset) = memchr(b'\n', &src[self.scanned..]) else {
+                self.scanned = src.len();
+                return None;
+            };
+            let length = self.scanned + offset;
+            self.scanned = 0;
+            self.large_buffer |= src.capacity() > KEEP;
+            let mut line = src.split_to(length + 1);
+            line.truncate(length);
+            if self.large_buffer && src.len() <= KEEP {
+                *src = BytesMut::from(&src[..]);
+                self.large_buffer = false;
+            }
+            if !line.is_empty() {
+                return Some(line);
+            }
         }
-        src.advance(count);
-        if self.large_buffer && src.len() <= KEEP {
-            let mut tail = BytesMut::with_capacity(src.len().max(8192));
-            tail.extend_from_slice(src);
-            *src = tail;
-            self.large_buffer = false;
-        }
+    }
+
+    pub(crate) fn parse(line: &[u8]) -> Result<ClientFrame, RpcError> {
+        // Buffer.toString("utf8") replaces ill-formed sequences inside strings.
+        validate::client_frame(&String::from_utf8_lossy(line))
     }
 }
 
@@ -42,44 +48,13 @@ impl Decoder for JsonlDecoder {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<Self::Item>> {
-        loop {
-            let Some(offset) = memchr(b'\n', &src[self.scanned..]) else {
-                if self.discarding || src.len() > MAX_FRAME_BYTES {
-                    self.discarding = true;
-                    self.scanned = 0;
-                    self.consume(src, src.len());
-                } else {
-                    self.scanned = src.len();
-                }
-                return Ok(None);
-            };
-            let length = self.scanned + offset;
-            self.scanned = 0;
-            if std::mem::take(&mut self.discarding) || length > MAX_FRAME_BYTES {
-                self.consume(src, length + 1);
-                return Ok(Some(Err(RpcError::invalid_frame(format!(
-                    "JSONL frame exceeds {MAX_FRAME_BYTES} bytes"
-                )))));
-            }
-            if length == 0 {
-                self.consume(src, 1);
-                continue;
-            }
-
-            // Buffer.toString("utf8") replaces ill-formed sequences, including inside strings.
-            let line = String::from_utf8_lossy(&src[..length]);
-            let frame = serde_json::from_str(&line)
-                .map_err(|error| RpcError::invalid_frame(syntax::message(&line, &error)))
-                .and_then(validate::client_frame);
-            self.consume(src, length + 1);
-            return Ok(Some(frame));
-        }
+        Ok(self.next_line(src).map(|line| Self::parse(&line)))
     }
 
     fn decode_eof(&mut self, src: &mut BytesMut) -> io::Result<Option<Self::Item>> {
         let frame = self.decode(src)?;
         if frame.is_none() {
-            src.clear();
+            *src = BytesMut::new();
             *self = Self::default();
         }
         Ok(frame)
@@ -115,14 +90,10 @@ impl Formatter for JsonNumbers {
     }
 
     fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        if value == 0.0 {
-            writer.write_all(b"0")
-        } else if value.abs() >= 1e21 {
-            writer.write_all(format!("{value:e}").replace('e', "e+").as_bytes())
-        } else if value.abs() < 1e-6 {
-            write!(writer, "{value:e}")
-        } else {
-            write!(writer, "{value}")
-        }
+        writer.write_all(ryu_js::Buffer::new().format_finite(value).as_bytes())
+    }
+
+    fn write_f32<W: ?Sized + Write>(&mut self, writer: &mut W, value: f32) -> io::Result<()> {
+        self.write_f64(writer, f64::from(value))
     }
 }

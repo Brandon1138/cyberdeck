@@ -287,3 +287,49 @@ fn socket_shutdown_does_not_remove_replacement() {
     shutdown(&mut broker, &mut client);
     assert_eq!(fs::read_to_string(fixture.socket).unwrap(), "replacement");
 }
+
+#[test]
+fn socket_status_while_256_other_clients_are_idle() {
+    // Requires a host soft fd limit above 257 in both the driver and child.
+    let f = Fixture::new();
+    let (mut broker, first) = f.start();
+    let mut idle = vec![first];
+    for _ in 1..256 {
+        let mut extra = f.connect();
+        assert_eq!(rpc(&mut extra, 2, "broker.status")["ok"], true);
+        idle.push(extra);
+    }
+    let mut probe = f.connect();
+    assert_eq!(
+        rpc(&mut probe, 257, "broker.status")["result"]["healthy"],
+        true
+    );
+    assert_eq!(rpc(&mut idle[0], 258, "broker.status")["ok"], true);
+    shutdown(&mut broker, &mut probe);
+}
+
+#[test]
+fn socket_shutdown_and_status_in_one_write_then_eof() {
+    let f = Fixture::new();
+    let (mut broker, mut client) = f.start();
+    client
+        .get_mut()
+        .write_all(
+            concat!(
+                "{\"type\":\"request\",\"id\":4,\"method\":\"broker.shutdown\",\"params\":{}}\n",
+                "{\"type\":\"request\",\"id\":5,\"method\":\"broker.status\",\"params\":{}}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(
+        read(&mut client),
+        json!({"type":"response","id":4,"ok":true,"result":{"shuttingDown":true}})
+    );
+    let status = read(&mut client);
+    assert_eq!(status["id"], 5);
+    assert_eq!(status["result"]["healthy"], true);
+    assert!(client.fill_buf().unwrap().is_empty());
+    assert!(broker.wait(true).is_empty());
+    f.assert_events(broker.0.id(), "request");
+}

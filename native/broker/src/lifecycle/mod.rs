@@ -1,10 +1,12 @@
 //! Single-writer startup and shutdown order from src/broker/main.ts.
+mod config;
 mod files;
+mod url;
 
 use crate::BrokerError;
 use crate::paths::AppPaths;
 use crate::server::{BrokerServer, MethodRegistry, ShutdownReason};
-use files::{BrokerLock, journal, worker_ceiling};
+use files::{BrokerLock, journal};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -12,7 +14,7 @@ pub async fn run_broker(paths: AppPaths) -> Result<(), BrokerError> {
     // Recovery may write before listen. Keep the SQLite transaction through
     // socket removal, including failed startup and shutdown paths.
     let _lock = BrokerLock::acquire(&paths)?;
-    let ceiling = worker_ceiling(&paths.broker_config_path())?;
+    let ceiling = config::load(&paths.broker_config_path())?["maxConcurrentWorkers"].as_u64();
 
     let methods = MethodRegistry::for_state(&paths, ceiling)?;
     let mut interrupt = signal(SignalKind::interrupt())?;

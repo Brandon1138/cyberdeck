@@ -334,5 +334,37 @@
   {
     "line": "bad bad \"json\" here and there",
     "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'b', \\\"bad bad \\\"j\\\"... is not valid JSON\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":0,\"params\":null,\"method\":{\"length\":0}}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received object\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"unknown\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 1,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected unknown to be >=1\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "💬",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token '\\ud83d', \\\"💬\\\" is not valid JSON\"}\n"
+  },
+  {
+    "line": "[12345678,💬123456789]",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token '\\ud83d', ...\\\"[12345678,💬12345678\\\"... is not valid JSON\"}\n"
+  },
+  {
+    "line": "💬1234567🦀123456789123456789",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token '\\ud83d', \\\"💬1234567\\ud83e\\\"... is not valid JSON\"}\n"
+  },
+  {
+    "line": "[\"🦀abcdefg\",xx99999999999999]",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"Unexpected token 'x', ...\\\"\\udd80abcdefg\\\",xx99999999\\\"... is not valid JSON\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":1e400,\"method\":\"a\",\"params\":null}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"received\\\": \\\"Infinity\\\",\\n    \\\"path\\\": [\\n      \\\"id\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected number, received Infinity\\\"\\n  }\\n]\"}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":1,\"id\":2,\"method\":\"a\",\"params\":{},\"params\":null}",
+    "expected": "{\"type\":\"request\",\"id\":2,\"method\":\"a\",\"params\":null}\n"
+  },
+  {
+    "line": "{\"type\":\"request\",\"id\":0,\"params\":null,\"method\":{\"length\":1}}",
+    "expected": "{\"type\":\"protocol-error\",\"code\":\"INVALID_FRAME\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"method\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received object\\\"\\n  }\\n]\"}\n"
   }
 ]

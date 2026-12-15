@@ -2,7 +2,7 @@ use crate::BrokerError;
 use crate::paths::AppPaths;
 use crate::protocol::{ClientFrame, MethodResult, RpcError, ServerFrame};
 use futures::future::BoxFuture;
-use serde_json::{Value, json};
+use serde_json::{json, value::RawValue};
 use std::collections::HashMap;
 use std::future::Future;
 use tokio::sync::mpsc;
@@ -43,15 +43,15 @@ impl Connection {
 }
 
 pub trait Method: Send + Sync {
-    fn call(&self, connection: Connection, params: Value) -> BoxFuture<'_, MethodResult>;
+    fn call(&self, connection: Connection, params: Box<RawValue>) -> BoxFuture<'_, MethodResult>;
 }
 
 impl<F, Fut> Method for F
 where
-    F: Fn(Connection, Value) -> Fut + Send + Sync,
+    F: Fn(Connection, Box<RawValue>) -> Fut + Send + Sync,
     Fut: Future<Output = MethodResult> + Send + 'static,
 {
-    fn call(&self, connection: Connection, params: Value) -> BoxFuture<'_, MethodResult> {
+    fn call(&self, connection: Connection, params: Box<RawValue>) -> BoxFuture<'_, MethodResult> {
         Box::pin(self(connection, params))
     }
 }
@@ -100,6 +100,10 @@ impl MethodRegistry {
         );
     }
 
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.methods.contains_key(name)
+    }
+
     pub async fn dispatch(&self, context: &Connection, frame: ClientFrame) -> ServerFrame {
         match frame {
             ClientFrame::Request(request) => {
@@ -137,7 +141,7 @@ mod tests {
         ClientFrame::Request(RequestFrame {
             id: 1,
             method: method.into(),
-            params: Value::Null,
+            params: RawValue::NULL.to_owned(),
         })
     }
 

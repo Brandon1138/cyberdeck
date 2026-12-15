@@ -47,7 +47,24 @@ fn startup_lock_precedes_config_and_releases_after_failure() {
     };
     assert!(run().contains("A Cyberdeck broker is already starting or running"));
     db.execute_batch("ROLLBACK").unwrap();
-    assert!(run().contains("Invalid Cyberdeck broker config at"));
+    let config = state.join("config.json");
+    for source in [
+        "{",
+        r#"{"replayBytes":0}"#,
+        r#"{"sentry":{"enabled":true}}"#,
+        r#"{"containerRuntime":{}}"#,
+    ] {
+        fs::write(&config, source).unwrap();
+        assert_eq!(
+            run(),
+            format!(
+                "Error: Invalid Cyberdeck broker config at {}\n",
+                config.display()
+            )
+        );
+        assert!(!state.join("events.jsonl").exists());
+        db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+    }
     fs::remove_file(state.join("config.json")).unwrap();
     assert!(run().contains("Refusing to remove non-socket path"));
     db.execute_batch("BEGIN IMMEDIATE").unwrap();

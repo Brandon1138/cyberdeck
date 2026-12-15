@@ -108,6 +108,10 @@ function brokerCommand(root: string): { executable: string; args: string[] } {
 }
 
 export async function startDetachedBroker(announce = true): Promise<void> {
+  return startBroker(announce);
+}
+
+async function startBroker(announce: boolean, prepared?: ReturnType<typeof brokerCommand>): Promise<void> {
   if (existsSync(brokerSocketPath)) {
     try {
       await withClient((client) => client.request("broker.status", {}));
@@ -117,7 +121,7 @@ export async function startDetachedBroker(announce = true): Promise<void> {
       if (!isBrokerUnavailable(error)) throw error;
     }
   }
-  const command = brokerCommand(projectRoot());
+  const command = prepared ?? brokerCommand(projectRoot());
   mkdirSync(appStateDirectory, { recursive: true, mode: 0o700 });
   chmodSync(appStateDirectory, 0o700);
   const logPath = resolve(appStateDirectory, "broker.log");
@@ -174,12 +178,14 @@ export function isBrokerUnavailable(error: unknown): boolean {
 }
 
 export async function restartDetachedBroker(): Promise<void> {
+  // A missing opt-in binary must leave a healthy broker and its sessions alone.
+  const prepared = process.env.CYBERDECK_BROKER_IMPL === "rust" ? brokerCommand(projectRoot()) : undefined;
   try {
     await withClient((client) => client.request("broker.shutdown", {}));
     await waitForBrokerStop();
   } catch (error) {
     if (!isBrokerUnavailable(error)) throw error;
   }
-  await startDetachedBroker(false);
+  await startBroker(false, prepared);
   process.stdout.write(`Cyberdeck broker restarted at ${brokerSocketPath}\n`);
 }
