@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["core", "broker"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+publish = false
+
+# Every crate a Rust-port track may need is declared here and pre-fetched on the host,
+# because Codex worker sandboxes have no network. Tracks build with `--offline`.
+# Adding a dependency not listed here requires the orchestrator to fetch it first.
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+sha2 = { version = "0.10", features = ["asm"] }
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+futures = "0.3"
+bytes = "1"
+memchr = "2"
+libc = "0.2"
+nix = { version = "0.30", features = ["fs", "signal", "process", "term", "socket", "user", "ioctl", "poll"] }
+parking_lot = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio-tungstenite = "0.27"
+toml = "0.9"
+portable-pty = "0.9"
+rand = "0.9"
+smallvec = "1"
+indexmap = { version = "2", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+proptest = "1"
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
