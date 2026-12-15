@@ -24,7 +24,8 @@ use params::Schema;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use subscriptions::{Client, Clients};
+use subscriptions::Client;
+pub(crate) use subscriptions::Clients;
 use tokio::sync::OnceCell;
 
 /// Startup already recovered sessions for broker.status under the broker lock.
@@ -85,7 +86,7 @@ fn install(
     catalog: Option<SessionStore>,
 ) {
     let shared = Arc::new(initial);
-    let clients = Clients::default();
+    let clients = registry.fleet_clients.clone();
     let writers = catalog.map(|s| Arc::new(Writers::new(s)));
     let additional = if writers.is_some() {
         WRITE_METHODS

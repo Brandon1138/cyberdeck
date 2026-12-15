@@ -79,16 +79,7 @@ impl Agents {
         {
             return Ok(plane.scheduler.snapshot());
         }
-        let mut limits = json!({"schemaVersion":1});
-        extend(
-            &mut limits,
-            &self.config()?["concurrency"],
-            &[
-                "maxConcurrentJobs",
-                "maxConcurrentPerProvider",
-                "maxConcurrentPerRepository",
-            ],
-        );
+        let limits = store::jobs::concurrency_declaration(self.config()?.as_ref());
         let mut reply = json!({"limits":null,"admissionOpen":true,"reservations":[],"queued":[]});
         reply["limits"] = limits;
         Ok(reply)
@@ -99,17 +90,7 @@ impl Agents {
         {
             return Ok(plane.budgets.report());
         }
-        let mut declaration = json!({"schemaVersion":1});
-        extend(
-            &mut declaration,
-            &self.config()?["budget"],
-            &[
-                "maxJobs",
-                "maxWallClockMs",
-                "maxTotalTokens",
-                "maxArtifactBytes",
-            ],
-        );
+        let declaration = store::jobs::budget_declaration(self.config()?.as_ref());
         let mut reply = json!({"declaration":null,"scopes":[]});
         reply["declaration"] = declaration;
         Ok(reply)

@@ -101,17 +101,20 @@ fn check(call: &Value, outcome: MethodResult) {
 fn rpc(e: store::StoreError) -> RpcError {
     RpcError::new(e.code(), e.to_string())
 }
-struct Accept;
+struct Accept(Option<Value>);
 impl store::jobs::Adapter for Accept {
     fn dispatch(&self, _: &Value) -> Result<(), String> {
         Ok(())
     }
     fn cancel(&self, request: &Value) -> store::Result<Value> {
-        Ok(json!({"accepted":true,"jobId":request["jobId"]}))
+        Ok(self
+            .0
+            .clone()
+            .unwrap_or_else(|| json!({"accepted":true,"jobId":request["jobId"]})))
     }
 }
 
-fn replay_fixture(bytes: &str) {
+fn replay_fixture(name: &str, bytes: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let fixture = seed(&root, bytes);
@@ -125,6 +128,13 @@ fn replay_fixture(bytes: &str) {
     let mut leases = WorktreeLeaseManager::new(&root, source.clone());
     let artifacts = ArtifactStore::new(&root).with_sources(source.clone());
     let mut plane = None;
+    let alias = name == "alias";
+    let blobs = root.join("artifacts/sha256");
+    if alias {
+        let mut recovered = JobControlPlane::new(&root, &Value::Null, source.clone());
+        recovered.recover().unwrap();
+        plane = Some(recovered);
+    }
     for call in fixture["calls"].as_array().unwrap() {
         let p = &call["params"];
         let method = call["method"].as_str().unwrap();
@@ -149,15 +159,50 @@ fn replay_fixture(bytes: &str) {
                 }
                 artifacts.get(id).map(|a|json!({"descriptor":a.descriptor,"content":String::from_utf8(a.content).unwrap(),"logicalKind":a.logical_kind}))
             }
+            "reconcile" => {
+                if alias {
+                    fs::rename(&blobs, root.join("blobs")).unwrap();
+                    std::os::unix::fs::symlink("../blobs", &blobs).unwrap();
+                }
+                plane.as_mut().unwrap().scheduler.set_open(true);
+                plane
+                    .as_mut()
+                    .unwrap()
+                    .reconcile(&mut leases, &artifacts, &Default::default())
+            }
+            "restart" => {
+                let mut recovered = JobControlPlane::new(&root, &Value::Null, source.clone());
+                recovered.recover().unwrap();
+                let rows = recovered.snapshots().into_values().collect();
+                plane = Some(recovered);
+                Ok(Value::Array(rows))
+            }
+            "job.list" => Ok(Value::Array(
+                plane.as_ref().unwrap().snapshots().into_values().collect(),
+            )),
+            "job.get" => Ok(plane
+                .as_ref()
+                .unwrap()
+                .snapshot(p["jobId"].as_str().unwrap())
+                .unwrap()),
+            "job.acknowledgeReport" if plane.is_some() => plane
+                .as_mut()
+                .unwrap()
+                .acknowledge(p["jobId"].as_str().unwrap()),
+            "adapter.cancel" => {
+                let plane = plane.as_mut().unwrap();
+                plane.register_adapter("codex", Box::new(Accept(Some(p.clone()))));
+                plane.cancel("10000000-0000-4000-8000-000000000100", None)
+            }
             "job.submit" => {
-                let plane=plane.get_or_insert_with(||{
-                    let config=json!({"budget":{"maxTotalTokens":10},"concurrency":{"maxConcurrentJobs":1}});
-                    let mut plane=JobControlPlane::new(&root,&config,source.clone());
-                    if fixture["calls"][1]["method"]=="job.delegate"{
-                        plane.register_adapter("codex",Box::new(Accept));
+                let plane = plane.get_or_insert_with(|| {
+                    let config = json!({"budget":{"maxTotalTokens":10},"concurrency":{"maxConcurrentJobs":1}});
+                    let mut plane = JobControlPlane::new(&root, &config, source.clone());
+                    if matches!(name, "measured" | "rejected" | "cancellation") {
+                        plane.register_adapter("codex", Box::new(Accept(None)));
                     }
                     plane.recover().unwrap();
-                    plane.scheduler.set_open(true);
+                    plane.scheduler.set_open(name != "quarantine");
                     plane
                 });
                 // method-context.ts applies the operator's worker-mode preference first.
@@ -176,16 +221,31 @@ fn replay_fixture(bytes: &str) {
         };
         check(call, outcome.map_err(rpc));
     }
+    if alias {
+        fs::remove_file(&blobs).unwrap();
+        fs::rename(root.join("blobs"), &blobs).unwrap();
+    }
     check_tree(&root, &fixture)
 }
 macro_rules! oracle {
     ($($name:ident),*)=>{$(
         #[test]
-        fn $name(){replay_fixture(include_str!(concat!("oracles/p2-jobs/",stringify!($name),".json")))}
+        fn $name(){replay_fixture(stringify!($name),include_str!(concat!("oracles/p2-jobs/",stringify!($name),".json")))}
     )*}
 }
 oracle!(
-    jobs, workflows, artifacts, leases, validation, admission, replay, measured
+    jobs,
+    workflows,
+    artifacts,
+    leases,
+    validation,
+    admission,
+    replay,
+    measured,
+    rejected,
+    cancellation,
+    quarantine,
+    alias
 );
 
 #[test]

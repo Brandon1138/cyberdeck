@@ -24,16 +24,9 @@ impl Agents {
                 .map_err(store_error);
         }
         cached(&self.runs, || {
-            let mut runs = Rows::new();
-            records::replay(
-                &self.root().join("orchestration/workflow-runs.jsonl"),
-                "run",
-                |row, _| {
-                    runs.insert(text(&row["id"]).to_owned(), row);
-                    Ok(())
-                },
-            )?;
-            Ok(runs)
+            WorkflowStore::new(self.root(), Default::default())
+                .runs()
+                .map_err(store_error)
         })
         .map(Cow::Borrowed)
     }
@@ -75,17 +68,15 @@ impl Agents {
         }
         let messages = cached(&self.messages, || {
             let mut by_run = HashMap::<String, Vec<Value>>::new();
-            records::replay(
-                &self.root().join("orchestration/workflow-messages.jsonl"),
-                "message",
-                |row, _| {
+            WorkflowStore::new(self.root(), Default::default())
+                .visit_messages(|row| {
                     by_run
                         .entry(text(&row["runId"]).to_owned())
                         .or_default()
                         .push(row);
                     Ok(())
-                },
-            )?;
+                })
+                .map_err(store_error)?;
             Ok(by_run)
         })?;
         Ok(Value::Array(
