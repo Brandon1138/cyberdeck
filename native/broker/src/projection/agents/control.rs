@@ -1,4 +1,13 @@
 use super::*;
+use std::sync::Weak;
+use store::jobs::JobControlPlane;
+
+// The two independently registered method families share a registry identity.
+// Hold no stores or state directories globally. At integration this weak link
+// can become a field of Shared (owned by p2-replay).
+type Live = Mutex<Option<(JobControlPlane, Value)>>;
+type Link = (Weak<Shared>, Weak<Live>);
+static LINKS: Mutex<Vec<Link>> = Mutex::new(Vec::new());
 
 pub(super) struct Control {
     jobs: Rows,
@@ -6,23 +15,46 @@ pub(super) struct Control {
 }
 
 impl Agents {
+    pub(crate) fn link_control(shared: &Arc<Shared>, live: &Arc<Live>) {
+        let mut links = LINKS.lock();
+        links.retain(|(s, l)| s.strong_count() > 0 && l.strong_count() > 0);
+        links.push((Arc::downgrade(shared), Arc::downgrade(live)));
+    }
+    pub(super) fn live_control(&self) -> Option<Arc<Live>> {
+        let key = Arc::downgrade(&self.shared);
+        LINKS
+            .lock()
+            .iter()
+            .find(|(s, _)| s.ptr_eq(&key))
+            .and_then(|(_, l)| l.upgrade())
+    }
+    fn with_plane<T>(&self, read: impl FnOnce(&JobControlPlane) -> T) -> Option<T> {
+        let live = self.live_control()?;
+        live.lock().as_ref().map(|(plane, _)| read(plane))
+    }
     fn control(&self) -> Result<&Control> {
         cached(&self.control, || Control::load(self.root()))
     }
     pub(crate) fn job(&self, p: &Value) -> MethodResult {
         let id = text(&p["jobId"]);
-        self.control()?
-            .jobs
-            .get(id)
-            .cloned()
-            .ok_or_else(|| RpcError::new("JOB_NOT_FOUND", format!("Unknown job {id}")))
+        let result = match self.with_plane(|plane| plane.snapshot(id)) {
+            Some(job) => job,
+            None => self.control()?.jobs.get(id).cloned(),
+        };
+        result.ok_or_else(|| RpcError::new("JOB_NOT_FOUND", format!("Unknown job {id}")))
     }
     pub(crate) fn jobs(&self, _: &Value) -> MethodResult {
+        if let Some(rows) = self.with_plane(|plane| plane.snapshots().into_values().collect()) {
+            return Ok(Value::Array(rows));
+        }
         Ok(Value::Array(
             self.control()?.jobs.values().cloned().collect(),
         ))
     }
     pub(crate) fn reports(&self, _: &Value) -> MethodResult {
+        if let Some(rows) = self.with_plane(JobControlPlane::report_backs) {
+            return Ok(Value::Array(rows));
+        }
         Ok(Value::Array(
             self.control()?
                 .jobs
@@ -32,11 +64,21 @@ impl Agents {
         ))
     }
     pub(crate) fn reconciliation(&self, _: &Value) -> MethodResult {
+        if let Some(live) = self.live_control()
+            && let Some((_, report)) = live.lock().as_ref()
+        {
+            return Ok(report.clone());
+        }
         Ok(self.control()?.reconciliation.clone())
     }
     // Recovery interrupts every outstanding job before opening admission.
     // The budget ledger tracks admissions in this process only.
     pub(crate) fn queue(&self, _: &Value) -> MethodResult {
+        if let Some(live) = self.live_control()
+            && let Some((plane, _)) = live.lock().as_ref()
+        {
+            return Ok(plane.scheduler.snapshot());
+        }
         let mut limits = json!({"schemaVersion":1});
         extend(
             &mut limits,
@@ -52,6 +94,11 @@ impl Agents {
         Ok(reply)
     }
     pub(crate) fn budget(&self, _: &Value) -> MethodResult {
+        if let Some(live) = self.live_control()
+            && let Some((plane, _)) = live.lock().as_ref()
+        {
+            return Ok(plane.budgets.report());
+        }
         let mut declaration = json!({"schemaVersion":1});
         extend(
             &mut declaration,
