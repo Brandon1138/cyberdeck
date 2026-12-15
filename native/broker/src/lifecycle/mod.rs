@@ -1,50 +1,194 @@
 //! Single-writer startup and shutdown order from src/broker/main.ts.
+//! --shadow keeps the Phase 1 immutable read path for isolated benchmarks.
 mod config;
 mod files;
 mod url;
 
-use crate::BrokerError;
-use crate::paths::AppPaths;
-use crate::server::{BrokerServer, MethodRegistry, ShutdownReason};
+use crate::{
+    BrokerError,
+    methods::activity,
+    paths::AppPaths,
+    projection::context::ReadContext,
+    server::{BrokerServer, MethodRegistry, ShutdownReason},
+    store::{
+        AgentActivityStore, OrchestratorNotificationStore, ThreadTranscriptStore,
+        WorkerCoordinationStore, execution_id,
+    },
+};
 use files::{BrokerLock, journal};
 use serde_json::json;
+use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
-pub async fn run_broker(paths: AppPaths) -> Result<(), BrokerError> {
-    // Recovery may write before listen. Keep the SQLite transaction through
-    // socket removal, including failed startup and shutdown paths.
-    let _lock = BrokerLock::acquire(&paths)?;
-    let ceiling = config::load(&paths.broker_config_path())?["maxConcurrentWorkers"].as_u64();
+/// Phase 3 runtime work is deliberately absent during offline recovery.
+#[derive(Clone, Copy)]
+enum RuntimeStep {
+    TelemetryAndCapture,
+    Execution,
+    SeedFleetProjects,
+    AttachBindings,
+    StopSessions,
+    FlushTelemetry,
+}
+fn offline(_: RuntimeStep) {}
 
-    let methods = MethodRegistry::for_state(&paths, ceiling)?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut server = BrokerServer::bind(&paths.broker_socket_path, methods).await?;
-    let pid = std::process::id();
-    let result: Result<(), BrokerError> = async {
-        journal(
-            &paths,
-            "broker.started",
-            json!({
-                "socketPath": paths.broker_socket_path.to_string_lossy(), "pid":pid
-            }),
-        )?;
-        let reason = server
-            .serve_until(async {
-                tokio::select! {
-                    _ = interrupt.recv() => ShutdownReason::Sigint,
-                    _ = terminate.recv() => ShutdownReason::Sigterm,
-                }
-            })
-            .await?;
-        journal(
-            &paths,
-            "broker.shutdown",
-            json!({"reason":reason.as_str(), "pid":pid}),
-        )
+/// Startup is separable from listen for the parity oracle. Keep this owner
+/// through server.close(), including failed bind and failed started-event paths.
+pub struct Startup {
+    paths: AppPaths,
+    methods: MethodRegistry,
+    lock: Option<Arc<BrokerLock>>,
+}
+
+impl Startup {
+    pub fn recover(paths: AppPaths) -> Result<Self, BrokerError> {
+        Self::with_runtime(paths, offline)
     }
-    .await;
-    let close = server.close().await;
-    result?;
-    Ok(close?)
+    fn with_runtime(
+        paths: AppPaths,
+        mut runtime: impl FnMut(RuntimeStep),
+    ) -> Result<Self, BrokerError> {
+        let lock = Arc::new(BrokerLock::acquire(&paths)?);
+        let root = &paths.app_state_directory;
+        OrchestratorNotificationStore::load(root)?;
+        // openActivityRecorder is best effort. A corrupt manifest disables the
+        // recorder and pin capability without preventing ordinary operations.
+        let mut recorder = AgentActivityStore::open_writable(&paths.activity_directory()).ok();
+        ThreadTranscriptStore::new(root).init()?;
+        let config = config::load(&paths.broker_config_path())?;
+        runtime(RuntimeStep::TelemetryAndCapture);
+        // P2-MERGE(p2-strigoi): evidence.startup(transcripts, catalog) reconciles
+        // deletion fences and verifies retention pins before any compaction.
+        // P2-MERGE(p2-fleet): retainStartupThreads(root, pins, config.threadRetention,
+        // now) including compact_catalog_on_startup when nothing expired. Pass
+        // retained records to registry.ready and migration 0001 below.
+        execution_id::open(root)?;
+        runtime(RuntimeStep::Execution);
+        let mut methods =
+            MethodRegistry::for_state(&paths, config["maxConcurrentWorkers"].as_u64())?;
+        runtime(RuntimeStep::SeedFleetProjects);
+
+        // WorkerCoordinationRuntime.start first initializes the service. Replay
+        // under .lock.sqlite, release, then project before migrating any worker.
+        // P2-MERGE(p2-coord): include maybeCheckpoint under the load lock.
+        let mut state = WorkerCoordinationStore::new(root).load()?;
+        state.discard_receipts();
+        if let Some(writer) = &mut recorder {
+            writer.reconcile(&state);
+        }
+        // P2-MERGE(p2-coord): run_startup_migration(root, recoveredSessions,
+        // orchestrators) here. Project each registration after its journal fsync.
+        drop(state);
+        // P2-MERGE(p2-orch): attach relevance, start orchestrator liveness with
+        // registry + coordination + credential custody before attention recovery.
+        // P2-MERGE(p2-notify): create attention from inbox, bindings and transcripts.
+        // P2-MERGE(p2-strigoi): compose production Strigoi before queue.start().
+        // P2-MERGE(p2-notify): start instruction queue, recover launch receipts,
+        // start feed and publish orchestrators/<id>/notice.json, start budgets,
+        // then recover pending instructions with the completion ledgers.
+        runtime(RuntimeStep::AttachBindings);
+        // P2-MERGE(p2-jobs): start control plane recovery and reconciliation
+        // before opening admission and binding the socket.
+        activity::register(
+            &mut methods,
+            Arc::new(ReadContext {
+                state_dir: root.clone(),
+            }),
+            recorder,
+            lock.clone(),
+        );
+        Ok(Self {
+            paths,
+            methods,
+            lock: Some(lock),
+        })
+    }
+
+    pub fn shadow(paths: AppPaths) -> Result<Self, BrokerError> {
+        let ceiling = config::load(&paths.broker_config_path())?["maxConcurrentWorkers"].as_u64();
+        let methods = MethodRegistry::for_state(&paths, ceiling)?;
+        Ok(Self {
+            paths,
+            methods,
+            lock: None,
+        })
+    }
+
+    pub fn started(&self) -> Result<(), BrokerError> {
+        started(&self.paths, self.lock.is_some())
+    }
+    pub fn shutdown(&self, reason: ShutdownReason) -> Result<(), BrokerError> {
+        shutdown(&self.paths, self.lock.is_some(), reason, offline)
+    }
+
+    async fn listen(self) -> Result<(), BrokerError> {
+        let Self {
+            paths,
+            methods,
+            lock,
+        } = self;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut server = BrokerServer::bind(&paths.broker_socket_path, methods).await?;
+        let result = async {
+            started(&paths, lock.is_some())?;
+            let reason = server
+                .serve_until(async {
+                    tokio::select! {
+                        _=interrupt.recv()=>ShutdownReason::Sigint,
+                        _=terminate.recv()=>ShutdownReason::Sigterm,
+                    }
+                })
+                .await?;
+            shutdown(&paths, lock.is_some(), reason, offline)
+        }
+        .await;
+        // P2-MERGE(p2-notify): close instruction store on close before unlock.
+        let close = server.close().await;
+        drop(lock);
+        result?;
+        Ok(close?)
+    }
+}
+
+fn started(paths: &AppPaths, writable: bool) -> Result<(), BrokerError> {
+    if writable {
+        journal(
+            paths,
+            "broker.started",
+            json!({"socketPath":paths.broker_socket_path.to_string_lossy(),"pid":std::process::id()}),
+        )?;
+        // P2-MERGE(p2-strigoi): start only after the started event succeeds.
+    }
+    Ok(())
+}
+
+fn shutdown(
+    paths: &AppPaths,
+    writable: bool,
+    reason: ShutdownReason,
+    mut runtime: impl FnMut(RuntimeStep),
+) -> Result<(), BrokerError> {
+    if !writable {
+        return Ok(());
+    }
+    // P2-MERGE(p2-strigoi): dispose before closing job admission.
+    // P2-MERGE(p2-jobs): shutdown(reason) drains and persists in-flight jobs.
+    // P2-MERGE(p2-notify): close worker control, budgets, feed and queue.
+    runtime(RuntimeStep::StopSessions);
+    // P2-MERGE(p2-orch): flush and dispose liveness after registry.stopAll.
+    runtime(RuntimeStep::FlushTelemetry);
+    journal(
+        paths,
+        "broker.shutdown",
+        json!({"reason":reason.as_str(),"pid":std::process::id()}),
+    )
+}
+
+pub async fn run_broker(paths: AppPaths) -> Result<(), BrokerError> {
+    Startup::recover(paths)?.listen().await
+}
+
+pub async fn run_shadow(paths: AppPaths) -> Result<(), BrokerError> {
+    Startup::shadow(paths)?.listen().await
 }

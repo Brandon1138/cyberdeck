@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 use thiserror::Error;
 
+pub mod execution_id;
 pub mod files;
 pub mod journal;
 pub mod lines;

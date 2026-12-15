@@ -4,6 +4,7 @@ use super::{
     lines::{Version, version},
     list, number, string, wire,
 };
+use indexmap::IndexSet;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,11 @@ const MANIFEST: &str = "ACTIVITY_MANIFEST_CONFLICT";
 const SEGMENT: &str = "ACTIVITY_SEGMENT_CONFLICT";
 const RETIRED: &str = "ACTIVITY_RETIREMENT_CONFLICT";
 const TRUNCATED: &str = "ACTIVITY_JOURNAL_TRUNCATED";
+
+fn valid_pin(run: &str) -> bool {
+    wire::uuid(run)
+        && !(run.contains('F') && run.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff"))
+}
 
 fn check(ok: bool, code: &'static str) -> Result<()> {
     if ok {
@@ -83,12 +89,14 @@ pub struct AgentActivityStore {
     manifest: Value,
     stamps: HashMap<PathBuf, Option<Version>>,
     chain: Chain,
-    pinned: usize,
+    pins: IndexSet<String>,
+    writable: bool,
     cap: u64,
     pub sequence: u64,
     last: u64,
     active_bytes: u64,
-    active_hash: String,
+    active_hash: Sha256,
+    retired_hash: Sha256,
     dropped: u64,
     staged: Vec<Value>,
     generation: u64,
@@ -101,18 +109,29 @@ impl AgentActivityStore {
         Self::open_with_cap(dir, 2 * 1024 * 1024 * 1024)
     }
     pub fn open_with_cap(dir: &Path, cap: u64) -> Result<Self> {
+        Self::load(dir, cap, false)
+    }
+    /// Single writable recorder, opened only after acquiring broker.lock.sqlite.
+    pub fn open_writable(dir: &Path) -> Result<Self> {
+        Self::load(dir, 2 * 1024 * 1024 * 1024, true)
+    }
+    fn load(dir: &Path, cap: u64, writable: bool) -> Result<Self> {
         check(
             (1024..=9_007_199_254_740_991).contains(&cap),
             "ACTIVITY_RETENTION_INVALID",
         )?;
+        if writable {
+            files::ensure_private_directory(dir)?;
+        }
+        let index = ActivityDiskIndex::new(writable.then_some(dir))?;
         let pins = read_json(&dir.join("activity-pins.json"))?
             .unwrap_or_else(|| crate::jsjson::Document(json!([])));
         let pins = pins.as_array().ok_or_else(super::corrupt)?;
         super::require(
-            pins.len() <= 1024 && pins.iter().all(|id| id.as_str().is_some_and(wire::uuid)),
+            pins.len() <= 1024 && pins.iter().all(|id| id.as_str().is_some_and(valid_pin)),
         )?;
         let health = dir.join("activity-health.json");
-        let before = version(&health)?;
+        let mut before = version(&health)?;
         let raw = read_json(&health)?;
         let v2 = raw.as_ref().is_some_and(|r| r["version"] == 2);
         let manifest = if v2 {
@@ -133,9 +152,25 @@ impl AgentActivityStore {
                 "legacyHealth",
                 &raw.unwrap_or_else(|| crate::jsjson::Document(json!({"sequence":0,"dropped":0}))),
             )?;
-            let size = version(&path(dir, 0))?.map_or(0, |v| v.size);
-            json!({"active":0,"sequence":old["sequence"],"dropped":old["dropped"],"through":if size==0{number(&old,"sequence")}else{0},
-                "sealed":[],"retiredBytes":0,"retiredHash":wire::digest([]),"migrating":size>target(cap)})
+            let size = if writable {
+                let f = files::open_private_append_file(&path(dir, 0))?;
+                f.sync_all()?;
+                let size = f.metadata()?.len();
+                files::close(f)?;
+                size
+            } else {
+                version(&path(dir, 0))?.map_or(0, |v| v.size)
+            };
+            let mut initial = json!({"sequence":old["sequence"],"dropped":old["dropped"],"version":2,
+                "active":0,"sealed":[],"through":if size==0{number(&old,"sequence")}else{0},
+                "retiredBytes":0,"retiredHash":wire::digest([]),"migrating":size>target(cap)});
+            if size > target(cap) {
+                initial["migrationTarget"] = target(cap).into();
+            }
+            if writable {
+                before = repair::publish_health(&health, before, &initial)?;
+            }
+            initial
         };
         let through = number(&manifest, "through");
         check(
@@ -153,22 +188,24 @@ impl AgentActivityStore {
         let saved = read_json(&dir.join("activity-projection.json")).unwrap_or_default();
         let mut store = Self {
             directory: dir.into(),
-            index: ActivityDiskIndex::new()?,
+            index,
+            writable,
             stamps: HashMap::from([(health, before)]),
             chain: Chain {
                 saved,
                 ..Default::default()
             },
             cap,
-            pinned: pins
+            pins: pins
                 .iter()
                 .filter_map(Value::as_str)
-                .collect::<HashSet<_>>()
-                .len(),
+                .map(str::to_owned)
+                .collect(),
             sequence: through,
             last: 0,
             active_bytes: 0,
-            active_hash: String::new(),
+            active_hash: Sha256::new(),
+            retired_hash: Sha256::new(),
             dropped: number(&manifest, "dropped"),
             staged: Vec::new(),
             manifest,
@@ -180,7 +217,9 @@ impl AgentActivityStore {
         for seal in list(&store.manifest, "sealed").to_vec() {
             let (len, hash) = store.scan(number(&seal, "id"), false)?;
             check(
-                seal["bytes"] == len && seal["hash"] == hash && seal["last"] == store.last,
+                seal["bytes"] == len
+                    && seal["hash"] == checksum(&hash)
+                    && seal["last"] == store.last,
                 SEGMENT,
             )?;
         }
@@ -190,7 +229,22 @@ impl AgentActivityStore {
         } else {
             store.stamps.insert(path(dir, active), None);
         }
-        store.check_layout()?;
+        if writable {
+            if store.manifest["torn"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            {
+                let mut next = store.manifest.clone();
+                repair::remove(&mut next, "torn");
+                store.save(next)?;
+            }
+            store.check_manifest()?;
+            files::sync_private_file(&path(dir, number(&store.manifest, "active")))?;
+        }
+        // The saved watermark can only authenticate a prefix present on open.
+        // Never allow a later append to make an unverified hint authoritative.
+        store.chain.saved = None;
+        store.check_layout(false)?;
         store.verify_stamps()?;
         store.index.commit()?;
         Ok(store)
@@ -199,7 +253,13 @@ impl AgentActivityStore {
     fn restore_retired(&mut self) -> Result<()> {
         let name = self.directory.join("activity-retired.bin");
         let len = number(&self.manifest, "retiredBytes");
-        let Some(file) = files::optional(File::open(&name))? else {
+        let Some(file) = files::optional(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(self.writable)
+                .open(&name),
+        )?
+        else {
             return check(len == 0, "ACTIVITY_RETIREMENT_MISSING");
         };
         let stamp = Version::from(file.metadata()?);
@@ -219,101 +279,17 @@ impl AgentActivityStore {
             self.manifest["retiredHash"] == checksum(&hash) && version(&name)? == Some(stamp),
             RETIRED,
         )?;
-        self.stamps.insert(name, Some(stamp));
+        self.retired_hash = hash;
+        if self.writable && stamp.size > len {
+            self.check_manifest()?;
+            reader.get_ref().set_len(len)?;
+            reader.get_ref().sync_all()?;
+        }
+        self.stamps.insert(name.clone(), version(&name)?);
         Ok(())
     }
 
-    fn scan(&mut self, id: u64, active: bool) -> Result<(u64, String)> {
-        let name = path(&self.directory, id);
-        let file = File::open(&name)?;
-        let stamp = Version::from(file.metadata()?);
-        let mut reader = BufReader::with_capacity(65536, file.take(stamp.size));
-        let mut hash = Sha256::new();
-        let mut offset = 0;
-        let mut last = 0;
-        let mut line = Vec::new();
-        let migrating = self.manifest["migrating"] == true;
-        let target = crate::jsjson::js_number_to_index(&self.manifest["migrationTarget"])
-            .unwrap_or_else(|| target(self.cap));
-        let mut stage = Stage::default();
-        while offset < stamp.size {
-            line.clear();
-            let len = reader
-                .by_ref()
-                .take(FRAME as u64 + 1)
-                .read_until(b'\n', &mut line)?;
-            check(len != 0, TRUNCATED)?;
-            check(len <= FRAME, "ACTIVITY_FRAME_LIMIT")?;
-            if !line.ends_with(b"\n") {
-                break;
-            }
-            if len > 1 {
-                check(std::str::from_utf8(&line).is_ok(), "ACTIVITY_INVALID_UTF8")?;
-                let row = wire::parse(
-                    "activity",
-                    &*crate::jsjson::document(&String::from_utf8_lossy(&line))?,
-                )?;
-                let seq = number(&row, "sequence");
-                check(last != 0 || id == 0 || seq == id, SEGMENT)?;
-                check(seq > self.last, "ACTIVITY_JOURNAL_CONFLICT")?;
-                if migrating {
-                    if stage.len > 0 && stage.len + len as u64 > target {
-                        self.staged.push(stage.finish());
-                    }
-                    stage.add(seq, &line);
-                }
-                last = seq;
-                self.last = seq;
-                if seq > number(&self.manifest, "through") {
-                    if let Some(proof) = self.index.add(&row, id, offset, &line)? {
-                        self.chain.update(Some(&proof));
-                    }
-                    self.sequence = seq;
-                }
-            }
-            hash.update(&line);
-            offset += len as u64;
-        }
-        if stage.len > 0 {
-            self.staged.push(stage.finish());
-        }
-        check(version(&name)? == Some(stamp), CHANGED)?;
-        if active {
-            check(
-                self.sequence >= number(&self.manifest, "sequence"),
-                TRUNCATED,
-            )?;
-            check(
-                if last == 0 {
-                    id == 0 || id == self.sequence + 1
-                } else {
-                    last > number(&self.manifest, "through")
-                },
-                MANIFEST,
-            )?;
-        }
-        if offset < stamp.size {
-            check(active, SEGMENT)?;
-            let marker = format!("{id}-{offset}-{}", wire::digest(&line));
-            let evidence = self
-                .directory
-                .join(format!("activity-torn-tail-{marker}.bin"));
-            let marked = self.manifest["torn"] == marker;
-            if !marked {
-                self.dropped += 1;
-            }
-            if marked || evidence.try_exists()? {
-                let file = File::open(evidence)?;
-                let code = "ACTIVITY_TORN_EVIDENCE_CONFLICT";
-                check(file.metadata()?.len() == line.len() as u64, code)?;
-                verify(&file, line.len() as u64, &wire::digest(&line), code)?;
-            }
-        }
-        self.stamps.insert(name, Some(stamp));
-        Ok((offset, checksum(&hash)))
-    }
-
-    fn check_layout(&self) -> Result<()> {
+    fn check_layout(&mut self, published: bool) -> Result<()> {
         let mut live: HashSet<_> = list(&self.manifest, "sealed")
             .iter()
             .map(|s| number(s, "id"))
@@ -337,7 +313,7 @@ impl AgentActivityStore {
                 MANIFEST,
             )?;
             let mut chunks = list(&self.manifest, "sealed").to_vec();
-            chunks.push(json!({"id":active,"last":self.sequence,"bytes":self.active_bytes,"hash":self.active_hash}));
+            chunks.push(json!({"id":active,"last":self.sequence,"bytes":self.active_bytes,"hash":checksum(&self.active_hash)}));
             check(
                 source["copyHash"] == wire::digest(wire::stringify(&Value::Array(chunks))?),
                 SEGMENT,
@@ -349,13 +325,23 @@ impl AgentActivityStore {
         for segment in &self.staged {
             pending.insert(number(segment, "id"), segment);
         }
-        for entry in files::optional(fs::read_dir(&self.directory))?
-            .into_iter()
-            .flatten()
-        {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+        let mut verified = Vec::new();
+        // During publication, only the explicitly retired files are eligible.
+        // Recovery additionally checks for abandoned rotation output.
+        let names = if published {
+            pending
+                .keys()
+                .map(|id| path(&self.directory, *id))
+                .collect::<Vec<_>>()
+        } else {
+            files::optional(fs::read_dir(&self.directory))?
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?
+        };
+        for file_path in names {
+            let name = file_path.file_name().unwrap_or_default().to_string_lossy();
             let id = if name == "activity.jsonl" {
                 0
             } else if let Some(id) = segment_number(&name) {
@@ -369,8 +355,9 @@ impl AgentActivityStore {
             if live.contains(&id) {
                 continue;
             }
-            let file = File::open(entry.path())?;
-            let len = file.metadata()?.len();
+            let file = File::open(&file_path)?;
+            let stamp = Version::from(file.metadata()?);
+            let len = stamp.size;
             let code = "ACTIVITY_UNEXPECTED_SEGMENT";
             if let Some(proof) = pending.get(&id) {
                 let code = if self.manifest["migrating"] == true {
@@ -382,6 +369,29 @@ impl AgentActivityStore {
                 verify(&file, len, string(proof, "hash")?, code)?;
             } else {
                 check(len == 0, code)?;
+            }
+            check(version(&file_path)? == Some(stamp), code)?;
+            verified.push((file_path, stamp));
+        }
+        if self.writable {
+            let clear = !pending.is_empty();
+            if self.manifest.get("migrated").is_some() {
+                self.verify_projection()?;
+            } else {
+                self.check_manifest()?;
+            }
+            for (file, stamp) in verified {
+                check(version(&file)? == Some(stamp), CHANGED)?;
+                fs::remove_file(&file)?;
+                self.stamps.remove(&file);
+            }
+            files::sync_and_close(File::open(&self.directory)?)?;
+            if clear {
+                let mut next = self.manifest.clone();
+                for name in ["reclaim", "migrated", "migrationTarget"] {
+                    repair::remove(&mut next, name);
+                }
+                self.save(next)?;
             }
         }
         Ok(())
@@ -419,6 +429,7 @@ struct Stage {
     last: u64,
     len: u64,
     hash: Sha256,
+    body: Vec<u8>,
 }
 impl Stage {
     fn add(&mut self, sequence: u64, line: &[u8]) {
@@ -434,4 +445,7 @@ impl Stage {
         json!({"id":stage.id,"last":stage.last,"bytes":stage.len,"hash":checksum(&stage.hash)})
     }
 }
+mod projection;
 mod read;
+mod repair;
+mod write;

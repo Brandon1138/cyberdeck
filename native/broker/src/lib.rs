@@ -28,6 +28,8 @@ pub enum BrokerError {
     #[error("Invalid Cyberdeck broker config at {0}")]
     InvalidConfig(PathBuf),
     #[error(transparent)]
+    Store(#[from] store::StoreError),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
