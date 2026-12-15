@@ -15,6 +15,16 @@ export function assertDisposableHost(environment = process.env) {
   }
 }
 
+// Only the build:native workflow promises binaries. Default TS packages need neither.
+export function inspectNativeBinaries(files) {
+  const directory = `dist/native/bin/${process.platform}-${process.arch}`;
+  for (const name of ["cyberdeck-index", "cyberdeck-broker"]) {
+    const path = `${directory}/${name}`;
+    const entry = files.find((file) => file.path === path);
+    assert(entry && (entry.mode & 0o111), `Packed artifact is missing executable ${path}`);
+  }
+}
+
 export function inspectPackedFiles(files) {
   const names = new Set(files);
   for (const required of ["package.json", "LICENSE", "README.md", "docs/linux-install.md", "dist/src/cli.js", "dist/src/broker/main.js"]) {

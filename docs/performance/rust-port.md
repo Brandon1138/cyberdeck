@@ -139,3 +139,14 @@ alone cannot prove Rust fsync discipline. Check parity and crash/replay evidence
 durability claims. In particular, a status-only spine can become ready without replaying stores.
 Label its startup and idle measurements as partial implementation results until the same
 recovery and maintenance work runs on both sides.
+
+## Build and select the Rust broker locally
+
+From the repository root, build the CLI first, then run `node scripts/build-native-core.mjs`
+(the `build:native` script) with Rust 1.97.1. It installs `cyberdeck-broker` alongside
+`cyberdeck-index` in `dist/native/bin/<platform>-<arch>/`.
+
+On a disposable host with fresh state, start the built CLI with
+`CYBERDECK_BROKER_IMPL=rust node dist/src/cli.js broker start`. The setting applies to
+new processes only. Leave it unset for the default TypeScript broker. Use copied fixtures
+for comparisons while the Rust implementation is incomplete.

@@ -17,8 +17,25 @@ jobs:
       - run: corepack enable && corepack install --global pnpm@11.5.0
       - run: pnpm install --frozen-lockfile
       - run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy && rustup override set 1.97.1
-      - run: cargo fmt --manifest-path native/core/Cargo.toml --check && cargo clippy --locked --manifest-path native/core/Cargo.toml -- -D warnings
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-1.97.1-${{ hashFiles('native/Cargo.lock', 'native/**/Cargo.toml', 'native/**/src/**/*.rs') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-1.97.1-
+      - run: cargo fmt --manifest-path native/Cargo.toml --all --check
+      - run: cargo clippy --locked --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path native/Cargo.toml --workspace
       - run: pnpm build && pnpm build:native
+      - name: Verify both native executables ship
+        run: |
+          npm pack --ignore-scripts --dry-run --json | node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { inspectNativeBinaries } from "./scripts/ci-packed-acceptance.mjs";
+            inspectNativeBinaries(JSON.parse(readFileSync(0, "utf8"))[0].files);
+          '
       - run: node --test tests/scripts/native-instruction-index.test.mjs
       - run: pnpm exec vitest run tests/integration/broker-recovery.test.ts tests/orchestration/instruction-queue.test.ts
         env:
