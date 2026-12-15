@@ -1,3 +1,4 @@
+pub(crate) mod node;
 use super::orchestrator_grants::{parse_binding, parse_with_lineage};
 use super::{
     JournalFold, Result, StoreError, ValidatedJournal, list, number, require, string, wire,
@@ -228,7 +229,7 @@ fn canonical(path: &Path) -> Result<PathBuf> {
                 missing.push(existing.file_name().expect("checked above"));
                 existing = existing.parent().expect("absolute child");
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(node::failure(e.into(), "realpath", Some(existing))),
         }
     }
 }
@@ -290,7 +291,7 @@ impl OrchestratorStore {
         let key = string(&row, "key")?;
         let id = string(&row, "sessionId")?;
         self.with_authority(|store| {
-            let established = store.ordinary.read_selected(|b| {
+            let established = store.read_ordinary(|b| {
                 b.latest.get(key).is_some_and(|v| v["sessionId"] == id)
                     && b.keys_by_session
                         .get(id)
@@ -307,7 +308,7 @@ impl OrchestratorStore {
                 ));
             }
             // No CAS token or tail rewrite in the ordinary TS journal.
-            store.ordinary.append(&row, None)
+            store.append_ordinary(&row)
         })?
     }
 
@@ -319,7 +320,7 @@ impl OrchestratorStore {
             "reset",
             &json!({"recordType":"reset","key":key,"resetAt":at}),
         )?;
-        self.with_authority(|s| s.ordinary.append(&row, None))?
+        self.with_authority(|s| s.append_ordinary(&row))?
     }
 
     fn select_resident<T>(&mut self, select: impl FnOnce(&Resident) -> T) -> Result<T> {
@@ -343,7 +344,7 @@ impl OrchestratorStore {
                     None,
                 )
             })?;
-        self.ordinary.read_selected(|b| {
+        self.read_ordinary(|b| {
             if b.legacy_resident {
                 return Err(StoreError::diagnostic(
                     "STRIGOI_CORRUPT_STATE",
@@ -376,9 +377,7 @@ impl OrchestratorStore {
         self.with_authority(Self::list_locked)?
     }
     fn list_locked(&mut self) -> Result<Vec<Value>> {
-        let mut rows: Vec<_> = self
-            .ordinary
-            .read_selected(|b| b.latest.values().cloned().collect())?;
+        let mut rows: Vec<_> = self.read_ordinary(|b| b.latest.values().cloned().collect())?;
         match self.resident() {
             Ok(Some(r)) => rows.push(r),
             Ok(None)
@@ -423,10 +422,7 @@ impl OrchestratorStore {
         if key == RESIDENT {
             return self.resident();
         }
-        match self
-            .ordinary
-            .read_selected(|b| b.latest.get(key).cloned())?
-        {
+        match self.read_ordinary(|b| b.latest.get(key).cloned())? {
             Some(row) => {
                 self.check_session(string(&row, "sessionId")?)?;
                 Ok(Some(row))
@@ -438,7 +434,7 @@ impl OrchestratorStore {
         self.with_authority(|s| s.find_locked(id))?
     }
     fn find_locked(&mut self, id: &str) -> Result<Option<Value>> {
-        match self.ordinary.read_selected(|b| b.find(id).cloned())? {
+        match self.read_ordinary(|b| b.find(id).cloned())? {
             Some(row) => {
                 self.check_session(string(&row, "sessionId")?)?;
                 Ok(Some(row))

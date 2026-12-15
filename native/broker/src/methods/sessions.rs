@@ -86,7 +86,15 @@ fn install(
     catalog: Option<SessionStore>,
 ) {
     let shared = Arc::new(initial);
+    // One Clients per registry (p2fix-jobs); orchestrator writes reach it
+    // through Shared::fleet_invalidate (p2fix-orch).
     let clients = registry.fleet_clients.clone();
+    if catalog.is_some() {
+        let subscribers = clients.clone();
+        let _ = stores
+            .fleet_invalidate
+            .set(Box::new(move || subscribers.invalidate()));
+    }
     let writers = catalog.map(|s| Arc::new(Writers::new(s)));
     let additional = if writers.is_some() {
         WRITE_METHODS

@@ -30,7 +30,6 @@ pub(super) struct Writers {
     catalog: Mutex<SessionStore>,
     preferences: Mutex<FleetPreferenceStore>,
     detaches: Mutex<FleetDetachStore>,
-    latest: Mutex<Option<(u64, Arc<Sessions>)>>,
 }
 
 impl Writers {
@@ -40,26 +39,14 @@ impl Writers {
             preferences: Mutex::new(FleetPreferenceStore::new(root)),
             detaches: Mutex::new(FleetDetachStore::new(root)),
             catalog: Mutex::new(catalog),
-            latest: Mutex::default(),
         }
     }
 
-    // P2-MERGE(p2-replay): use the integrated generation-aware Sessions
-    // accessor here when available. The Phase 1 Sessions object is immutable.
+    // Sessions refreshes the immutable view, keeping the Fleet publisher,
+    // retained versions and subscriptions alive across catalog changes.
     pub fn current(&self, initial: &Arc<Sessions>) -> Result<Arc<Sessions>, RpcError> {
-        let mut latest = self.latest.lock();
-        let generation = initial.shared.generation(Cache::Catalog);
-        if generation == 0 {
-            return Ok(initial.clone());
-        }
-        if let Some((at, current)) = &*latest
-            && *at == generation
-        {
-            return Ok(current.clone());
-        }
-        let current = Arc::new(Sessions::from_shared(initial.shared.clone()).map_err(store_error)?);
-        *latest = Some((generation, current.clone()));
-        Ok(current)
+        initial.ensure_current().map_err(store_error)?;
+        Ok(initial.clone())
     }
 
     pub fn dispatch(

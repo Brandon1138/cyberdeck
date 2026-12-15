@@ -2,7 +2,7 @@
 // Provider registry, clock and randomness are simulated. The launch queue uses an in-memory repository. No socket.
 import crypto from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { z } from "zod";
@@ -56,7 +56,7 @@ const reset = "orchestrator.reset", caveman = "orchestrator.cavemanWorkers", cre
 type Call = [string, unknown];
 type Scenario = {
   name: string; bindings?: unknown[]; sessions?: unknown[]; calls: Call[];
-  runtime?: "unavailable" | "spawn-error" | "revoke" | "refresh" | "queue";
+  runtime?: "unavailable" | "spawn-error" | "rollback-error" | "revoke" | "refresh" | "queue";
   files?: Record<string,string>; resident?: boolean | "suspended" | "evidence" | "sealed" | "frozen";
 };
 const createCases: Scenario[] = [
@@ -80,6 +80,7 @@ const createCases: Scenario[] = [
     calls:[[create,{...request,actorSessionId:peer}]] },
   { name: "workspace", bindings:[local], calls:[[create,request],
     [create,{...request,scope:"workspace",cwd:"/other"}], [create,{...request,scope:"workspace"}]] },
+  { name: "receipt-refresh",runtime:"queue",calls:[[create,{...request,brief:"first turn"}],[create,request]] },
   { name: "brief-native",runtime:"queue",calls:[[create,{...request,brief:" first turn "}],
     [create,request],["restart",{}],[create,request]] },
   { name: "brief-cursor",runtime:"queue",calls:[[create,{...request,provider:"cursor",model:"kimi-k3-max",
@@ -89,6 +90,12 @@ const createCases: Scenario[] = [
     [create,{...request,mutationId:"effort",effort:"ultra"}],
     [create,{...request,mutationId:"cursor",provider:"cursor",model:"kimi-k3-max"}]] },
   { name: "runtime-unavailable", runtime:"unavailable", calls:[[create,request],[create,request]] },
+  { name: "depth-overflow", runtime:"unavailable",
+    bindings:[{...base, createdBy:{sessionId:peer,depth:Number.MAX_SAFE_INTEGER}}],
+    calls:[[create,request],[create,request]] },
+  { name: "depth-max", bindings:[{...base, createdBy:{sessionId:peer,depth:Number.MAX_SAFE_INTEGER-1}}],
+    calls:[[create,request]] },
+  { name: "rollback-error", runtime:"rollback-error", calls:[[create,request],[create,request]] },
   { name: "rollback", runtime:"spawn-error", calls:[[create,request],[create,request]] },
   { name: "revoked-before-activation", runtime:"revoke", calls:[[create,request]] },
   { name: "grant-refreshed", runtime:"refresh", calls:[[create,{...request,provider:"codex",
@@ -98,7 +105,17 @@ const createCases: Scenario[] = [
     [create,{...request,approval:{...approval,quote:"X".repeat(501)},mutationId:"Y".repeat(201)}],
     [toggle,{cwd:"",enabled:0,sessionId:"hi",scope:"all"}],[reset,null],[caveman, {enabled:"yes"}]] },
 ];
+const upper = "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF";
+const pref = {recordType:"worker.preferences",eventId:upper,persistedAt:old,preferences:{caveman:true}};
 const fleetCases: Scenario[] = [
+  {name:"binding-invalid-uuid",bindings:[{...base, sessionId:upper}],calls:[[fable,{cwd,enabled:true}]]},
+  {name:"binding-provider",bindings:[{...base,provider:"!"}],calls:[[fable,{cwd}],[fable,{cwd,enabled:true}]]},
+  {name:"binding-order",bindings:[{...base,sessionId:upper,provider:"!",cwd:""}],calls:[[fable,{cwd,enabled:true}]]},
+  {name:"preference-invalid-uuid",bindings:[],files:{[prefPath]:log(pref)},calls:[[caveman,{enabled:false}]]},
+  {name:"preference-valid-uuids",bindings:[],files:{[prefPath]:log({...pref,eventId:upper.toLowerCase()},
+    {...pref,eventId:"FFFFFFFF-FFFF-4FFF-AFFF-FFFFFFFFFFFF"})},calls:[[caveman,{}]]},
+  {name:"preference-not-directory",bindings:[],files:{preferences:"file"},calls:[[caveman,{enabled:true}]]},
+  {name:"binding-not-directory",bindings:[],files:{orchestration:"file"},calls:[[fable,{cwd,enabled:true}]]},
   { name:"grants", calls:[[toggle,{cwd}], [fable,{cwd,enabled:true}], [fable,{cwd,enabled:true}],
     [toggle,{cwd,enabled:false}], [toggle,{cwd}], [fable,{cwd,enabled:false}], [toggle,{cwd,enabled:true}]] },
   { name:"legacy", bindings:[legacy], sessions:[], calls:[[toggle,{cwd,sessionId:peer,enabled:false}],
@@ -174,7 +191,11 @@ async function run(s: Scenario) {
         const started={...active,id:child,name:p.name,projectRoot:p.projectRoot};
         await admit(async()=>{
           await activate(started);
-          if(s.runtime==="spawn-error") throw Object.assign(new Error("spawn failed"),{code:"EXECUTOR_UNAVAILABLE"});
+          if(s.runtime==="rollback-error") {
+            await rename(join(root,bindingsPath),join(root,"saved"));
+            await mkdir(join(root,bindingsPath),{mode:0o700});
+          }
+          if(s.runtime==="spawn-error" || s.runtime==="rollback-error") throw Object.assign(new Error("spawn failed"),{code:"EXECUTOR_UNAVAILABLE"});
         });
         return started;
       }
@@ -203,12 +224,20 @@ async function run(s: Scenario) {
       try {
         const result=await handler({options} as never,{} as never,{params} as never);
         calls.push({method,params,response:{result}});
+        if(s.name==="receipt-refresh" && records[0]) records[0].status = "rendered";
+        // Restore the journal so the retry can pass Strigoi admission before replay.
+        if(s.runtime==="rollback-error" && calls.length===1) {
+          await rm(join(root,bindingsPath),{recursive:true});
+          await rename(join(root,"saved"),join(root,bindingsPath));
+        }
       } catch(e:any) {
         const code=e instanceof z.ZodError?"INVALID_REQUEST":e.code??"INTERNAL_ERROR";
         calls.push({method,params,response:{error:{code,message:e.message}}});
       }
     }
-    return {name:s.name,at,child,sessions,runtime:s.runtime,...(s.resident==="frozen"?{frozen:true}:{}),before,calls,after:await tree(root)};
+    const fixture={name:s.name,at,child,sessions,runtime:s.runtime,...(s.resident==="frozen"?{frozen:true}:{}),before,calls,after:await tree(root)};
+    // Keep path-bearing errors comparable, including the embedded result audit.
+    return JSON.parse(JSON.stringify(fixture).replaceAll(root,"<root>"));
   } finally {await rm(root,{recursive:true,force:true});}
 }
 try {

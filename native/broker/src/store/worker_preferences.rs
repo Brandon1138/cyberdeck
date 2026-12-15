@@ -1,5 +1,5 @@
 //! Box-wide defaults. Manual composer launches do not consult this log.
-use super::{Result, StoreError, append_synced, complete_jsonl_lines, wire};
+use super::{Result, StoreError, bindings::node, files, lines::visit_committed, wire};
 use crate::jsjson;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,9 @@ impl WorkerPreferenceStore {
 
     pub fn get(&self) -> Result<bool> {
         let mut current = false;
-        complete_jsonl_lines(&self.path, |line, n| {
+        let file = files::optional(std::fs::File::open(&self.path))
+            .map_err(|e| node::open(e.into(), &self.path))?;
+        visit_committed(file.as_ref(), |line, n| {
             if wire::trim(line).is_empty() {
                 return Ok(());
             }
@@ -33,7 +35,8 @@ impl WorkerPreferenceStore {
                     )
                 })?;
             Ok(())
-        })?;
+        })
+        .map_err(|e| node::failure(e, "read", None))?;
         Ok(current)
     }
 
@@ -42,14 +45,22 @@ impl WorkerPreferenceStore {
             "persistedAt":at,"preferences":{"caveman":caveman}});
         super::require(preference(&row).is_some())?;
         // As in TS, an incomplete suffix is ignored on read and never repaired on append.
-        append_synced(&self.path, &row)
+        use std::io::Write;
+        let bytes = wire::line(&row)?;
+        let mut file =
+            files::open_private_append_file(&self.path).map_err(|e| node::open(e, &self.path))?;
+        file.write_all(&bytes)
+            .map_err(|e| node::failure(e.into(), "write", None))?;
+        file.sync_all()
+            .map_err(|e| node::failure(e.into(), "fsync", None))?;
+        files::close(file).map_err(|e| node::failure(e, "close", None))
     }
 }
 
 fn preference(row: &Value) -> Option<bool> {
     let at = row["persistedAt"].as_str()?;
     if row["recordType"] != "worker.preferences"
-        || !wire::uuid(row["eventId"].as_str()?)
+        || !super::orchestrator_grants::uuid(row["eventId"].as_str()?)
         || at.as_bytes().get(10) != Some(&b'T')
         || !at.ends_with('Z')
         || at.as_bytes().get(17)? >= &b'6'

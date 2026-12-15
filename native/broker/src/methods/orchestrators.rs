@@ -34,21 +34,45 @@ const METHODS: [&str; 5] = [
     "agent.orchestrator.create",
 ];
 
+// Released when the reply is ready for the single connection writer. If
+// the waiter disconnected during a successful blocking call, dropping its
+// result still signals the other subscribers. Clients coalesce for 100 ms.
+struct FleetReply(Arc<Shared>);
+
+impl Drop for FleetReply {
+    fn drop(&mut self) {
+        if let Some(invalidate) = self.0.fleet_invalidate.get() {
+            invalidate();
+        }
+    }
+}
+
+async fn dispatch(
+    model: Arc<Orchestrators<Arc<Sessions>>>,
+    name: &'static str,
+    params: Box<RawValue>,
+) -> MethodResult {
+    tokio::task::spawn_blocking(move || {
+        model.call(name, params.as_ref()).map(|result| {
+            // The matching suffixes in server.ts for this fixed set of five routes.
+            let notify = matches!(
+                name,
+                "orchestrator.reset" | "orchestrator.peerCreate" | "agent.orchestrator.create"
+            )
+            .then(|| FleetReply(model.shared.clone()));
+            (jsjson::Document(result), notify)
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map(|(reply, _notify)| reply.into_value())
+}
+
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>, sessions: Arc<Sessions>) {
     let model = Arc::new(Orchestrators::from_shared(registry.reads(ctx), sessions));
     for name in METHODS {
         let model = model.clone();
-        registry.register(name, move |_, params: Box<RawValue>| {
-            let model = model.clone();
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    model.call(name, params.as_ref()).map(jsjson::Document)
-                })
-                .await
-                .map_err(internal)?
-                .map(jsjson::Document::into_value)
-            }
-        });
+        registry.register(name, move |_, params| dispatch(model.clone(), name, params));
     }
 }
 
@@ -109,7 +133,7 @@ pub trait Runtime: Send + Sync {
 
 impl Runtime for Arc<Sessions> {
     fn session(&self, id: &str) -> Option<&Value> {
-        self.record(id)
+        self.binding_record(id)
     }
 }
 
@@ -117,7 +141,8 @@ pub struct Orchestrators<R> {
     runtime: R,
     shared: Arc<Shared>,
     preferences: Mutex<WorkerPreferenceStore>,
-    creators: Mutex<HashMap<String, Arc<Mutex<replay::Replays>>>>,
+    creators: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    replays: Mutex<replay::Replays>,
 }
 
 fn text(v: &Value) -> &str {
@@ -131,6 +156,7 @@ fn store_error(error: StoreError) -> RpcError {
     let code = match error.code() {
         "STORE_CORRUPT" if message.starts_with("[\n") => "INVALID_REQUEST",
         code if code.starts_with("STRIGOI_") => code,
+        code if code.starts_with('E') && matches!(error, StoreError::Diagnostic { .. }) => code,
         _ => "INTERNAL_ERROR",
     };
     RpcError::new(code, message)
@@ -147,6 +173,7 @@ impl<R: Runtime> Orchestrators<R> {
             shared,
             preferences,
             creators: Mutex::default(),
+            replays: Mutex::default(),
         }
     }
 
@@ -314,3 +341,6 @@ fn target(
     let binding = store.get(&key).map_err(store_error)?;
     Ok((key, binding))
 }
+
+#[cfg(test)]
+mod fleet_tests;
