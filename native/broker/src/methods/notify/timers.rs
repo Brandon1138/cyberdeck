@@ -113,7 +113,7 @@ impl Feed {
         let task = handle.spawn(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             let Some(feed) = weak.upgrade() else { return };
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::server::writers::spawn(move || {
                 let result = feed.serialized(|| {
                     {
                         let mut timer = feed.timers.lock();

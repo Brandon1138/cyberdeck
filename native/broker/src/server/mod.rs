@@ -2,6 +2,7 @@
 mod connection;
 mod router;
 mod socket;
+pub mod writers;
 
 use crate::BrokerError;
 pub use router::{Connection, Method, MethodRegistry};

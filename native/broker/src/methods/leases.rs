@@ -64,7 +64,7 @@ pub(crate) fn register(
         registry.register(name, move |_, raw: Box<RawValue>| {
             let service = service.clone();
             async move {
-                tokio::task::spawn_blocking(move || {
+                crate::server::writers::spawn(move || {
                     let p = Document(params::parse(name, &raw)?);
                     service.request(name, p).map(Document)
                 })

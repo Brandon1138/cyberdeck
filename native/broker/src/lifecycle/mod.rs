@@ -2,6 +2,7 @@
 //! --shadow keeps the Phase 1 immutable read path for isolated benchmarks.
 mod config;
 mod files;
+mod git;
 mod url;
 
 use crate::{
@@ -77,9 +78,10 @@ impl Startup {
         runtime(RuntimeStep::Execution);
         let mut methods =
             MethodRegistry::for_state_mode(&paths, config["maxConcurrentWorkers"].as_u64(), true)?;
-        // main.ts treats the entire one-time seed as best effort. Phase 3
-        // supplies git resolution. An unavailable git finds no projects.
-        let _ = seed_fleet_projects(root, &retained, |_| None);
+        // main.ts treats the entire one-time seed as best effort. Resolution
+        // asks git exactly as FleetProjectService.resolve does; completing the
+        // migration with no resolver would consume it for TS as well.
+        let _ = seed_fleet_projects(root, &retained, git::project_root);
 
         // WorkerCoordinationRuntime.start first initializes the service. Replay
         // under .lock.sqlite, release, then project before migrating any worker.
@@ -195,6 +197,10 @@ impl Startup {
         .await;
         // P2-MERGE(p2-notify): close instruction store on close before unlock.
         let close = server.close().await;
+        // close() aborts connection tasks after its drain limit, but a blocking
+        // writer that already started keeps running. Hold the lock until every
+        // tracked writer finishes so a replacement broker never shares the state.
+        crate::server::writers::drained().await;
         drop(lock);
         result?;
         Ok(close?)

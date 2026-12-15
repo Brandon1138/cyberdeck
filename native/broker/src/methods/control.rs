@@ -41,7 +41,7 @@ pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) -> Arc<Con
             let service = service.clone();
             let clients = clients.clone();
             async move {
-                tokio::task::spawn_blocking(move || {
+                crate::server::writers::spawn(move || {
                     let result = service.call(name, params.as_ref())?;
                     if name == "agent.workflow.create" {
                         clients.invalidate();

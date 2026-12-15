@@ -76,7 +76,7 @@ pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
         registry.register(method, move |_, params: Box<RawValue>| {
             let service = service.clone();
             async move {
-                tokio::task::spawn_blocking(move || {
+                crate::server::writers::spawn(move || {
                     service
                         .execute(method, params.as_ref())
                         .map(jsjson::Document)

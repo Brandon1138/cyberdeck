@@ -86,7 +86,7 @@ pub fn register_loaded_shadow(registry: &mut MethodRegistry, sessions: Arc<Sessi
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
 ) -> Result<T, RpcError> {
-    tokio::task::spawn_blocking(work)
+    crate::server::writers::spawn(work)
         .await
         .map_err(|_| RpcError::new("INTERNAL_ERROR", "Request failed"))?
 }

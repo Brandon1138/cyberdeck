@@ -52,7 +52,7 @@ async fn dispatch(
     name: &'static str,
     params: Box<RawValue>,
 ) -> MethodResult {
-    tokio::task::spawn_blocking(move || {
+    crate::server::writers::spawn(move || {
         model.call(name, params.as_ref()).map(|result| {
             // The matching suffixes in server.ts for this fixed set of five routes.
             let notify = matches!(

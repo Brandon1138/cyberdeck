@@ -447,7 +447,7 @@ impl Feed {
                 .map_err(internal)??;
             return self.wait(p).await;
         }
-        tokio::task::spawn_blocking(move || {
+        crate::server::writers::spawn(move || {
             let p = params::parse_writable(&method, &params)?;
             self.execute(&method, &p).map(Document)
         })
