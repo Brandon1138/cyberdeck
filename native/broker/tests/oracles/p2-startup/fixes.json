@@ -1,0 +1,161 @@
+{
+  "fleet": {
+    "results": [
+      "{\"recordType\":\"fleet.project-migration\",\"eventId\":\"<uuid>\",\"persistedAt\":\"<time>\",\"key\":\"/@project-migration\"}\n",
+      "{\"recordType\":\"fleet.project-migration\",\"eventId\":\"<uuid>\",\"persistedAt\":\"<time>\",\"key\":\"/@project-migration\"}\n"
+    ],
+    "mode": 384
+  },
+  "uuids": [
+    {
+      "value": "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+      "exec": "{\"schemaVersion\":1,\"ref\":{\"brokerId\":\"00000000-0000-4000-8000-000000000001\",\"executionId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"w\"},\"request\":{\"executor\":\"host\",\"profile\":\"host-compatible\"},\"phase\":\"running\",\"updatedAt\":\"2026-12-12T00:00:00.000Z\"}\n",
+      "execOk": false,
+      "input": "{\"schemaVersion\":1,\"eventId\":\"00000000-0000-4000-8000-000000000002\",\"sequence\":1,\"sourceKey\":\"test\",\"runId\":\"00000000-0000-4000-8000-000000000003\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"observedAt\":\"2026-12-12T00:00:00.000Z\",\"kind\":\"worker.control\",\"provenance\":\"broker\",\"coverage\":\"complete-for-source\",\"operation\":\"control\",\"coordination\":{\"auditId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\",\"reportId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"}}\npartial",
+      "activityOk": false,
+      "output": "{\"schemaVersion\":1,\"eventId\":\"00000000-0000-4000-8000-000000000002\",\"sequence\":1,\"sourceKey\":\"test\",\"runId\":\"00000000-0000-4000-8000-000000000003\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"observedAt\":\"2026-12-12T00:00:00.000Z\",\"kind\":\"worker.control\",\"provenance\":\"broker\",\"coverage\":\"complete-for-source\",\"operation\":\"control\",\"coordination\":{\"auditId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\",\"reportId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"}}\npartial",
+      "evidence": []
+    },
+    {
+      "value": "Ffffffff-ffff-ffff-ffff-ffffffffffff",
+      "exec": "{\"schemaVersion\":1,\"ref\":{\"brokerId\":\"00000000-0000-4000-8000-000000000001\",\"executionId\":\"Ffffffff-ffff-ffff-ffff-ffffffffffff\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"w\"},\"request\":{\"executor\":\"host\",\"profile\":\"host-compatible\"},\"phase\":\"running\",\"updatedAt\":\"2026-12-12T00:00:00.000Z\"}\n",
+      "execOk": false,
+      "input": "{\"schemaVersion\":1,\"eventId\":\"00000000-0000-4000-8000-000000000002\",\"sequence\":1,\"sourceKey\":\"test\",\"runId\":\"00000000-0000-4000-8000-000000000003\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"observedAt\":\"2026-12-12T00:00:00.000Z\",\"kind\":\"worker.control\",\"provenance\":\"broker\",\"coverage\":\"complete-for-source\",\"operation\":\"control\",\"coordination\":{\"auditId\":\"Ffffffff-ffff-ffff-ffff-ffffffffffff\",\"reportId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"}}\npartial",
+      "activityOk": false,
+      "output": "{\"schemaVersion\":1,\"eventId\":\"00000000-0000-4000-8000-000000000002\",\"sequence\":1,\"sourceKey\":\"test\",\"runId\":\"00000000-0000-4000-8000-000000000003\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"observedAt\":\"2026-12-12T00:00:00.000Z\",\"kind\":\"worker.control\",\"provenance\":\"broker\",\"coverage\":\"complete-for-source\",\"operation\":\"control\",\"coordination\":{\"auditId\":\"Ffffffff-ffff-ffff-ffff-ffffffffffff\",\"reportId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"}}\npartial",
+      "evidence": []
+    },
+    {
+      "value": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+      "exec": "{\"schemaVersion\":1,\"ref\":{\"brokerId\":\"00000000-0000-4000-8000-000000000001\",\"executionId\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"w\"},\"request\":{\"executor\":\"host\",\"profile\":\"host-compatible\"},\"phase\":\"running\",\"updatedAt\":\"2026-12-12T00:00:00.000Z\"}\n",
+      "execOk": true,
+      "input": "{\"schemaVersion\":1,\"eventId\":\"00000000-0000-4000-8000-000000000002\",\"sequence\":1,\"sourceKey\":\"test\",\"runId\":\"00000000-0000-4000-8000-000000000003\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"observedAt\":\"2026-12-12T00:00:00.000Z\",\"kind\":\"worker.control\",\"provenance\":\"broker\",\"coverage\":\"complete-for-source\",\"operation\":\"control\",\"coordination\":{\"auditId\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"reportId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"}}\npartial",
+      "activityOk": true,
+      "output": "{\"schemaVersion\":1,\"eventId\":\"00000000-0000-4000-8000-000000000002\",\"sequence\":1,\"sourceKey\":\"test\",\"runId\":\"00000000-0000-4000-8000-000000000003\",\"workerId\":\"00000000-0000-4000-8000-000000000003\",\"sessionId\":\"00000000-0000-4000-8000-000000000004\",\"observedAt\":\"2026-12-12T00:00:00.000Z\",\"kind\":\"worker.control\",\"provenance\":\"broker\",\"coverage\":\"complete-for-source\",\"operation\":\"control\",\"coordination\":{\"auditId\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"reportId\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\"}}\n",
+      "evidence": [
+        "activity-torn-tail-0-506-9834a14ab9bcaa0f6a8da71073617eac8f004e596a3fa11d807b84631b825d9d.bin"
+      ]
+    }
+  ],
+  "pins": {
+    "runId": "00000000-0000-4000-8000-000000000001",
+    "overflow": [
+      {
+        "line": "{\"type\":\"request\",\"id\":1,\"method\":\"activity.pin\",\"params\":{\"runId\":\"00000000-0000-4000-8000-000000000001\",\"pinned\":1e400}}\n",
+        "code": "INVALID_REQUEST",
+        "message": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"pinned\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received Infinity\"\n  }\n]"
+      },
+      {
+        "line": "{\"type\":\"request\",\"id\":1,\"method\":\"activity.pin\",\"params\":{\"runId\":-1e400,\"pinned\":1e400,\"xyz\":[1e400],\"3\":null}}\n",
+        "code": "INVALID_REQUEST",
+        "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"runId\"\n    ],\n    \"message\": \"Invalid input: expected string, received -Infinity\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"pinned\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received Infinity\"\n  },\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"3\",\n      \"xyz\"\n    ],\n    \"path\": [],\n    \"message\": \"Unrecognized keys: \\\"3\\\", \\\"xyz\\\"\"\n  }\n]"
+      },
+      {
+        "line": "{\"type\":\"request\",\"id\":1,\"method\":\"activity.pin\",\"params\":1e400}\n",
+        "code": "INVALID_REQUEST",
+        "message": "[\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected object, received Infinity\"\n  }\n]"
+      },
+      {
+        "line": "{\"type\":\"request\",\"id\":1,\"method\":\"activity.pin\",\"params\":{\"runId\":1e400,\"runId\":\"00000000-0000-4000-8000-000000000001\",\"pinned\":-1e400}}\n",
+        "code": "INVALID_REQUEST",
+        "message": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"pinned\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received -Infinity\"\n  }\n]"
+      }
+    ],
+    "failure": {
+      "code": "EISDIR",
+      "message": "EISDIR: illegal operation on a directory, rename '<root>/activity-pins.json.<uuid>.pending' -> '<root>/activity-pins.json'"
+    },
+    "snapshots": [
+      [
+        0,
+        0,
+        0
+      ],
+      [
+        1,
+        1,
+        1
+      ],
+      [
+        0,
+        0,
+        0
+      ]
+    ],
+    "order": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "bytes": "[]"
+  },
+  "malformed": [
+    {
+      "retained": 0,
+      "dropped": 1,
+      "activity": {
+        "activity/activity-health.json": "7edbcd6c6fc793e686bb911aa138d95c8d7b462bcf1b67e95d31fe55e7281bb9",
+        "activity/activity-index.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "activity/activity.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "retained": 0,
+      "dropped": 2,
+      "activity": {
+        "activity/activity-health.json": "9c405155627c3a8f7ab0a6ea34b51c365c317a68700c9f4784cbf5f4f6cb347e",
+        "activity/activity-index.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "activity/activity.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  ],
+  "malformedMigration": [
+    {
+      "retained": 1,
+      "dropped": 1,
+      "watermark": false
+    },
+    {
+      "retained": 1,
+      "dropped": 2,
+      "watermark": false
+    }
+  ],
+  "retirement": [
+    {
+      "retained": 15,
+      "dropped": 2,
+      "activity": {
+        "activity/activity-health.json": "a50f5e0b0988e954b000b87b32d2ddf27cb3acd4f03d506e897deda7301fa5d1",
+        "activity/activity-index.sqlite": "cdeea72cc1fa3a3d586a1398b48eca4930f2131bffddf6740545a6cf491b09bb",
+        "activity/activity-projection.json": "bac57400b6a8f32ceb7d91f1acb7b04183cbf6776dd76f442ee52669e2d0a4a1",
+        "activity/activity-retired.bin": "668f4d256432535a26ba4b72a3f708242056e8b92f9b5547c8fa65c2dff33357",
+        "activity/activity-segment-2.jsonl": "d56f62bee4eee9c08436d8434b907e43b82f2a77411322fc612b3ac92f1f46df"
+      }
+    },
+    {
+      "retained": 15,
+      "dropped": 2,
+      "activity": {
+        "activity/activity-health.json": "a50f5e0b0988e954b000b87b32d2ddf27cb3acd4f03d506e897deda7301fa5d1",
+        "activity/activity-index.sqlite": "cdeea72cc1fa3a3d586a1398b48eca4930f2131bffddf6740545a6cf491b09bb",
+        "activity/activity-projection.json": "bac57400b6a8f32ceb7d91f1acb7b04183cbf6776dd76f442ee52669e2d0a4a1",
+        "activity/activity-retired.bin": "668f4d256432535a26ba4b72a3f708242056e8b92f9b5547c8fa65c2dff33357",
+        "activity/activity-segment-2.jsonl": "d56f62bee4eee9c08436d8434b907e43b82f2a77411322fc612b3ac92f1f46df"
+      }
+    }
+  ]
+}

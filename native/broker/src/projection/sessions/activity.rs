@@ -118,7 +118,12 @@ impl Activity {
         let mut dropped = number(&prior["dropped"]);
         project(history, |mut event| {
             if event["sessionId"].is_null() {
-                dropped += 1;
+                // The durable dropped count already includes each retired
+                // gap key. Only simulate missing, not-yet-committed losses.
+                let key = AgentActivityStore::missing_session_key(text(&event["sourceKey"]));
+                if !reader.has_gap(&key)? && seen.insert(key) {
+                    dropped += 1;
+                }
                 return Ok(true);
             }
             match reader.source_status(&event) {
@@ -130,9 +135,8 @@ impl Activity {
                 Err(e) => return Err(e),
                 Ok(None) => {}
             }
-            if !seen.insert(Sha256::digest(
-                node_utf8(text(&event["sourceKey"])).as_bytes(),
-            )) {
+            if !seen.insert(Sha256::digest(node_utf8(text(&event["sourceKey"])).as_bytes()).into())
+            {
                 return Ok(true);
             }
             let (_, output) = match staged.as_mut() {
@@ -201,18 +205,6 @@ fn event_id(key: &str) -> String {
     )
 }
 
-fn encode_component(s: &str) -> String {
-    let mut out = String::new();
-    for b in node_utf8(s).bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
-            out.push(b as char)
-        } else {
-            out.push_str(&format!("%{b:02X}"))
-        }
-    }
-    out
-}
-
 pub(super) fn project(
     history: &History,
     mut capture: impl FnMut(Value) -> Result<bool>,
@@ -276,7 +268,7 @@ pub(super) fn project(
         )?;
         Ok(())
     })?;
-    history.events(|e| {
+    let reports = history.events(|e| {
         let worker = text(&e["workerId"]);
         let report = text(&e["eventId"]);
         let key = format!("coordination:report:{worker}:{}:received", digest(report));
@@ -286,7 +278,7 @@ pub(super) fn project(
             &key,
             json!({"kind":"worker.report","provenance":"worker-report",
             "causationId":id,"occurredAt":e["timestamp"],"sourceHash":e["submissionHash"],
-            "payloadRef":format!("orchestration/worker-coordination-v1.jsonl#report={}",encode_component(report))}),
+            "payloadRef":AgentActivityStore::report_payload_ref(report)?}),
             json!({"reportId":report,"leaseVersion":e["controllerLeaseVersion"],"state":"received"}),
         )?;
         let status = text(&e["state"]);
@@ -305,7 +297,13 @@ pub(super) fn project(
             )?;
         }
         Ok(())
-    })?;
+    });
+    // The writable reconciler already recorded this load's unkeyed gap.
+    // Do not synthesize the failed report or later activity in the reader.
+    if matches!(reports, Err(StoreError::Invalid("URI malformed"))) {
+        return Ok(());
+    }
+    reports?;
     for h in &history.state.handoffs {
         let handoff = text(&h["handoffId"]);
         for entry in rows(&h["manifest"]) {

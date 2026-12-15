@@ -15,7 +15,7 @@ impl AgentActivityStore {
     pub fn pin(&mut self, run: &str, pinned: bool) -> Result<()> {
         check(self.writable, "ACTIVITY_PIN_UNAVAILABLE")?;
         self.recover()?;
-        check(valid_pin(run), "Invalid UUID")?;
+        check(valid_uuid(run), "Invalid UUID")?;
         let mut next = self.pins.clone();
         if pinned {
             next.insert(run.to_owned());
@@ -24,7 +24,7 @@ impl AgentActivityStore {
         }
         check(next.len() <= 1024, "ACTIVITY_PIN_LIMIT")?;
         let body = wire::stringify(&json!(next.iter().collect::<Vec<_>>()))?;
-        files::write_atomic_private_file(&self.directory.join("activity-pins.json"), body)?;
+        pins::replace(&self.directory, &body)?;
         self.pins = next;
         Ok(())
     }
@@ -247,7 +247,7 @@ impl AgentActivityStore {
                 return Ok(false);
             }
             input["sequence"] = (self.sequence + 1).into();
-            let event = wire::parse("activity", &input)?;
+            let event = parse_event(&input)?;
             let line = wire::line(&event)?;
             check(line.len() <= FRAME, "ACTIVITY_FRAME_LIMIT")?;
             self.insert(&event, &line)?;
@@ -258,13 +258,18 @@ impl AgentActivityStore {
         }
         result
     }
+    pub(crate) fn missing_session_key(source: &str) -> [u8; 32] {
+        Sha256::digest(crate::jsjson::node_utf8(&format!("missing-session:{source}")).as_bytes())
+            .into()
+    }
+    pub(crate) fn has_gap(&self, key: &[u8; 32]) -> Result<bool> {
+        self.index.has_gap(key)
+    }
     pub(super) fn note_gap(&mut self, source: Option<&str>) -> Result<()> {
         self.recover()?;
         let record = source.map(|s| {
             let mut record = [0; 64];
-            record[..32].copy_from_slice(&Sha256::digest(
-                crate::jsjson::node_utf8(&format!("missing-session:{s}")).as_bytes(),
-            ));
+            record[..32].copy_from_slice(&Self::missing_session_key(s));
             record
         });
         if let Some(gap) = record

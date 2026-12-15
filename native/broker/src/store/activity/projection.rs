@@ -43,6 +43,17 @@ fn valid_prefix(p: &Value) -> bool {
 
 impl AgentActivityStore {
     pub fn reconcile(&mut self, state: &WorkerCoordinationState) {
+        self.reconcile_startup(state, &mut false);
+    }
+
+    // Migration 0001 adds registration audits, never reports. Its second
+    // snapshot must still capture those audits without counting the same
+    // malformed report a second time during one TS service initialization.
+    pub(crate) fn reconcile_startup(
+        &mut self,
+        state: &WorkerCoordinationState,
+        uri_gap: &mut bool,
+    ) {
         if !self.writable {
             return;
         }
@@ -50,6 +61,12 @@ impl AgentActivityStore {
             match self.project(state) {
                 Ok(true) => return,
                 Ok(false) => continue,
+                Err(StoreError::Invalid("URI malformed")) => {
+                    if !*uri_gap {
+                        *uri_gap = self.note_gap(None).is_ok();
+                    }
+                    return;
+                }
                 Err(_) => break,
             }
         }
@@ -208,7 +225,7 @@ impl AgentActivityStore {
                 &key,
                 json!({"kind":"worker.report","provenance":"worker-report",
             "causationId":id,"occurredAt":e["timestamp"],"sourceHash":e["submissionHash"],
-            "payloadRef":format!("orchestration/worker-coordination-v1.jsonl#report={}",encode_component(report))}),
+            "payloadRef":Self::report_payload_ref(report)?}),
                 json!({"reportId":report,"leaseVersion":e["controllerLeaseVersion"],"state":"received"}),
             )?;
             let status = text(&e["state"]);
@@ -274,14 +291,21 @@ fn event_id(key: &str) -> String {
     )
 }
 
-fn encode_component(s: &str) -> String {
-    let mut out = String::new();
-    for b in node_utf8(s).bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
-            out.push(b as char)
-        } else {
-            out.push_str(&format!("%{b:02X}"))
+impl AgentActivityStore {
+    // encodeURIComponent throws on lone units. Hash.update above still
+    // uses Node's replacement semantics for exactly the same input.
+    pub(crate) fn report_payload_ref(s: &str) -> Result<String> {
+        let decoded = char::decode_utf16(crate::jsjson::utf16_units(s))
+            .collect::<std::result::Result<String, _>>()
+            .map_err(|_| StoreError::Invalid("URI malformed"))?;
+        let mut out = String::from("orchestration/worker-coordination-v1.jsonl#report=");
+        for b in decoded.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                out.push(b as char)
+            } else {
+                out.push_str(&format!("%{b:02X}"))
+            }
         }
+        Ok(out)
     }
-    out
 }

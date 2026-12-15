@@ -1,5 +1,6 @@
 // From the repo root, Node 24: node --import tsx native/broker/tests/oracles/p2-startup/oracle.ts record
 // Import tsx directly: the tsx CLI's parent IPC listener cannot bind in the worker sandbox.
+import { fixes, projects } from "./fixes.js";
 import { randomUUID } from "node:crypto";
 import { appendFile, cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -26,7 +27,8 @@ import { WorkerExecutionStore } from "../../../../../src/persistence/worker-exec
 import { loadBrokerRuntimeConfig } from "../../../../../src/runtime-config.js";
 
 process.umask(0o077);
-const cases = ["empty", "small", "legacy", "oversized", "retirement"] as const;
+const originalCases = ["empty", "small", "legacy", "oversized", "retirement"] as const;
+const cases = [...originalCases, "malformed", "malformedMigration"] as const;
 type Case = typeof cases[number];
 function seed<T>(name: Case, work: (sandbox: Sandbox) => Promise<T>) {
   return withSeed(name === "small" || name === "retirement" ? "small" : "empty", async sandbox => {
@@ -43,6 +45,27 @@ function seed<T>(name: Case, work: (sandbox: Sandbox) => Promise<T>) {
       await writeFile(join(dir, "activity.jsonl"), lines.join("") + "torn 雪");
       await writeFile(join(dir, "activity-health.json"), JSON.stringify({ dropped: 2, sequence: n }));
       await writeFile(join(sandbox.state, "worker-executions.jsonl"), "partial 雪");
+    }
+    if (name === "malformed" || name === "malformedMigration") {
+      const row = renewal(0, 1, { ordinal: 1, sequence: 1 });
+      const report = { ...row.events![0]!, eventId: "a\ud800" };
+      const path = join(sandbox.state, "orchestration/worker-coordination-v1.jsonl");
+      await mkdir(join(sandbox.state, "orchestration"));
+      await writeFile(path, JSON.stringify({
+        schemaVersion: 1, recordType: "worker-coordination.transaction", transactionId: id(1, 21), persistedAt: at,
+        ...row, audits: [], events: [report],
+      }) + "\n");
+    }
+    if (name === "malformedMigration") {
+      const record = {
+        provider: "codex", cwd: "/fixture/project", sandbox: "read-only", createdAt: at, updatedAt: at,
+        id: id(3), generation: 1, name: "Synthetic thread", kind: "worker", executionState: "exited",
+        detached: true, attachmentState: "detached", attentionState: "done", pid: 0, exitCode: 0,
+        childIds: [], pinned: true, latestPreview: "Synthetic response",
+      };
+      const path = new SessionStore(sandbox.state).path;
+      await mkdir(join(sandbox.state, "sessions"));
+      await writeFile(path, JSON.stringify({ recordType: "session.snapshot", eventId: id(3, 6), persistedAt: at, record }) + "\n");
     }
     if (name === "retirement") {
       const dir = join(sandbox.state, "activity");
@@ -99,6 +122,7 @@ async function startup({ state, socket }: Sandbox) {
       claudeBindings: transcripts,
     }, config.threadRetention);
     await WorkerExecutionStore.open(state);
+    await projects(state).seed(recoveredSessions.map(record => record.cwd));
     const coordination = new WorkerCoordinationRuntime({
       stateDirectory: state, recoveredSessions, orchestrators: evidence.orchestratorStore,
       createService: store => new ObservedWorkerCoordinationService({ store: activityCoordinationStore(store, activity) }),
@@ -109,7 +133,9 @@ async function startup({ state, socket }: Sandbox) {
     await journal.append({ id: randomUUID(), type: "broker.shutdown", occurredAt: new Date().toISOString(),
       data: { reason: "request", pid: process.pid } });
     await evidence.instructionStore.close();
+    const health = local.health();
     await local.close();
+    return health;
   } finally { release(); }
 }
 
@@ -138,9 +164,28 @@ async function pins({ home, state }: Sandbox) {
 }
 
 const [, , action, name, home] = process.argv;
-if (action === "record") {
+if (action === "record-fixes") {
+  const expected: Record<string, unknown> = await fixes();
+  for (const name of ["malformed", "malformedMigration", "retirement"] as const) {
+    expected[name] = await seed(name, async sandbox => {
+      const runs = [];
+      for (let i = 0; i < 2; i++) {
+        const { retained, dropped } = await startup(sandbox);
+        const { files } = await tree(sandbox.home, sandbox.state);
+        const activity = Object.fromEntries(Object.entries(files).filter(([key]) => key.startsWith("activity/")));
+        // The migration audit's random ID contributes to the source key and
+        // hash. Compare health and checkpoint absence for that case.
+        runs.push(name === "malformedMigration"
+          ? { retained, dropped, watermark: "activity/activity-projection.json" in activity }
+          : { retained, dropped, activity });
+      }
+      return runs;
+    });
+  }
+  await writeFile(new URL("fixes.json", import.meta.url), JSON.stringify(expected, null, 2) + "\n");
+} else if (action === "record") {
   const expected: Record<string, unknown> = {};
-  for (const name of cases) expected[name] = await seed(name, async sandbox => {
+  for (const name of originalCases) expected[name] = await seed(name, async sandbox => {
     await startup(sandbox);
     return tree(sandbox.home, sandbox.state);
   });

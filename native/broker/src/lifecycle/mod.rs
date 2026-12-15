@@ -11,8 +11,8 @@ use crate::{
     projection::context::ReadContext,
     server::{BrokerServer, MethodRegistry, ShutdownReason},
     store::{
-        AgentActivityStore, OrchestratorNotificationStore, ThreadTranscriptStore,
-        WorkerCoordinationStore, execution_id,
+        AgentActivityStore, FleetPreferenceStore, OrchestratorNotificationStore,
+        ThreadTranscriptStore, WorkerCoordinationStore, execution_id,
     },
 };
 use files::{BrokerLock, journal};
@@ -25,7 +25,6 @@ use tokio::signal::unix::{SignalKind, signal};
 enum RuntimeStep {
     TelemetryAndCapture,
     Execution,
-    SeedFleetProjects,
     AttachBindings,
     StopSessions,
     FlushTelemetry,
@@ -78,27 +77,33 @@ impl Startup {
         runtime(RuntimeStep::Execution);
         let mut methods =
             MethodRegistry::for_state_mode(&paths, config["maxConcurrentWorkers"].as_u64(), true)?;
-        runtime(RuntimeStep::SeedFleetProjects);
+        // main.ts treats the entire one-time seed as best effort. Phase 3
+        // supplies git resolution. An unavailable git finds no projects.
+        let _ = seed_fleet_projects(root, &retained, |_| None);
 
         // WorkerCoordinationRuntime.start first initializes the service. Replay
         // under .lock.sqlite, release, then project before migrating any worker.
         // P2-MERGE(p2-coord): include maybeCheckpoint under the load lock.
+        let mut uri_gap = false;
         let mut state = WorkerCoordinationStore::new(root).load()?;
         state.discard_receipts();
         if let Some(writer) = &mut recorder {
-            writer.reconcile(&state);
+            writer.reconcile_startup(&state, &mut uri_gap);
         }
         drop(state);
         // Only migration sees the original retained records. Session liveness
         // needs the recovered exit codes already available in the registry.
         let sessions = retained;
-        crate::methods::leases::run_startup_migration(root, &sessions)
+        let migration = crate::methods::leases::run_startup_migration(root, &sessions)
             .map_err(|e| std::io::Error::other(e.message))?;
-        if let Some(writer) = &mut recorder {
-            // Project the migration's registrations, now durable, into activity.
+        // A no-op migration has no new transactions to project. Replaying a
+        // failed snapshot twice would publish two unkeyed gaps for one load.
+        if migration["migrated"].as_u64().unwrap_or_default() > 0
+            && let Some(writer) = &mut recorder
+        {
             let mut state = WorkerCoordinationStore::new(root).load()?;
             state.discard_receipts();
-            writer.reconcile(&state);
+            writer.reconcile_startup(&state, &mut uri_gap);
         }
         let recovered = methods.reads(Arc::new(ReadContext {
             state_dir: root.clone(),
@@ -156,18 +161,23 @@ impl Startup {
         shutdown(&self.paths, self.lock.is_some(), reason, offline)
     }
 
-    async fn listen(self) -> Result<(), BrokerError> {
+    async fn listen(
+        self,
+        bind: impl AsyncFnOnce(&std::path::Path, MethodRegistry) -> Result<BrokerServer, BrokerError>,
+    ) -> Result<(), BrokerError> {
         let Self {
             paths,
             methods,
             lock,
         } = self;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
         let feed = methods.feed.clone();
-        let mut server = BrokerServer::bind(&paths.broker_socket_path, methods).await?;
+        let mut server = bind(&paths.broker_socket_path, methods).await?;
         let result = async {
             started(&paths, lock.is_some())?;
+            // Keep default signal behavior through listen, the started event
+            // and Strigoi startup. Setup errors still go through server.close().
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut terminate = signal(SignalKind::terminate())?;
             let reason = server
                 .serve_until(async {
                     tokio::select! {
@@ -189,6 +199,31 @@ impl Startup {
         result?;
         Ok(close?)
     }
+}
+
+fn seed_fleet_projects(
+    root: &std::path::Path,
+    sessions: &[serde_json::Value],
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> crate::store::Result<()> {
+    let mut store = FleetPreferenceStore::new(root);
+    let mut preferences = store.load()?;
+    if preferences.migrated {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for cwd in sessions.iter().filter_map(|s| s["cwd"].as_str()) {
+        if cwd.is_empty() || cwd.split('/').any(|p| p == ".git") || !seen.insert(cwd) {
+            continue;
+        }
+        if let Some(project) = resolve(cwd)
+            && !preferences.projects.contains_key(&project)
+        {
+            store.set_project(&project, true)?;
+            preferences.projects.insert(project, true);
+        }
+    }
+    store.complete_project_migration()
 }
 
 fn started(paths: &AppPaths, writable: bool) -> Result<(), BrokerError> {
@@ -226,9 +261,12 @@ fn shutdown(
 }
 
 pub async fn run_broker(paths: AppPaths) -> Result<(), BrokerError> {
-    Startup::recover(paths)?.listen().await
+    Startup::recover(paths)?.listen(BrokerServer::bind).await
 }
 
 pub async fn run_shadow(paths: AppPaths) -> Result<(), BrokerError> {
-    Startup::shadow(paths)?.listen().await
+    Startup::shadow(paths)?.listen(BrokerServer::bind).await
 }
+
+#[cfg(test)]
+mod startup_tests;

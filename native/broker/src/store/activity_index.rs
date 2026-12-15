@@ -138,7 +138,7 @@ impl ActivityDiskIndex {
         let Some(proof) = proof else { return Ok(None) };
         let mut row = input.clone();
         row["sequence"] = 1.into();
-        if proof != attribution(&wire::parse("activity", &row)?)? {
+        if proof != attribution(&super::activity::parse_event(&row)?)? {
             return Err(StoreError::Invalid("ACTIVITY_ATTRIBUTION_CONFLICT"));
         }
         Ok(Some(status))
