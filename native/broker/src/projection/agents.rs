@@ -50,14 +50,22 @@ impl Agents {
     // The page and the cached summary are selected separately. If a
     // concurrent write crossed them, discard the mixed response and retry.
     pub(crate) fn events(&self, p: &Value) -> MethodResult {
+        self.events_at(p, now)
+    }
+
+    pub(crate) fn events_at(&self, p: &Value, clock: impl Fn() -> i64) -> MethodResult {
         for _ in 0..3 {
             let view = self.view();
-            let result = view.events(p);
+            let result = view.events_at(p, &clock);
             if view.generation == self.shared.generations() {
                 return result;
             }
         }
         Err(internal("Journal changed during validation"))
+    }
+
+    pub(crate) fn retained_sessions(&self) -> Result<Vec<Arc<Value>>> {
+        self.view().retained_sessions()
     }
 }
 
@@ -151,6 +159,10 @@ mod view {
     }
 
     impl Agents {
+        pub(super) fn retained_sessions(&self) -> Result<Vec<Arc<Value>>> {
+            Ok(self.catalog()?.values().cloned().collect())
+        }
+
         pub(crate) fn new(shared: Arc<Shared>) -> Self {
             Self {
                 generation: shared.generations(),

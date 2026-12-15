@@ -1,17 +1,22 @@
 //! Write projection. Audits are historical evidence, not inputs to a decision.
 //! Receipts (including pre-handoff records) are needed for idempotent retries.
+mod events;
 mod journal;
+mod publication;
+pub(crate) use super::wire::zod_len;
+pub(crate) use events::{History, pinned};
 pub(crate) use journal::{Error, Journal, Writer};
+pub(crate) use publication::Publication;
 
 use crate::jsjson::Document;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct State {
     pub subjects: IndexMap<String, Value>,
-    pub event_ids: HashMap<String, IndexSet<String>>,
+    workers: HashMap<String, events::WorkerEvents>,
     pub events: IndexMap<String, Value>,
     pub checkpoints: IndexMap<String, Value>,
     pub liveness: IndexMap<String, Value>,
@@ -42,21 +47,8 @@ impl State {
                 let (map, id) = match field {
                     "subjects" => (&mut self.subjects, key("subjectId")?),
                     "events" => {
-                        self.max_ordinal = self.max_ordinal.max(super::number(&entry, "ordinal"));
-                        let event_id = key("eventId")?;
-                        let worker = key("workerId")?;
-                        if let Some(old) = self.events.get(&event_id)
-                            && old["workerId"] != worker
-                            && let Some(ids) =
-                                self.event_ids.get_mut(super::string(old, "workerId")?)
-                        {
-                            ids.shift_remove(&event_id);
-                        }
-                        self.event_ids
-                            .entry(worker)
-                            .or_default()
-                            .insert(event_id.clone());
-                        (&mut self.events, event_id)
+                        let id = self.record_event(&entry)?;
+                        (&mut self.events, id)
                     }
                     "checkpoints" => (
                         &mut self.checkpoints,

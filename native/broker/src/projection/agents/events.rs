@@ -21,7 +21,11 @@ pub(super) struct Events {
 impl Events {
     fn load(model: &Agents) -> Result<Self> {
         let mut events = model.shared.events(Self::project).map_err(store_error)?;
-        migration::recover(model, &mut events.subjects, &mut events.live)?;
+        // Writable startup already persisted migration and liveness. Replaying
+        // shadow recovery here would disconnect a controller on every refresh.
+        if model.shared.publication.get().is_none() {
+            migration::recover(model, &mut events.subjects, &mut events.live)?;
+        }
         Ok(events)
     }
 
@@ -119,6 +123,13 @@ impl Agents {
         cached(&self.events, || Events::load(self))
     }
     pub(crate) fn events(&self, p: &Value) -> MethodResult {
+        self.events_at(p, now)
+    }
+    pub(in crate::projection::agents) fn events_at(
+        &self,
+        p: &Value,
+        clock: impl Fn() -> i64,
+    ) -> MethodResult {
         let actor = text(&p["actorSessionId"]);
         let binding = self.admitted(actor, false)?.ok_or_else(|| {
             RpcError::new(
@@ -130,7 +141,7 @@ impl Agents {
         let catalog = self.catalog()?;
         let mut selected = HashSet::new();
         let mut state = Vec::new();
-        let at = now();
+        let at = clock();
         for subject in data
             .subjects
             .values()
@@ -233,8 +244,7 @@ impl Agents {
 }
 
 pub(in crate::projection) fn pinned(e: &Value) -> bool {
-    matches!(text(&e["kind"]), "EXCEPTION" | "DECISION_REQUEST")
-        || e["interventionRequired"] == true
+    store::coordination_write::pinned(e)
 }
 
 pub(in crate::projection) fn compact(e: &Value) -> Value {

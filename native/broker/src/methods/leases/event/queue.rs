@@ -2,71 +2,19 @@
 //! sequence checks include inactive events, queue capacity does not.
 use super::*;
 use indexmap::IndexSet;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 
-const RATE_LIMIT: usize = 20;
 const WINDOW_MS: i64 = 60_000;
 const QUEUE_LIMIT: usize = 256;
 
-pub(super) fn pinned(event: &Value) -> bool {
-    event["kind"] == "EXCEPTION"
-        || event["kind"] == "DECISION_REQUEST"
-        || event["interventionRequired"] == true
-}
-
-#[derive(Default)]
-pub(super) struct History {
-    pub max_sequence: u64,
-    received: BinaryHeap<Reverse<i64>>,
-    active: usize,
-    progress: Option<Value>,
-    evictable: Option<Value>,
-}
-
 impl History {
-    pub fn scan<'a>(events: impl Iterator<Item = &'a Value>, worker: &str) -> Self {
-        let mut history = Self::default();
-        let mut progress: Option<&Value> = None;
-        let mut evictable: Option<&Value> = None;
-        for event in events.filter(|e| e["workerId"] == worker) {
-            let sequence = num(&event["sequence"]);
-            history.max_sequence = history.max_sequence.max(sequence);
-            if let Some(time) = jsjson::date_parse_ms(text(&event["receivedAt"])) {
-                history.received.push(Reverse(time));
-                if history.received.len() > RATE_LIMIT {
-                    history.received.pop();
-                }
-            }
-            if event["state"] != "active" {
-                continue;
-            }
-            history.active += 1;
-            if event["kind"] == "PROGRESS"
-                && progress.is_none_or(|p| sequence > num(&p["sequence"]))
-            {
-                progress = Some(event);
-            }
-            if !pinned(event)
-                && evictable.is_none_or(|e| num(&event["ordinal"]) < num(&e["ordinal"]))
-            {
-                evictable = Some(event);
-            }
-        }
-        history.progress = progress.cloned();
-        history.evictable = evictable.cloned();
-        history
-    }
-
-    pub fn rate_limited(&self, now: &str) -> bool {
-        self.received.len() == RATE_LIMIT
-            && self.received.peek().is_some_and(|earliest| {
-                jsjson::date_parse_ms(now).is_some_and(|at| earliest.0 > at - WINDOW_MS)
-            })
+    pub(super) fn rate_limited(&self, now: &str) -> bool {
+        self.rate_floor.is_some_and(|earliest| {
+            jsjson::date_parse_ms(now).is_some_and(|at| earliest > at - WINDOW_MS)
+        })
     }
 
     /// The caller reserves ordinals before checkpoint validation, exactly as TS.
-    pub fn enqueue(
+    pub(super) fn enqueue(
         self,
         event: &Value,
         submission_hash: String,

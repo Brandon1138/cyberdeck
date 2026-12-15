@@ -6,7 +6,7 @@ struct ExitBeforeCommit {
 }
 
 impl Hooks for ExitBeforeCommit {
-    fn records(&self, _: &Shared) -> Result<Vec<Arc<Value>>, RpcError> {
+    fn records(&self, _: &Agents) -> Result<Vec<Arc<Value>>, RpcError> {
         let mut snapshot = self.sessions.clone();
         if self.reads.fetch_add(1, Ordering::Relaxed) > 0 {
             let r = snapshot.iter_mut().find(|r| r["id"] == WORKER).unwrap();

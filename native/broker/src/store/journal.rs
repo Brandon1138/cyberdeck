@@ -5,7 +5,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -235,6 +235,43 @@ impl<F: JournalFold> ValidatedJournal<F> {
         }
         Ok(())
     }
+
+    // Coordination verifies the descriptor again at append. If an upgrade
+    // needs chmod, do it only for an admitted append and authenticate all
+    // selected bytes before adopting the new ctime.
+    pub(super) fn private_append_version(
+        &self,
+        snapshot: &JournalSnapshot,
+    ) -> Result<Option<Version>> {
+        let changed = || StoreError::Changed("Journal changed before publication");
+        let info = optional(self.path.metadata())?;
+        let private = info
+            .as_ref()
+            .is_none_or(|m| m.permissions().mode() & 0o7777 == 0o600);
+        if info.map(Version::from) != snapshot.version {
+            return Err(changed());
+        }
+        if private {
+            return Ok(snapshot.version);
+        }
+        let before = snapshot.version.ok_or_else(changed)?;
+        let hash = self
+            .cached
+            .as_ref()
+            .and_then(|p| p.expected.as_ref())
+            .ok_or_else(changed)?;
+        super::files::close(open_private_append_file(&self.path)?)?;
+        let file = File::open(&self.path)?;
+        let after = Version::from(file.metadata()?);
+        if (after.dev, after.ino, after.size) != (before.dev, before.ino, before.size)
+            || !matches(&file, after.size, hash)?
+            || version(&self.path)? != Some(after)
+        {
+            return Err(changed());
+        }
+        Ok(Some(after))
+    }
+
     pub fn repair_tail(&mut self, snapshot: &JournalSnapshot) -> Result<()> {
         self.repair_tail_with_hook(snapshot, || Ok(()))
     }
@@ -284,12 +321,28 @@ impl<F: JournalFold> ValidatedJournal<F> {
     }
 
     pub fn append(&mut self, record: &Value, snapshot: Option<&JournalSnapshot>) -> Result<()> {
+        self.append_with(record, snapshot, |mut file, body| {
+            file.write_all(&body)?;
+            let version = file.metadata().ok().map(Version::from);
+            super::files::sync_and_close(file)?;
+            Ok(version)
+        })
+    }
+
+    // Coordination keeps proof of an uncertain write across failed folds.
+    // Its barrier needs the actual descriptor and the exact serialized line.
+    pub(super) fn append_with(
+        &mut self,
+        record: &Value,
+        snapshot: Option<&JournalSnapshot>,
+        write: impl FnOnce(File, Vec<u8>) -> Result<Option<Version>>,
+    ) -> Result<()> {
         let body = wire::line(record)?;
         let cached = self
             .cached
             .take()
             .filter(|p| p.repair.is_none() && p.expected.is_some());
-        let mut file = open_private_append_file(&self.path)?;
+        let file = open_private_append_file(&self.path)?;
         let before = if let Some(token) = snapshot {
             let v = Version::from(file.metadata()?);
             if v.size != token.committed_bytes
@@ -304,22 +357,20 @@ impl<F: JournalFold> ValidatedJournal<F> {
         } else {
             None
         };
-        file.write_all(&body)?;
-        let candidate = cached
-            .filter(|p| Some(p.version) == before)
-            .and_then(|mut p| {
-                let v = Version::from(file.metadata().ok()?);
-                if v.dev != p.version.dev
-                    || v.ino != p.version.ino
-                    || v.size != p.version.size + body.len() as u64
-                {
-                    return None;
-                }
-                p.expected.as_mut()?.update(&body);
-                p.version = v;
-                Some(p)
-            });
-        super::files::sync_and_close(file)?;
+        let mut cached = cached.filter(|p| Some(p.version) == before);
+        if let Some(hash) = cached.as_mut().and_then(|p| p.expected.as_mut()) {
+            hash.update(&body);
+        }
+        let len = body.len() as u64;
+        let after = write(file, body)?;
+        let candidate = cached.and_then(|mut p| {
+            let v = after?;
+            if v.dev != p.version.dev || v.ino != p.version.ino || v.size != p.version.size + len {
+                return None;
+            }
+            p.version = v;
+            Some(p)
+        });
         self.cached = candidate;
         Ok(())
     }

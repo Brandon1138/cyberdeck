@@ -1,6 +1,10 @@
 mod atomic;
+mod batches;
+mod projection;
+mod publication;
 mod socket;
 use super::*;
+use crate::projection::shared::Cache;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +32,7 @@ impl Hooks for Arc<Fixture> {
     fn now(&self) -> String {
         self.now.lock().clone()
     }
-    fn records(&self, _: &Shared) -> Result<Vec<Arc<Value>>, RpcError> {
+    fn records(&self, _: &Agents) -> Result<Vec<Arc<Value>>, RpcError> {
         Ok(self.sessions.lock().clone())
     }
     fn id(&self) -> String {
@@ -66,7 +70,13 @@ fn setup() -> (TempDir, Service, Arc<Fixture>) {
         ids: AtomicU64::default(),
         tokens: AtomicU64::default(),
     });
-    let mut service = Service::startup(dir.path());
+    // The writable broker is older than disconnect grace when either the
+    // initial page or the ACK page is read. No synthetic disconnect is due.
+    let mut shared = Shared::new(Arc::new(ReadContext {
+        state_dir: dir.path().into(),
+    }));
+    Arc::get_mut(&mut shared).unwrap().started = millis(text(&data["now"])) - 20_000;
+    let mut service = Service::new(shared);
     service.hooks = Box::new(fixture.clone());
     (dir, service, fixture)
 }
@@ -90,7 +100,7 @@ fn tree(root: &Path) -> Value {
 
 fn call(service: &Service, method: &str, raw: &Value) -> MethodResult {
     let p = Document(params::parse(method, raw)?);
-    service.request(method, &p)
+    service.request(method, p)
 }
 
 fn run_step(service: &Service, fixture: &Arc<Fixture>, step: &Value) -> MethodResult {

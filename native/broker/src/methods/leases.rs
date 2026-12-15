@@ -1,5 +1,6 @@
 //! Registry-local coordination service. Every decision runs under the journal
 //! lock. Credentials and volatile event ordinals live only for this registry.
+mod batch;
 mod control;
 mod event;
 mod handoff;
@@ -15,16 +16,13 @@ use crate::{
     methods::RequestParams,
     paths::AppPaths,
     projection::{
-        agents::Agents,
-        context::ReadContext,
-        coordination_authority::{controller, sessions},
-        shared::{Cache, Shared},
+        agents::Agents, context::ReadContext, coordination_authority::controller, shared::Shared,
     },
     protocol::{MethodResult, RpcError},
     server::{Method, MethodRegistry},
     store::{
         self,
-        coordination_write::{Error, Journal, State, Writer},
+        coordination_write::{Error, Journal, State, Writer, zod_len},
     },
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -68,7 +66,7 @@ pub(crate) fn register(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let p = Document(params::parse(name, &raw)?);
-                    service.request(name, &p).map(Document)
+                    service.request(name, p).map(Document)
                 })
                 .await
                 .map_err(internal)?
@@ -81,9 +79,10 @@ pub(crate) fn register(
 struct Service {
     shared: Arc<Shared>,
     writer: Writer,
+    queue: batch::Queue,
     local: Mutex<Local>,
     hooks: Box<dyn Hooks>,
-    pages: Mutex<(u64, u64, Arc<Agents>)>,
+    pages: Agents,
 }
 
 trait Hooks: Send + Sync {
@@ -98,8 +97,8 @@ trait Hooks: Send + Sync {
     }
     // Phase 3 supplies live registry records. Until then use the same recovered
     // sessions as the read path. Persisted PIDs do not establish liveness.
-    fn records(&self, shared: &Shared) -> Result<Vec<Arc<Value>>, RpcError> {
-        sessions(shared).map_err(store_error)
+    fn records(&self, pages: &Agents) -> Result<Vec<Arc<Value>>, RpcError> {
+        pages.retained_sessions()
     }
     fn deliver(&self, _handoff: &Value) -> Value {
         json!({"delivery":"pending","deliveryDetail":"This broker has no instruction queue"})
@@ -123,10 +122,12 @@ struct Credential {
 
 impl Service {
     fn new(shared: Arc<Shared>) -> Self {
+        shared.publication.get_or_init(Default::default);
         Self {
-            pages: Mutex::new((0, 0, Arc::new(Agents::new(shared.clone())))),
+            pages: Agents::new(shared.clone()),
             shared,
             writer: Writer::default(),
+            queue: Default::default(),
             local: Mutex::default(),
             hooks: Box::new(Offline),
         }
@@ -137,25 +138,16 @@ impl Service {
         })))
     }
 
-    fn request(&self, name: &str, p: &Value) -> MethodResult {
+    fn request(&self, name: &str, p: Document) -> MethodResult {
         if name == EVENTS && p.get("acknowledgeHandoffIds").is_none() {
-            return self.page(p);
+            return self.page(&p);
         }
-        let result = self.locked(None, |cx| {
-            if matches!(name, LEASE | EVENTS) {
-                cx.admit(text(&p["actorSessionId"]))?;
-            }
-            match name {
-                LEASE => control::lease(cx, p),
-                SUBMIT => event::submit(cx, p),
-                HANDOFF => handoff::transfer(cx, p),
-                EVENTS => handoff::acknowledge(cx, p),
-                _ => unreachable!(),
-            }
-        })?;
+        let params = Arc::new(p);
+        let reply = self.enqueue(name, params.clone());
+        let result = self.resolve(reply)?;
         match name {
             EVENTS => {
-                let mut page = self.page(p)?;
+                let mut page = self.page(&params)?;
                 let mut out = json!({});
                 extend(
                     &mut out,
@@ -212,19 +204,11 @@ impl Service {
     }
 
     fn page(&self, p: &Value) -> MethodResult {
-        let mut pages = self.pages.lock();
-        let generation = self.shared.generation(Cache::Replay);
-        let catalog = self.shared.generation(Cache::Catalog);
-        if (generation, catalog) != (pages.0, pages.1) {
-            *pages = (
-                generation,
-                catalog,
-                Arc::new(Agents::new(self.shared.clone())),
-            );
+        // Retry an uncertain barrier before consulting even a cached error.
+        if let Some(publication) = self.shared.publication.get() {
+            drop(publication.reader(&self.shared).map_err(store_error)?);
         }
-        let view = pages.2.clone();
-        drop(pages);
-        view.events(p)
+        self.pages.events_at(p, || millis(&self.hooks.now()))
     }
 
     fn run(
@@ -232,40 +216,31 @@ impl Service {
         records: Vec<Arc<Value>>,
         operation: impl FnOnce(&mut Context<'_>) -> MethodResult,
     ) -> MethodResult {
-        self.locked(Some(records), operation)
-    }
-
-    fn locked(
-        &self,
-        supplied: Option<Vec<Arc<Value>>>,
-        operation: impl FnOnce(&mut Context<'_>) -> MethodResult,
-    ) -> MethodResult {
         let mut local = self.local.lock();
-        // P2-MERGE(p2-orch): hold canonical binding authority across lookup,
-        // Strigoi admission and the complete mutation before releasing the permit.
         self.writer
             .locked(&self.shared.ctx.state_dir, &self.shared, |journal| {
-                // Take the session snapshot after waiting for both locks. An exit
-                // observed while this request queued must fence acquisition.
-                let records = match supplied {
-                    Some(records) => records,
-                    None => match self.hooks.records(&self.shared) {
-                        Ok(records) => records,
-                        Err(err) => return Ok(Err(err)),
-                    },
-                };
-                Ok(operation(&mut Context {
-                    journal,
-                    records: records
-                        .into_iter()
-                        .map(|r| (text(&r["id"]).to_owned(), r))
-                        .collect(),
-                    hooks: self.hooks.as_ref(),
-                    shared: &self.shared,
-                    local: &mut local,
-                }))
+                Ok(operation(&mut self.context(journal, &mut local, records)))
             })
             .map_err(journal_error)?
+    }
+
+    fn context<'a>(
+        &'a self,
+        journal: &'a mut Journal<'_>,
+        local: &'a mut Local,
+        records: Vec<Arc<Value>>,
+    ) -> Context<'a> {
+        Context {
+            journal,
+            records: records
+                .into_iter()
+                .map(|r| (text(&r["id"]).to_owned(), r))
+                .collect(),
+            hooks: self.hooks.as_ref(),
+            shared: &self.shared,
+            pages: &self.pages,
+            local,
+        }
     }
 }
 
@@ -287,6 +262,7 @@ struct Context<'a> {
     local: &'a mut Local,
     hooks: &'a dyn Hooks,
     shared: &'a Shared,
+    pages: &'a Agents,
     records: IndexMap<String, Arc<Value>>,
 }
 
@@ -461,9 +437,6 @@ fn collision(mutation: &str, prior: &str) -> RpcError {
     )
 }
 
-fn zod_len(s: &str) -> usize {
-    char::decode_utf16(jsjson::utf16_units(s)).count()
-}
 fn hash_json(v: &Value) -> Result<String, RpcError> {
     let bytes = jsjson::stringify(v).map_err(internal)?;
     Ok(hex::encode(Sha256::digest(bytes.as_bytes())))

@@ -7,7 +7,7 @@ mod tests;
 mod validation;
 
 use super::*;
-use queue::History;
+use store::coordination_write::History;
 
 const INPUT_FIELDS: &[&str] = &[
     "kind",
@@ -26,24 +26,12 @@ pub(super) fn parse(raw: &(impl RequestParams + ?Sized)) -> MethodResult {
     validation::request(raw)
 }
 
-fn worker_events<'a>(state: &'a State, worker: &str) -> impl Iterator<Item = &'a Value> {
-    state
-        .event_ids
-        .get(worker)
-        .into_iter()
-        .flatten()
-        .filter_map(|id| state.events.get(id))
-}
-
 pub(super) fn summary(state: &State, worker_id: &str) -> (bool, usize) {
     let gate = state
         .subjects
         .get(worker_id)
         .is_some_and(|s| s["decisionGate"]["state"] == "decision-gate");
-    let unresolved = worker_events(state, worker_id)
-        .filter(|e| e["state"] == "active" && queue::pinned(e))
-        .count();
-    (gate, unresolved)
+    (gate, state.unresolved(worker_id))
 }
 
 fn reject(event_id: &str, code: &str, message: impl Into<String>) -> Value {
@@ -193,7 +181,7 @@ pub(super) fn submit(cx: &mut Context<'_>, p: &Value) -> MethodResult {
     let (ack, changes) = if let Some(prior) = previous {
         (retry(prior), json!({}))
     } else {
-        let history = History::scan(worker_events(cx.state(), worker), worker);
+        let history = cx.state().history(worker);
         let subject = &cx.state().subjects[worker];
         let event = enrich(
             p,
