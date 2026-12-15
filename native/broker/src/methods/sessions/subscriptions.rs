@@ -1,0 +1,174 @@
+//! One watcher per interested connection. No unsolicited initial frame:
+//! Fleet returns an acknowledgement, local subscribe returns the snapshot.
+use super::{Model, Sessions};
+use crate::{protocol::ServerFrame, server::Connection};
+use parking_lot::Mutex;
+use std::{collections::HashMap, sync::Arc};
+use tokio::time::{Duration, Instant, sleep_until};
+use uuid::Uuid;
+
+const INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct Subscription {
+    active: bool,
+    generation: u64,
+}
+impl Subscription {
+    fn set(&mut self, active: bool) {
+        if self.active != active {
+            self.generation += 1;
+            self.active = active;
+        }
+    }
+    fn current(&self) -> Option<u64> {
+        self.active.then_some(self.generation)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Client {
+    pub retained: Mutex<Option<String>>,
+    fleet: Mutex<Subscription>,
+    local: Mutex<Subscription>,
+}
+impl Client {
+    pub fn fleet(&self, on: bool) {
+        self.fleet.lock().set(on);
+        if !on {
+            *self.retained.lock() = None
+        }
+    }
+    pub fn local(&self, on: bool) {
+        self.local.lock().set(on);
+    }
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Clients(Arc<Mutex<HashMap<Uuid, Arc<Client>>>>);
+impl Clients {
+    pub fn model(&self, sessions: Arc<Sessions>, connection: Connection) -> Model {
+        let mut clients = self.0.lock();
+        if let Some(client) = clients.get(&connection.id) {
+            return Model {
+                sessions,
+                client: client.clone(),
+            };
+        }
+        let model = Model::new(sessions);
+        clients.insert(connection.id, model.client.clone());
+        let registry = self.clone();
+        let observer = model.clone();
+        let updates = model.sessions.updates();
+        tokio::spawn(async move {
+            tokio::select! {
+                _=connection.closed()=>{},
+                _=observe(observer,updates,|frame| {let _=connection.try_push(frame);})=>{},
+            }
+            registry.0.lock().remove(&connection.id);
+        });
+        model
+    }
+}
+
+async fn wait_until(next: Option<(Instant, u64)>) {
+    if let Some((at, _)) = next {
+        sleep_until(at).await
+    } else {
+        std::future::pending::<()>().await
+    }
+}
+
+async fn observe(
+    model: Model,
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    mut push: impl FnMut(ServerFrame),
+) {
+    let mut fleet = None;
+    let mut local = None;
+    let mut last_local = None;
+    loop {
+        tokio::select! {
+            biased;
+            _=wait_until(fleet)=>{
+                if let Some((_,generation))=fleet.take()
+                    && model.client.fleet.lock().current()==Some(generation) {
+                    push(ServerFrame::FleetInvalidated);
+                }
+            }
+            _=wait_until(local)=>{
+                if let Some((_,generation))=local.take()
+                    && model.client.local.lock().current()==Some(generation) {
+                    let cursor=*changes.borrow();
+                    let sessions=model.sessions.clone();
+                    if let Ok(Ok(snapshot))=tokio::task::spawn_blocking(move||sessions.local_snapshot(cursor)).await
+                        && model.client.local.lock().current()==Some(generation) {
+                        push(ServerFrame::LocalWorkerTelemetry{snapshot});
+                        last_local=Some((Instant::now(),generation));
+                    }
+                }
+            }
+            result=changes.changed()=>{
+                if result.is_err(){break}
+                let now=Instant::now();
+                if let Some(generation)=model.client.fleet.lock().current()
+                    && fleet.is_none_or(|(_,old)|old!=generation) {
+                    fleet=Some((now+INTERVAL,generation));
+                }
+                if let Some(generation)=model.client.local.lock().current() {
+                    let at=match last_local {
+                        Some((at,old)) if old==generation=>now.max(at+INTERVAL),
+                        _=>now,
+                    };
+                    local=Some((at,generation));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projection::context::ReadContext;
+    use tokio::{sync::mpsc, time::timeout};
+
+    #[tokio::test]
+    async fn pushes_only_for_changes_and_cancels_pending_invalidations() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(
+            Sessions::open(Arc::new(ReadContext {
+                state_dir: dir.path().to_owned(),
+            }))
+            .unwrap(),
+        );
+        let model = Model::new(sessions.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        model.client.fleet(true);
+        model.client.local(true);
+        let task = tokio::spawn(observe(model.clone(), sessions.updates(), move |frame| {
+            tx.send(frame).unwrap()
+        }));
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        sessions.session_updated();
+        let first = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first,ServerFrame::LocalWorkerTelemetry{snapshot} if snapshot["cursor"]==1)
+        );
+        model.client.fleet(false);
+        model.client.local(false);
+        sessions.session_updated();
+        assert!(timeout(INTERVAL * 2, rx.recv()).await.is_err());
+        model.client.fleet(true);
+        sessions.session_updated();
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(ServerFrame::FleetInvalidated)
+        );
+        task.abort();
+    }
+}

@@ -65,7 +65,7 @@ impl MethodRegistry {
     /// Load the catalog from paths.app_state_directory, pass its active worker
     /// count to broker(), then register the store-backed handlers here.
     pub(crate) fn for_state(_paths: &AppPaths, ceiling: Option<u64>) -> Result<Self, BrokerError> {
-        let mut registry = Self::broker(ceiling, || 0);
+        let mut registry = crate::methods::sessions::for_state(_paths, ceiling)?;
         let ctx = std::sync::Arc::new(crate::projection::context::ReadContext {
             state_dir: _paths.app_state_directory.clone(),
         });
