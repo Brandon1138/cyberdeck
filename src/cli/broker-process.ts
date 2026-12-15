@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmodSync, closeSync, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appStateDirectory, brokerSocketPath } from "../broker/app-paths.js";
@@ -83,6 +83,30 @@ export async function waitForBrokerStop(timeoutMs = 5_000): Promise<void> {
   throw new Error("Broker did not stop before the restart timeout");
 }
 
+function brokerCommand(root: string): { executable: string; args: string[] } {
+  if (process.env.CYBERDECK_BROKER_IMPL === "rust") {
+    const candidates = [
+      resolve(root, "dist", "native", "bin", `${process.platform}-${process.arch}`, "cyberdeck-broker"),
+      resolve(root, "native", "target", "release", "cyberdeck-broker"),
+    ];
+    for (const executable of candidates) {
+      try {
+        accessSync(executable, constants.X_OK);
+        if (statSync(executable).isFile()) return { executable, args: [] };
+      } catch {
+        // A development checkout may only have the workspace release binary.
+      }
+    }
+    throw new Error(`Rust broker executable is missing or not executable. Checked ${candidates.join(" and ")}. Run \`node scripts/build-native-core.mjs\` first.`);
+  }
+  const brokerEntry = resolve(root, "dist", "src", "broker", "main.js");
+  if (!existsSync(brokerEntry)) {
+    throw new Error("Built broker is missing; run `pnpm build` first");
+  }
+  // Keep transient replay allocations from growing the broker heap aggressively.
+  return { executable: process.execPath, args: ["--optimize-for-size", brokerEntry] };
+}
+
 export async function startDetachedBroker(announce = true): Promise<void> {
   if (existsSync(brokerSocketPath)) {
     try {
@@ -93,10 +117,7 @@ export async function startDetachedBroker(announce = true): Promise<void> {
       if (!isBrokerUnavailable(error)) throw error;
     }
   }
-  const brokerEntry = resolve(projectRoot(), "dist", "src", "broker", "main.js");
-  if (!existsSync(brokerEntry)) {
-    throw new Error("Built broker is missing; run `pnpm build` first");
-  }
+  const command = brokerCommand(projectRoot());
   mkdirSync(appStateDirectory, { recursive: true, mode: 0o700 });
   chmodSync(appStateDirectory, 0o700);
   const logPath = resolve(appStateDirectory, "broker.log");
@@ -108,8 +129,7 @@ export async function startDetachedBroker(announce = true): Promise<void> {
   try {
     fchmodSync(logDescriptor, 0o600);
     logStart = fstatSync(logDescriptor).size;
-    // Keep transient replay allocations from growing the broker heap aggressively.
-    const child = spawn(process.execPath, ["--optimize-for-size", brokerEntry], {
+    const child = spawn(command.executable, command.args, {
       cwd: projectRoot(),
       detached: true,
       stdio: ["ignore", logDescriptor, logDescriptor],

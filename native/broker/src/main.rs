@@ -1,4 +1,44 @@
-fn main() -> anyhow::Result<()> {
-    println!("cyberdeck-broker skeleton");
+use anyhow::{Context, Result};
+use clap::Parser;
+use cyberdeck_broker::{lifecycle::run_broker, paths::AppPaths};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(about = "Cyberdeck broker")]
+struct Args {
+    #[arg(short = 'V', long)]
+    version: bool,
+    /// Explicit socket for an isolated broker (changing HOME alone does not isolate it).
+    #[arg(long, alias = "socket")]
+    socket_path: Option<PathBuf>,
+    /// Explicit state root, corresponding to the second argument of TS runBroker.
+    #[arg(long, alias = "state-directory")]
+    state_dir: Option<PathBuf>,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.version {
+        let package: serde_json::Value =
+            serde_json::from_str(include_str!("../../../package.json"))?;
+        let version = package["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .context("package.json must declare a non-empty version")?;
+        println!("{version}");
+        return Ok(());
+    }
+
+    let mut paths = AppPaths::from_env()?;
+    if let Some(socket) = args.socket_path {
+        paths.broker_socket_path = socket;
+    }
+    if let Some(state) = args.state_dir {
+        paths.app_state_directory = state;
+    }
+    // As with node main.js, detached stdout/stderr are already redirected to
+    // the private broker.log by startDetachedBroker. Foreground errors use stderr.
+    run_broker(paths).await?;
     Ok(())
 }
