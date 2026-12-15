@@ -1,6 +1,6 @@
 //! Same disposable SQLite schema as activity-disk-index.ts. An empty
 //! filename gives each reader a private, file-backed temporary database.
-//! Never unlink another reader's index or trust persisted locations.
+//! Only a writable owner holding the broker lock rebuilds the named index.
 use super::{Result, StoreError, number, string, wire};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -33,8 +33,21 @@ fn attribution(event: &Value) -> Result<Vec<u8>> {
 }
 
 impl ActivityDiskIndex {
-    pub fn new() -> Result<Self> {
-        let db = Connection::open("")?;
+    pub fn new(directory: Option<&std::path::Path>) -> Result<Self> {
+        let db = if let Some(dir) = directory {
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                super::files::optional(std::fs::remove_file(
+                    dir.join(format!("activity-index.sqlite{suffix}")),
+                ))?;
+            }
+            let path = dir.join("activity-index.sqlite");
+            let db = Connection::open(&path)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            db
+        } else {
+            Connection::open("")?
+        };
         db.execute_batch("PRAGMA page_size=1024; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
           PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
           CREATE TABLE activity(sequence INTEGER PRIMARY KEY, source BLOB UNIQUE NOT NULL, run BLOB NOT NULL,
@@ -150,5 +163,71 @@ impl ActivityDiskIndex {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+impl ActivityDiskIndex {
+    pub fn begin(&self) -> Result<()> {
+        Ok(self.0.execute_batch("BEGIN")?)
+    }
+    pub fn rollback(&self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
+    pub fn has_gap(&self, source: &[u8]) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT 1 FROM retired WHERE source=?")?
+            .exists([source])?)
+    }
+    pub fn prepare_retirement(&self, through: u64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO retired SELECT source,proof FROM activity WHERE sequence<=? AND proof IS NOT NULL",
+            [through]
+        )?;
+        Ok(())
+    }
+    pub fn remove(&self, through: u64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM activity WHERE sequence<=?", [through])?;
+        Ok(())
+    }
+    pub fn proofs(&self, through: u64, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let mut stmt=self.0.prepare(
+            "SELECT source,proof FROM activity WHERE sequence<=? AND proof IS NOT NULL ORDER BY sequence"
+        )?;
+        let mut cursor = stmt.query([through])?;
+        let mut batch = Vec::with_capacity(64_000);
+        while let Some(row) = cursor.next()? {
+            for col in [0, 1] {
+                batch.extend_from_slice(row.get_ref(col)?.as_blob().map_err(|_| super::corrupt())?);
+            }
+            if batch.len() == 64_000 {
+                write(&batch)?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            write(&batch)?;
+        }
+        Ok(())
+    }
+    pub fn oldest(
+        &self,
+        mut visit: impl FnMut(u64, i64, &str, bool) -> Result<bool>,
+    ) -> Result<()> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT sequence,observed,run,proof IS NOT NULL FROM activity ORDER BY sequence",
+        )?;
+        let mut cursor = stmt.query([])?;
+        while let Some(row) = cursor.next()? {
+            let bytes = row.get::<_, Vec<u8>>(2)?;
+            let id = uuid::Uuid::from_slice(&bytes)
+                .map_err(|_| super::corrupt())?
+                .to_string();
+            if !visit(row.get(0)?, row.get::<_, f64>(1)? as i64, &id, row.get(3)?)? {
+                break;
+            }
+        }
+        Ok(())
     }
 }

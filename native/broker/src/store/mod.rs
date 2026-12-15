@@ -7,6 +7,7 @@ use thiserror::Error;
 pub mod artifacts;
 pub mod budgets;
 pub mod control_leases;
+pub mod execution_id;
 pub mod files;
 pub mod jobs;
 pub mod journal;

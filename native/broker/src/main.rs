@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use cyberdeck_broker::{lifecycle::run_broker, paths::AppPaths};
+use cyberdeck_broker::{
+    lifecycle::{run_broker, run_shadow},
+    paths::AppPaths,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -8,6 +11,9 @@ use std::path::PathBuf;
 struct Args {
     #[arg(short = 'V', long)]
     version: bool,
+    /// Phase 1 shadow on an immutable copy. No lock, recovery writes, pins or events.
+    #[arg(long)]
+    shadow: bool,
     /// Explicit socket for an isolated broker (changing HOME alone does not isolate it).
     #[arg(long, alias = "socket")]
     socket_path: Option<PathBuf>,
@@ -21,7 +27,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     if args.version {
         let package: serde_json::Value =
-            serde_json::from_str(include_str!("../../../package.json"))?;
+            cyberdeck_broker::jsjson::parse(include_str!("../../../package.json"))?;
         let version = package["version"]
             .as_str()
             .filter(|v| !v.is_empty())
@@ -39,6 +45,10 @@ async fn main() -> Result<()> {
     }
     // As with node main.js, detached stdout/stderr are already redirected to
     // the private broker.log by startDetachedBroker. Foreground errors use stderr.
-    run_broker(paths).await?;
+    if args.shadow {
+        run_shadow(paths).await?;
+    } else {
+        run_broker(paths).await?;
+    }
     Ok(())
 }

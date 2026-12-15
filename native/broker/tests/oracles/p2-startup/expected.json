@@ -1,0 +1,372 @@
+{
+  "empty": {
+    "directories": [
+      "activity",
+      "orchestration",
+      "ui"
+    ],
+    "files": {
+      "activity/activity-health.json": "142bb0788343e628d09ebd2f7cf1ba24a07fe385d6de45e3fd9b606d32ee8a81",
+      "activity/activity-index.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "activity/activity-projection.json": "4ffe7585eec511e3b44b62a6831c45292dc4d63fde841593430709e66d22f60b",
+      "activity/activity.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "broker.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "events.jsonl": "21f1588efb32066ba58596050fb6d1e387615752ae79db31979bfcbe7d3a0d29",
+      "execution-broker-id": "b80267c9b38ef3a8ab51ed917ab4ac005cdc2b56b80d9d5c6199c9d0b27f6ab4",
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ui/fleet-preferences.jsonl": "21d72473113739539e6702f9f242d77f9b7ffffacf878b21048cdc890837d1e0"
+    },
+    "modes": {
+      "": 448,
+      "activity": 448,
+      "activity/activity-health.json": 384,
+      "activity/activity-index.sqlite": 384,
+      "activity/activity-projection.json": 384,
+      "activity/activity.jsonl": 384,
+      "broker.lock.sqlite": 384,
+      "events.jsonl": 384,
+      "execution-broker-id": 384,
+      "orchestration": 448,
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": 384,
+      "ui": 448,
+      "ui/fleet-preferences.jsonl": 384
+    }
+  },
+  "small": {
+    "directories": [
+      "activity",
+      "orchestration",
+      "sessions",
+      "threads",
+      "ui"
+    ],
+    "files": {
+      "activity/activity-health.json": "142bb0788343e628d09ebd2f7cf1ba24a07fe385d6de45e3fd9b606d32ee8a81",
+      "activity/activity-index.sqlite": "319991cc6d1d134cfa299036d03a953bf2f128a47408773ddd3c0da58cbfadb4",
+      "activity/activity-projection.json": "da2ba974e784e56d5bec650bf93e495a8af248f9155299c952f981b9091b1d2c",
+      "activity/activity.jsonl": "117b31630821a429c855edcd4090e8501901e60593ae008d9ad415725453b50c",
+      "broker.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "events.jsonl": "832a099fe146241d87b5efb06886fb61e3b9f57757ff940f70e632eb8cda9b12",
+      "execution-broker-id": "5d59cb954bcecfae895c755160fab0872555addfdca4fa91357a31f7622a5b3a",
+      "orchestration/bindings.jsonl": "50d4c87a0eda97401574df53b5fe72dd73ddaa6a6e1c608ed7df85db5560451b",
+      "orchestration/instructions.jsonl": "ad136c0e688db75a008c19c78899a506a5fd94b4c7c0caf727978d9ee081df71",
+      "orchestration/orchestrator-notifications-v1.jsonl": "14e647ed99a57ae0ce39c2fba194f911c8acf550e170c51905b3667b4b708b6e",
+      "orchestration/worker-coordination-v1.jsonl": "5d06eb055a11611c233c7e28b526eed270a527cfaa2acdc1e954e1260acac620",
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sessions/catalog.jsonl": "21d2a5638f76e2e18c6e3c91bebc5ffaf333c1e35cece9e663ed544d9fb240d7",
+      "threads/semantic-transcript.jsonl": "bb29653e86b9e8c44c248b7e410774b2d33fdda48899181de256b7154ff6796a",
+      "ui/fleet-preferences.jsonl": "913707889fde60a00b93668132d9ed4f5284d25610bf96f6d7d393744fc959db"
+    },
+    "modes": {
+      "": 448,
+      "activity": 448,
+      "activity/activity-health.json": 384,
+      "activity/activity-index.sqlite": 384,
+      "activity/activity-projection.json": 384,
+      "activity/activity.jsonl": 384,
+      "broker.lock.sqlite": 384,
+      "events.jsonl": 384,
+      "execution-broker-id": 384,
+      "orchestration": 448,
+      "orchestration/bindings.jsonl": 384,
+      "orchestration/instructions.jsonl": 384,
+      "orchestration/orchestrator-notifications-v1.jsonl": 384,
+      "orchestration/worker-coordination-v1.jsonl": 384,
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": 384,
+      "sessions": 448,
+      "sessions/catalog.jsonl": 384,
+      "threads": 448,
+      "threads/semantic-transcript.jsonl": 384,
+      "ui": 448,
+      "ui/fleet-preferences.jsonl": 384
+    }
+  },
+  "legacy": {
+    "directories": [
+      "activity",
+      "orchestration",
+      "ui"
+    ],
+    "files": {
+      "activity/activity-health.json": "4f5b634ee626f9cbefab47b41aff42d21b67b9f012584204efa975df1e5f7be8",
+      "activity/activity-index.sqlite": "fe2ab9eccbe0f7630c2adf80ca27f328212b76337c1f922847d291c13ac1370d",
+      "activity/activity-projection.json": "4ffe7585eec511e3b44b62a6831c45292dc4d63fde841593430709e66d22f60b",
+      "activity/activity-torn-tail-0-419-533ca4ab6766cce92c580fa38d37b3a95f6ae47f9e5035c9268530a74027873d.bin": "533ca4ab6766cce92c580fa38d37b3a95f6ae47f9e5035c9268530a74027873d",
+      "activity/activity.jsonl": "aff8be1ad34fef659237a77831e72324ff2c995aa09c551ad343c6886891b871",
+      "broker.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "events.jsonl": "21f1588efb32066ba58596050fb6d1e387615752ae79db31979bfcbe7d3a0d29",
+      "execution-broker-id": "b80267c9b38ef3a8ab51ed917ab4ac005cdc2b56b80d9d5c6199c9d0b27f6ab4",
+      "execution-torn-tail-<uuid-4>.txt": "746870ec73c6377be81b352e8cbd0dde6d53b6946fcf761abd03f3b7f939e74a",
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ui/fleet-preferences.jsonl": "21d72473113739539e6702f9f242d77f9b7ffffacf878b21048cdc890837d1e0",
+      "worker-executions.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "modes": {
+      "": 448,
+      "activity": 448,
+      "activity/activity-health.json": 384,
+      "activity/activity-index.sqlite": 384,
+      "activity/activity-projection.json": 384,
+      "activity/activity-torn-tail-0-419-533ca4ab6766cce92c580fa38d37b3a95f6ae47f9e5035c9268530a74027873d.bin": 384,
+      "activity/activity.jsonl": 384,
+      "broker.lock.sqlite": 384,
+      "events.jsonl": 384,
+      "execution-broker-id": 384,
+      "execution-torn-tail-<uuid-4>.txt": 384,
+      "orchestration": 448,
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": 384,
+      "ui": 448,
+      "ui/fleet-preferences.jsonl": 384,
+      "worker-executions.jsonl": 384
+    }
+  },
+  "oversized": {
+    "directories": [
+      "activity",
+      "orchestration",
+      "ui"
+    ],
+    "files": {
+      "activity/activity-health.json": "d45ef1494bf44669916482441caf99abd482b93c7c09ceb4fdf41dc41f522418",
+      "activity/activity-index.sqlite": "a27a7d6b09c5c5dbb5e508c7e602742e39a926d22934dbd2989972fe85f0e22e",
+      "activity/activity-projection.json": "4ffe7585eec511e3b44b62a6831c45292dc4d63fde841593430709e66d22f60b",
+      "activity/activity-segment-1.jsonl": "ba7abf322382f781179c9f89bd29c39de8ae364a1b681ad826baeaaf2c93f064",
+      "activity/activity-segment-232.jsonl": "020da13c4c65be9acb13d871931d873d5c4a0955bf2eee2ae1a951e1af0c5043",
+      "activity/activity-torn-tail-0-1133532-533ca4ab6766cce92c580fa38d37b3a95f6ae47f9e5035c9268530a74027873d.bin": "533ca4ab6766cce92c580fa38d37b3a95f6ae47f9e5035c9268530a74027873d",
+      "broker.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "events.jsonl": "21f1588efb32066ba58596050fb6d1e387615752ae79db31979bfcbe7d3a0d29",
+      "execution-broker-id": "b80267c9b38ef3a8ab51ed917ab4ac005cdc2b56b80d9d5c6199c9d0b27f6ab4",
+      "execution-torn-tail-<uuid-4>.txt": "746870ec73c6377be81b352e8cbd0dde6d53b6946fcf761abd03f3b7f939e74a",
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "ui/fleet-preferences.jsonl": "21d72473113739539e6702f9f242d77f9b7ffffacf878b21048cdc890837d1e0",
+      "worker-executions.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "modes": {
+      "": 448,
+      "activity": 448,
+      "activity/activity-health.json": 384,
+      "activity/activity-index.sqlite": 384,
+      "activity/activity-projection.json": 384,
+      "activity/activity-segment-1.jsonl": 384,
+      "activity/activity-segment-232.jsonl": 384,
+      "activity/activity-torn-tail-0-1133532-533ca4ab6766cce92c580fa38d37b3a95f6ae47f9e5035c9268530a74027873d.bin": 384,
+      "broker.lock.sqlite": 384,
+      "events.jsonl": 384,
+      "execution-broker-id": 384,
+      "execution-torn-tail-<uuid-4>.txt": 384,
+      "orchestration": 448,
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": 384,
+      "ui": 448,
+      "ui/fleet-preferences.jsonl": 384,
+      "worker-executions.jsonl": 384
+    }
+  },
+  "retirement": {
+    "directories": [
+      "activity",
+      "orchestration",
+      "sessions",
+      "threads",
+      "ui"
+    ],
+    "files": {
+      "activity/activity-health.json": "a50f5e0b0988e954b000b87b32d2ddf27cb3acd4f03d506e897deda7301fa5d1",
+      "activity/activity-index.sqlite": "cdeea72cc1fa3a3d586a1398b48eca4930f2131bffddf6740545a6cf491b09bb",
+      "activity/activity-projection.json": "bac57400b6a8f32ceb7d91f1acb7b04183cbf6776dd76f442ee52669e2d0a4a1",
+      "activity/activity-retired.bin": "668f4d256432535a26ba4b72a3f708242056e8b92f9b5547c8fa65c2dff33357",
+      "activity/activity-segment-2.jsonl": "d56f62bee4eee9c08436d8434b907e43b82f2a77411322fc612b3ac92f1f46df",
+      "broker.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "events.jsonl": "714b9843f43439bd5a0236ace089a25a68c3d02a8de7b308f3471f0af4b911db",
+      "execution-broker-id": "28b5b92ff385302f81843e3a243cf269a0903020125d8e7ca043828b0fc1c196",
+      "orchestration/bindings.jsonl": "50d4c87a0eda97401574df53b5fe72dd73ddaa6a6e1c608ed7df85db5560451b",
+      "orchestration/instructions.jsonl": "ad136c0e688db75a008c19c78899a506a5fd94b4c7c0caf727978d9ee081df71",
+      "orchestration/orchestrator-notifications-v1.jsonl": "14e647ed99a57ae0ce39c2fba194f911c8acf550e170c51905b3667b4b708b6e",
+      "orchestration/worker-coordination-v1.jsonl": "9d71f24a5d449f6f54e6d240252c0be59a24eface261ddf14cad7e6870483740",
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sessions/catalog.jsonl": "21d2a5638f76e2e18c6e3c91bebc5ffaf333c1e35cece9e663ed544d9fb240d7",
+      "threads/semantic-transcript.jsonl": "bb29653e86b9e8c44c248b7e410774b2d33fdda48899181de256b7154ff6796a",
+      "ui/fleet-preferences.jsonl": "913707889fde60a00b93668132d9ed4f5284d25610bf96f6d7d393744fc959db"
+    },
+    "modes": {
+      "": 448,
+      "activity": 448,
+      "activity/activity-health.json": 384,
+      "activity/activity-index.sqlite": 384,
+      "activity/activity-projection.json": 384,
+      "activity/activity-retired.bin": 384,
+      "activity/activity-segment-2.jsonl": 384,
+      "broker.lock.sqlite": 384,
+      "events.jsonl": 384,
+      "execution-broker-id": 384,
+      "orchestration": 448,
+      "orchestration/bindings.jsonl": 384,
+      "orchestration/instructions.jsonl": 384,
+      "orchestration/orchestrator-notifications-v1.jsonl": 384,
+      "orchestration/worker-coordination-v1.jsonl": 384,
+      "orchestration/worker-coordination-v1.jsonl.lock.sqlite": 384,
+      "sessions": 448,
+      "sessions/catalog.jsonl": 384,
+      "threads": 448,
+      "threads/semantic-transcript.jsonl": 384,
+      "ui": 448,
+      "ui/fleet-preferences.jsonl": 384
+    }
+  },
+  "pins": {
+    "calls": [
+      {
+        "params": null,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "[\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected object, received null\"\n  }\n]"
+        }
+      },
+      {
+        "params": [],
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "[\n  {\n    \"expected\": \"object\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected object, received array\"\n  }\n]"
+        }
+      },
+      {
+        "params": {},
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"runId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"pinned\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  }\n]"
+        }
+      },
+      {
+        "params": {
+          "runId": 7,
+          "pinned": null
+        },
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"runId\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"pinned\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received null\"\n  }\n]"
+        }
+      },
+      {
+        "params": {
+          "runId": "?",
+          "pinned": "yes",
+          "extra": true,
+          "another": 3
+        },
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"uuid\",\n    \"pattern\": \"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\",\n    \"path\": [\n      \"runId\"\n    ],\n    \"message\": \"Invalid UUID\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"pinned\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received string\"\n  },\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"extra\",\n      \"another\"\n    ],\n    \"path\": [],\n    \"message\": \"Unrecognized keys: \\\"extra\\\", \\\"another\\\"\"\n  }\n]"
+        }
+      },
+      {
+        "params": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": true,
+          "other": 1
+        },
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "[\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"other\"\n    ],\n    \"path\": [],\n    \"message\": \"Unrecognized key: \\\"other\\\"\"\n  }\n]"
+        }
+      },
+      {
+        "params": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": true
+        },
+        "result": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": true
+        },
+        "bytes": "[\"00000000-0000-4000-8000-000000000001\"]"
+      },
+      {
+        "params": {
+          "runId": "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+          "pinned": true
+        },
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"uuid\",\n    \"pattern\": \"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\",\n    \"path\": [\n      \"runId\"\n    ],\n    \"message\": \"Invalid UUID\"\n  }\n]"
+        }
+      },
+      {
+        "params": {
+          "pinned": true,
+          "runId": "00000000-0000-4000-8000-000000000002"
+        },
+        "result": {
+          "runId": "00000000-0000-4000-8000-000000000002",
+          "pinned": true
+        },
+        "bytes": "[\"00000000-0000-4000-8000-000000000001\",\"00000000-0000-4000-8000-000000000002\"]"
+      },
+      {
+        "params": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": true
+        },
+        "result": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": true
+        },
+        "bytes": "[\"00000000-0000-4000-8000-000000000001\",\"00000000-0000-4000-8000-000000000002\"]"
+      },
+      {
+        "params": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": false
+        },
+        "result": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": false
+        },
+        "bytes": "[\"00000000-0000-4000-8000-000000000002\"]"
+      },
+      {
+        "params": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": true
+        },
+        "result": {
+          "runId": "00000000-0000-4000-8000-000000000001",
+          "pinned": true
+        },
+        "bytes": "[\"00000000-0000-4000-8000-000000000002\",\"00000000-0000-4000-8000-000000000001\"]"
+      },
+      {
+        "params": {
+          "runId": "00000000-0000-4000-8000-000000000009",
+          "pinned": false
+        },
+        "result": {
+          "runId": "00000000-0000-4000-8000-000000000009",
+          "pinned": false
+        },
+        "bytes": "[\"00000000-0000-4000-8000-000000000002\",\"00000000-0000-4000-8000-000000000001\"]"
+      }
+    ],
+    "tree": {
+      "directories": [
+        "activity",
+        "ui"
+      ],
+      "files": {
+        "activity/activity-health.json": "142bb0788343e628d09ebd2f7cf1ba24a07fe385d6de45e3fd9b606d32ee8a81",
+        "activity/activity-index.sqlite": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "activity/activity-pins.json": "414cbcb16748d0c4ee14c351b503311e834c6c597d078a0a9a3b32bf058ab4a5",
+        "activity/activity.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "ui/fleet-preferences.jsonl": "21d72473113739539e6702f9f242d77f9b7ffffacf878b21048cdc890837d1e0"
+      },
+      "modes": {
+        "": 448,
+        "activity": 448,
+        "activity/activity-health.json": 384,
+        "activity/activity-index.sqlite": 384,
+        "activity/activity-pins.json": 384,
+        "activity/activity.jsonl": 384,
+        "ui": 448,
+        "ui/fleet-preferences.jsonl": 384
+      }
+    }
+  }
+}

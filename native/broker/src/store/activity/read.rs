@@ -16,32 +16,43 @@ impl AgentActivityStore {
         Ok(
             json!({"degraded":self.dropped>0 || gap || self.uncertain,"dropped":self.dropped,"retained":self.index.count()?,
             "journalBytes":bytes,"indexBytes":self.index.bytes()?,"capBytes":self.cap,
-            "pinned":self.pinned,"uncertain":self.uncertain,"pendingGap":gap}),
+            "pinned":self.pins.len(),"uncertain":self.uncertain,"pendingGap":gap}),
         )
     }
-    fn verify_projection(&self) -> Result<()> {
+    pub(super) fn verify_projection(&self) -> Result<()> {
         self.verify_stamps()?;
         // Even a matching stamp is insufficient to vouch for a mutable
         // prefix. Hash exactly the committed bytes, excluding any crash tail.
         let name = path(&self.directory, number(&self.manifest, "active"));
         if self.stamps.get(&name).is_some_and(Option::is_some) {
             let file = File::open(&name)?;
-            verify(&file, self.active_bytes, &self.active_hash, CHANGED)?;
+            if self.writable {
+                check(file.metadata()?.len() == self.active_bytes, CHANGED)?;
+            }
+            verify(
+                &file,
+                self.active_bytes,
+                &checksum(&self.active_hash),
+                CHANGED,
+            )?;
             check(self.stamps.get(&name) == Some(&version(&name)?), CHANGED)?;
         }
         Ok(())
     }
 
-    fn recover(&mut self) -> Result<()> {
+    pub(super) fn recover(&mut self) -> Result<()> {
         if !self.uncertain {
             return Ok(());
         }
-        let mut next = Self::open_with_cap(&self.directory, self.cap)
+        let mut next = Self::load(&self.directory, self.cap, self.writable)
             .map_err(|_| StoreError::Invalid("ACTIVITY_STORE_UNCERTAIN"))?;
         next.generation = self.generation + 1;
         next.dropped = next.dropped.max(self.dropped);
         if self.manifest["pendingGap"] == true {
             next.manifest["pendingGap"] = true.into();
+        }
+        if self.writable && next.dropped > number(&next.manifest, "dropped") {
+            next.publish(number(&next.manifest, "through"), next.dropped, false, None)?;
         }
         *self = next;
         Ok(())
@@ -84,7 +95,12 @@ impl AgentActivityStore {
                             && stamp.size > self.active_bytes,
                         CHANGED,
                     )?;
-                    verify(&file, self.active_bytes, &self.active_hash, CHANGED)?;
+                    verify(
+                        &file,
+                        self.active_bytes,
+                        &checksum(&self.active_hash),
+                        CHANGED,
+                    )?;
                 }
                 current = Some((loc.segment, file));
             }

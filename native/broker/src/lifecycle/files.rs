@@ -1,46 +1,23 @@
-//! The two lifecycle files needed before the independent store port lands.
-//! Mirror journal-exclusivity.ts, private-files.ts, and journal.ts.
-use crate::BrokerError;
-use crate::paths::AppPaths;
-use rusqlite::{Connection, ErrorCode};
+//! Keep SQLite ownership until the last in-flight write and socket close.
+use crate::{
+    BrokerError,
+    paths::AppPaths,
+    store::{Journal, files},
+};
 use serde_json::{Value, json};
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
-use std::time::Duration;
 use time::{OffsetDateTime, macros::format_description};
 use uuid::Uuid;
 
 pub(super) struct BrokerLock {
-    _connection: Connection,
-}
-
-fn private_directory(path: &Path) -> std::io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    fs::set_permissions(path, Permissions::from_mode(0o700))
+    _connection: parking_lot::Mutex<rusqlite::Connection>,
 }
 
 impl BrokerLock {
     pub(super) fn acquire(paths: &AppPaths) -> Result<Self, BrokerError> {
-        private_directory(&paths.app_state_directory)?;
-        let path = paths.broker_lock_path();
-        // Only SQLite may open/close this inode: closing an unrelated fd can
-        // release the process's POSIX locks. Node uses a zero busy timeout.
-        let connection = Connection::open(&path)?;
-        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-        connection.busy_timeout(Duration::ZERO)?;
-        if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
-            if matches!(
-                error.sqlite_error_code(),
-                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-            ) {
-                return Err(BrokerError::AlreadyRunning);
-            }
-            return Err(error.into());
-        }
+        let connection = files::try_acquire_file_lock(&paths.broker_lock_path())?
+            .ok_or(BrokerError::AlreadyRunning)?;
         Ok(Self {
-            _connection: connection,
+            _connection: parking_lot::Mutex::new(connection),
         })
     }
 }
@@ -49,29 +26,19 @@ pub(super) fn journal(paths: &AppPaths, event_type: &str, data: Value) -> Result
     let occurred_at = OffsetDateTime::now_utc().format(format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
     ))?;
-    let mut line = crate::jsjson::stringify(&json!({
+    Journal::new(&paths.app_state_directory).append(&json!({
         "id":Uuid::new_v4(), "type":event_type, "occurredAt":occurred_at, "data":data
-    }))?
-    .into_bytes();
-    line.push(b'\n');
-    private_directory(&paths.app_state_directory)?;
-    let mut output = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(paths.events_path())?;
-    if output.metadata()?.permissions().mode() & 0o7777 != 0o600 {
-        output.set_permissions(Permissions::from_mode(0o600))?;
-    }
-    // Like Journal.append, one append and close, no fsync for events.jsonl.
-    output.write_all(&line)?;
+    }))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::{
+        fs::{self, Permissions},
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
 
     fn fixture() -> (tempfile::TempDir, AppPaths) {
         let root = tempfile::tempdir().unwrap();
@@ -133,7 +100,7 @@ mod tests {
             0o600
         );
         for line in content.lines().skip(1) {
-            let event: Value = serde_json::from_str(line).unwrap();
+            let event: Value = crate::jsjson::parse(line).unwrap();
             let id = Uuid::parse_str(event["id"].as_str().unwrap()).unwrap();
             assert_eq!(id.get_version_num(), 4);
             let date = event["occurredAt"].as_str().unwrap();
