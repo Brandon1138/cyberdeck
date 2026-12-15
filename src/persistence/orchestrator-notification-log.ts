@@ -59,13 +59,16 @@ function assertVersions(raw: unknown, line: number): void {
 
 /** Like the coordination log, ignore only the final fragment lacking a newline. */
 export async function readNotificationLog(path: string): Promise<{
-  records: NotificationLogRecord[]; completeBytes: number; hasCrashTail: boolean;
+  records: NotificationLogRecord[]; completeBytes: number; committedBytes: number; hasCrashTail: boolean;
 }> {
-  const content = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return "";
+  const content = await readFile(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return Buffer.alloc(0);
     throw error;
   });
-  const complete = content.slice(0, content.lastIndexOf("\n") + 1);
+  // A malformed byte before LF can expand to three bytes when decoded and
+  // re-encoded. Only the original byte offset can authorize a truncate.
+  const committedBytes = content.lastIndexOf(0x0a) + 1;
+  const complete = content.toString("utf8", 0, committedBytes);
   const lines = complete.length === 0 ? [] : complete.slice(0, -1).split("\n");
   const records: NotificationLogRecord[] = [];
   const recordIds = new Set<string>();
@@ -87,5 +90,5 @@ export async function readNotificationLog(path: string): Promise<{
     recordIds.add(record.recordId);
     records.push(record);
   }
-  return { records, completeBytes: Buffer.byteLength(complete), hasCrashTail: complete !== content };
+  return { records, completeBytes: Buffer.byteLength(complete), committedBytes, hasCrashTail: committedBytes < content.length };
 }
