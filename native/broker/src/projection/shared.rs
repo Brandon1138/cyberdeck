@@ -11,7 +11,13 @@ use crate::{
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use time::OffsetDateTime;
 
 pub(crate) struct Shared {
@@ -22,6 +28,23 @@ pub(crate) struct Shared {
     config: Mutex<Option<Arc<Document>>>,
     catalog: Mutex<Option<Arc<Catalog>>>,
     replay: Mutex<Option<Replay>>,
+    generations: [AtomicU64; 3],
+}
+
+/// Phase 2 write seam. A method that durably changed a store calls
+/// [`Shared::invalidate`] after the commit (never before, never instead of the
+/// fsync) so the next read re-projects from disk. Writers never patch cached
+/// projections in place. Derived caches in either method family compare
+/// [`Shared::generation`] with the value they were built at and rebuild on change.
+#[allow(dead_code)] // Phase 2 tracks wire the writers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cache {
+    /// config.json
+    Config = 0,
+    /// sessions catalog (sessions.jsonl and anything folded with it)
+    Catalog = 1,
+    /// worker coordination journal replay (subjects, events, leases, receipts)
+    Replay = 2,
 }
 
 pub(super) struct Catalog {
@@ -65,7 +88,25 @@ impl Shared {
             config: Mutex::default(),
             catalog: Mutex::default(),
             replay: Mutex::default(),
+            generations: Default::default(),
         })
+    }
+
+    #[allow(dead_code)] // Phase 2 tracks wire the writers.
+    /// Drop the cached source snapshot and bump its generation. See [`Cache`].
+    pub(crate) fn invalidate(&self, cache: Cache) {
+        match cache {
+            Cache::Config => *self.config.lock() = None,
+            Cache::Catalog => *self.catalog.lock() = None,
+            Cache::Replay => *self.replay.lock() = None,
+        }
+        self.generations[cache as usize].fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[allow(dead_code)] // Phase 2 tracks wire the derived caches.
+    /// Monotonic counter of committed writes that invalidated `cache`.
+    pub(crate) fn generation(&self, cache: Cache) -> u64 {
+        self.generations[cache as usize].load(Ordering::Acquire)
     }
 
     pub fn config(&self) -> Result<Arc<Document>> {
