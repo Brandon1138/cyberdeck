@@ -76,9 +76,23 @@ impl Startup {
         if let Some(writer) = &mut recorder {
             writer.reconcile(&state);
         }
-        // P2-MERGE(p2-coord): run_startup_migration(root, recoveredSessions,
-        // orchestrators) here. Project each registration after its journal fsync.
         drop(state);
+        // Migration 0001 and liveness (p2-coord) run on the retained original
+        // catalog records before interrupted-process relabeling, in catalog order.
+        // P2-MERGE(p2-fleet): pass the startup-retained records instead.
+        let sessions = crate::store::SessionStore::new(root)
+            .load()
+            .map_err(std::io::Error::other)?;
+        crate::methods::leases::run_startup_migration(root, &sessions)
+            .map_err(|e| std::io::Error::other(e.message))?;
+        if let Some(writer) = &mut recorder {
+            // Project the migration's registrations, now durable, into activity.
+            let mut state = WorkerCoordinationStore::new(root).load()?;
+            state.discard_receipts();
+            writer.reconcile(&state);
+        }
+        crate::methods::leases::run_startup_liveness(root, &sessions)
+            .map_err(|e| std::io::Error::other(e.message))?;
         // P2-MERGE(p2-orch): attach relevance, start orchestrator liveness with
         // registry + coordination + credential custody before attention recovery.
         // P2-MERGE(p2-notify): create attention from inbox, bindings and transcripts.
