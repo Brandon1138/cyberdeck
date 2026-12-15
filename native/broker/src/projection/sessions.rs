@@ -1,19 +1,17 @@
-//! Session and Fleet read models for an immutable copy. No runtime, credential,
+//! Session and Fleet read models over validated generations. No runtime, credential,
 //! repository discovery or journal mutation is needed to serve these queries.
 mod activity;
 mod backfill;
 pub(super) mod coordination;
 mod fleet;
-mod health;
 pub(super) mod history;
-mod local;
 mod pins;
 pub(super) mod registry;
 mod scout;
 
 use super::{
     context::ReadContext,
-    shared::{Shared, iso, now_ms},
+    shared::{Cache, Shared, iso, now_ms},
 };
 use crate::jsjson;
 use crate::store::{FleetDetachStore, FleetPreferenceStore, FleetPreferences, Result, StoreError};
@@ -69,25 +67,42 @@ struct Session {
     truth: Value,
 }
 
-// Keep the immutable registry once per broker. Serialize only access to the
-// mutable segment index, activity reader and Fleet generation, independently.
+// Keep subscription identity and the published Fleet base across rebuilds.
+// An in-flight reader holds its own Arc, never a borrow into a mutable cache.
 pub struct Sessions {
-    ctx: Arc<ReadContext>,
-    catalog: IndexMap<String, Session>,
     pub(crate) shared: Arc<Shared>,
+    current: Mutex<Arc<View>>,
+    preferences: Mutex<FleetPreferenceStore>,
+    fleet: Mutex<Fleet>,
+    pub(crate) fleet_readers: tokio::sync::Semaphore,
+    updates: tokio::sync::watch::Sender<u64>,
+    borrowed: OnceLock<Box<Borrowed>>,
+}
+
+// The original session.launchRecord adapter returns &Value tied to Sessions.
+// Intern only versions actually lent through that API, never a whole catalog.
+// P2-MERGE(p2-fleet): use record_arc in Model::session and remove this bridge
+// once that adapter can return Arc<Value> instead of a registry-long borrow.
+struct Borrowed {
+    digest: [u8; 32],
+    record: Arc<Value>,
+    children: [OnceLock<Box<Borrowed>>; 2],
+}
+
+struct View {
+    generation: [u64; 2],
+    ctx: Arc<ReadContext>,
+    shared: Arc<Shared>,
+    catalog: IndexMap<String, Session>,
     owners: Vec<Value>,
     legacy: Arc<Vec<Value>>,
     resident: Value,
-    preferences: Mutex<FleetPreferenceStore>,
-    coordination: Mutex<Option<Arc<Coordination>>>,
-    fleet: Mutex<Fleet>,
-    pub(crate) fleet_readers: tokio::sync::Semaphore,
-    activity: Mutex<Option<Activity>>,
+    coordination: Mutex<Option<(u64, Arc<Coordination>)>>,
+    activity: Mutex<Option<(u64, Activity)>>,
     execution: OnceLock<Value>,
     telemetry: Value,
     config: Arc<jsjson::Document>,
     started_at: String,
-    updates: tokio::sync::watch::Sender<u64>,
 }
 
 impl Sessions {
@@ -96,56 +111,23 @@ impl Sessions {
     }
 
     pub(crate) fn from_shared(shared: Arc<Shared>) -> Result<Self> {
-        let ctx = shared.ctx.clone();
-        let root = &ctx.state_dir;
-        let config = shared.config()?;
-        let started_at = iso(shared.started);
-        let mut threads = shared.transcript.lock();
-        threads.init()?;
-        let source = shared.catalog()?;
-        let mut bindings = shared.bindings.lock();
-        let resident = bindings.resident_state().unwrap_or_default();
-        let mut records = source.records.clone();
-        let expired = &source.expired;
-        if !expired.is_empty()
-            && let Ok(mut protected) = bindings.retention_pins()
-            && pins::extend(root, &resident, &mut protected).is_ok()
-        {
-            records.retain(|row| {
-                !expired.contains(text(&row["id"])) || protected.contains(text(&row["id"]))
-            });
-        }
-        let owners = bindings.list()?;
-        drop(bindings);
-        let mut catalog = IndexMap::with_capacity(records.len());
-        for mut record in records {
-            let id = text(&record["id"]).to_owned();
-            let ledger = jsjson::Document(threads.read_completion_ledger(&id)?);
-            let scout_completed = record["profile"] == "scout"
-                && scout::recover(root, Arc::make_mut(&mut record), &started_at);
-            let truth = registry::truth(&record, &ledger, scout_completed);
-            catalog.insert(id, Session { record, truth });
-        }
-        drop(threads);
-        let legacy = source.legacy(|id| catalog.contains_key(id));
         Ok(Self {
-            updates: tokio::sync::watch::channel(0).0,
-            preferences: Mutex::new(FleetPreferenceStore::new(root)),
-            telemetry: health::telemetry(root, &config["sentry"]),
-            config,
-            execution: OnceLock::new(),
-            coordination: Mutex::default(),
-            activity: Mutex::default(),
+            current: Mutex::new(View::load(&shared)?),
+            preferences: Mutex::new(FleetPreferenceStore::new(&shared.ctx.state_dir)),
             fleet: Mutex::default(),
             fleet_readers: tokio::sync::Semaphore::new(64),
-            catalog,
+            updates: tokio::sync::watch::channel(0).0,
+            borrowed: OnceLock::new(),
             shared,
-            owners,
-            legacy,
-            resident,
-            ctx,
-            started_at,
         })
+    }
+
+    fn view(&self) -> Result<Arc<View>> {
+        let mut current = self.current.lock();
+        if current.generation != self.shared.generations().catalog {
+            *current = View::load(&self.shared)?;
+        }
+        Ok(current.clone())
     }
 
     pub(crate) fn updates(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -163,25 +145,35 @@ impl Sessions {
     }
 
     pub fn active_workers(&self) -> u64 {
-        self.catalog
-            .values()
-            .filter(|s| {
-                s.record["executionState"] == "active" && s.record["kind"] != "orchestrator"
-            })
-            .count() as u64
+        self.view().map_or(0, |v| v.active_workers())
     }
 
     pub fn list(&self) -> Value {
-        Value::Array(
-            self.catalog
-                .values()
-                .map(|s| s.record.as_ref().clone())
-                .collect(),
-        )
+        self.view().map_or_else(|_| json!([]), |v| v.list())
+    }
+
+    pub fn record_arc(&self, id: &str) -> Result<Option<Arc<Value>>> {
+        Ok(self.view()?.catalog.get(id).map(|s| s.record.clone()))
     }
 
     pub fn record(&self, id: &str) -> Option<&Value> {
-        self.catalog.get(id).map(|s| s.record.as_ref())
+        use sha2::{Digest, Sha256};
+        let record = self.record_arc(id).ok()??;
+        let digest = Sha256::digest(jsjson::stringify(&record).ok()?).into();
+        let mut slot = &self.borrowed;
+        loop {
+            let item = slot.get_or_init(|| {
+                Box::new(Borrowed {
+                    digest,
+                    record: record.clone(),
+                    children: Default::default(),
+                })
+            });
+            if item.digest == digest && item.record == record {
+                return Some(&item.record);
+            }
+            slot = &item.children[usize::from(digest > item.digest)];
+        }
     }
 
     pub fn thread_page(&self, id: Option<&str>, after: u64, limit: usize) -> Result<Value> {
@@ -197,6 +189,81 @@ impl Sessions {
     }
 
     pub fn reattach(&self, identity: &str) -> Result<Option<Value>> {
+        self.view()?.reattach(identity)
+    }
+
+    pub fn worker_coordination(&self) -> Result<Value> {
+        Ok(Value::Array(self.view()?.custody()?.views(now_ms())))
+    }
+
+    pub fn ownership(&self) -> Value {
+        self.view().map_or_else(|_| json!([]), |v| v.ownership())
+    }
+
+    pub fn fleet_snapshot(
+        &self,
+        version: Option<&str>,
+        retained: &mut Option<String>,
+    ) -> Result<Value> {
+        let mut fleet = self.fleet.lock();
+        let view = self.view()?;
+        let projects = self.preferences(|p| json!(p.list_projects()))?;
+        fleet.read(&view, projects, version, retained)
+    }
+
+    pub fn local_snapshot(&self, cursor: u64) -> Result<Value> {
+        self.view()?.local_snapshot(cursor)
+    }
+
+    pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
+        let view = self.view()?;
+        let mut cache = view.activity.lock();
+        let generation = self.shared.generation(Cache::Replay);
+        if cache.as_ref().is_none_or(|(g, _)| *g != generation) {
+            *cache = None;
+            let reader = self.shared.with_replay(|history| {
+                coordination::migrate(&view, &mut history.state)?;
+                Activity::open(&view, history)
+            })?;
+            *cache = Some((generation, reader));
+        }
+        cache.as_mut().expect("initialized above").1.read(query)
+    }
+
+    pub fn execution_health(&self) -> Result<Value> {
+        self.view()?.execution_health()
+    }
+
+    pub fn telemetry_health(&self) -> Value {
+        self.view()
+            .map_or_else(|_| json!({"degraded":true}), |v| v.telemetry.clone())
+    }
+}
+
+impl View {
+    fn active_workers(&self) -> u64 {
+        self.catalog
+            .values()
+            .filter(|s| {
+                s.record["executionState"] == "active" && s.record["kind"] != "orchestrator"
+            })
+            .count() as u64
+    }
+
+    fn list(&self) -> Value {
+        Value::Array(
+            self.catalog
+                .values()
+                .map(|s| s.record.as_ref().clone())
+                .collect(),
+        )
+    }
+
+    fn record(&self, id: &str) -> Option<&Value> {
+        self.catalog.get(id).map(|s| s.record.as_ref())
+    }
+
+    fn reattach(&self, identity: &str) -> Result<Option<Value>> {
         let store = FleetDetachStore::new(&self.ctx.state_dir);
         let Some(id) = store.latest_session_id(identity)? else {
             return Ok(Some(json!({"status":"none"})));
@@ -219,60 +286,107 @@ impl Sessions {
 
     fn custody(&self) -> Result<Arc<Coordination>> {
         let mut cached = self.coordination.lock();
-        if let Some(value) = &*cached {
+        let generation = self.shared.generation(Cache::Replay);
+        if let Some((g, value)) = &*cached
+            && *g == generation
+        {
             return Ok(value.clone());
         }
         // load() would acquire a SQLite lock and repair permissions in the copy.
         let value = Arc::new(
             self.shared
-                .fleet(|history| Coordination::new(self, history))?,
+                .with_replay(|history| Coordination::new(self, history))?,
         );
-        *cached = Some(value.clone());
+        *cached = Some((generation, value.clone()));
         Ok(value)
     }
 
-    pub fn worker_coordination(&self) -> Result<Value> {
-        Ok(Value::Array(self.custody()?.views(now_ms())))
-    }
-
-    pub fn ownership(&self) -> Value {
+    fn ownership(&self) -> Value {
         Value::Array(self.owners.iter().map(coordination::owner).collect())
     }
+}
 
-    pub fn fleet_snapshot(
-        &self,
-        version: Option<&str>,
-        retained: &mut Option<String>,
-    ) -> Result<Value> {
-        self.fleet.lock().read(self, version, retained)
-    }
-
-    pub fn local_snapshot(&self, cursor: u64) -> Result<Value> {
-        local::snapshot(self, cursor)
-    }
-
-    pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
-        let mut cache = self.activity.lock();
-        if cache.is_none() {
-            self.custody()?;
-            *cache = Some(
-                self.shared
-                    .activity(|history| Activity::open(self, history))?,
-            );
+// Both helpers operate on a single recovered catalog, even across a write.
+#[path = "sessions"]
+mod view {
+    use super::View as Sessions;
+    use super::*;
+    mod health;
+    mod local;
+    impl View {
+        pub(super) fn load(shared: &Arc<Shared>) -> Result<Arc<Self>> {
+            for _ in 0..3 {
+                let generation = shared.generations().catalog;
+                let result = Self::build(shared.clone(), generation);
+                if generation == shared.generations().catalog {
+                    return result.map(Arc::new);
+                }
+            }
+            Err(StoreError::Changed("Session catalog changed"))
         }
-        cache.as_mut().expect("initialized above").read(query)
-    }
-
-    pub fn execution_health(&self) -> Result<Value> {
-        if let Some(value) = self.execution.get() {
-            return Ok(value.clone());
+        fn build(shared: Arc<Shared>, generation: [u64; 2]) -> Result<Self> {
+            let ctx = shared.ctx.clone();
+            let root = &ctx.state_dir;
+            let config = shared.config()?;
+            let started_at = iso(shared.started);
+            let source = shared.catalog()?;
+            let mut bindings = shared.bindings.lock();
+            let resident = bindings.resident_state().unwrap_or_default();
+            let mut records = source.records.clone();
+            let expired = &source.expired;
+            if !expired.is_empty()
+                && let Ok(mut protected) = bindings.retention_pins()
+                && pins::extend(root, &resident, &mut protected).is_ok()
+            {
+                records.retain(|row| {
+                    !expired.contains(text(&row["id"])) || protected.contains(text(&row["id"]))
+                });
+            }
+            let owners = bindings.list()?;
+            drop(bindings);
+            // Do not nest the binding and transcript locks. Binding and
+            // retention writers can invalidate catalog state after commit.
+            let mut threads = shared.transcript.lock();
+            threads.init()?;
+            let mut catalog = IndexMap::with_capacity(records.len());
+            for mut record in records {
+                let id = text(&record["id"]).to_owned();
+                let ledger = jsjson::Document(threads.read_completion_ledger(&id)?);
+                let scout_completed = record["profile"] == "scout"
+                    && scout::recover(root, Arc::make_mut(&mut record), &started_at);
+                let truth = registry::truth(&record, &ledger, scout_completed);
+                catalog.insert(id, Session { record, truth });
+            }
+            drop(threads);
+            let legacy = source.legacy(|id| catalog.contains_key(id));
+            Ok(Self {
+                generation,
+                telemetry: health::telemetry(root, &config["sentry"]),
+                config,
+                execution: OnceLock::new(),
+                coordination: Mutex::default(),
+                activity: Mutex::default(),
+                catalog,
+                shared,
+                owners,
+                legacy,
+                resident,
+                ctx,
+                started_at,
+            })
         }
-        let value = health::execution(self)?;
-        let _ = self.execution.set(value.clone());
-        Ok(value)
-    }
 
-    pub fn telemetry_health(&self) -> Value {
-        self.telemetry.clone()
+        pub(super) fn local_snapshot(&self, cursor: u64) -> Result<Value> {
+            local::snapshot(self, cursor)
+        }
+
+        pub(super) fn execution_health(&self) -> Result<Value> {
+            if let Some(value) = self.execution.get() {
+                return Ok(value.clone());
+            }
+            let value = health::execution(self)?;
+            let _ = self.execution.set(value.clone());
+            Ok(value)
+        }
     }
 }

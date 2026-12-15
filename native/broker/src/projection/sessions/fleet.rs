@@ -1,4 +1,4 @@
-use super::{Result, Sessions, now_ms, number, rows, text};
+use super::{Result, View as Sessions, now_ms, number, rows, text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -12,6 +12,7 @@ struct Published {
 }
 
 pub(super) struct Fleet {
+    generation: Option<crate::projection::shared::Generation>,
     epoch: Uuid,
     revision: u64,
     current: Option<Published>,
@@ -22,6 +23,7 @@ pub(super) struct Fleet {
 impl Default for Fleet {
     fn default() -> Self {
         Self {
+            generation: None,
             epoch: Uuid::new_v4(),
             revision: 0,
             current: None,
@@ -35,22 +37,30 @@ impl Fleet {
     pub fn read(
         &mut self,
         model: &Sessions,
+        projects: Value,
         base: Option<&str>,
         retained: &mut Option<String>,
     ) -> Result<Value> {
         let matched = base.is_some() && base == retained.as_deref();
-        let projects = model.preferences(|p| json!(p.list_projects()))?;
+        let generation = crate::projection::shared::Generation {
+            catalog: model.generation,
+            replay: model
+                .shared
+                .generation(crate::projection::shared::Cache::Replay),
+        };
         let custody = model.custody()?;
         let now = now_ms();
-        let validate = !matched || now >= self.validate_at;
+        let validate = self.generation != Some(generation) || !matched || now >= self.validate_at;
         let renew = validate && self.lease_deadline.is_some_and(|t| now >= t);
-        if self.current.is_none()
+        if self.generation != Some(generation)
+            || self.current.is_none()
             || renew
             || self
                 .current
                 .as_ref()
                 .is_some_and(|c| c.snapshot["projects"] != projects)
         {
+            self.generation = Some(generation);
             let views = custody.views(now);
             self.lease_deadline = custody.next_deadline(now);
             let snapshot = snapshot(model, views, projects);
@@ -88,8 +98,7 @@ impl Fleet {
     }
 }
 
-// Membership and order are immutable in a copied registry. Only projected
-// lease health and project preferences can change between generations.
+// Fall back to a full snapshot when membership or order changes.
 fn delta(old: &Published, version: &str, snapshot: &Value) -> Option<Value> {
     let before = rows(&old.snapshot["threads"]);
     let after = rows(&snapshot["threads"]);
