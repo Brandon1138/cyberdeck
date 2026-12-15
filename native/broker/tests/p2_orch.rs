@@ -61,8 +61,8 @@ fn tree(root: &Path, dir: &Path, rows: &mut Vec<Value>) {
 
 struct Unavailable;
 impl Runtime for Unavailable {
-    fn session(&self, _: &str) -> Option<&Value> {
-        None
+    fn session(&self, _: &str) -> Result<Option<Arc<Value>>, RpcError> {
+        Ok(None)
     }
 }
 
@@ -135,12 +135,14 @@ impl Runtime for Registry<'_> {
             self.serial.fetch_add(1, Ordering::SeqCst) + 1
         )
     }
-    fn session(&self, id: &str) -> Option<&Value> {
-        self.case["sessions"]
+    fn session(&self, id: &str) -> Result<Option<Arc<Value>>, RpcError> {
+        Ok(self.case["sessions"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r["id"] == id)
+            .cloned()
+            .map(Arc::new))
     }
     fn prepare(&self, request: &Value) -> MethodResult {
         assert_ne!(

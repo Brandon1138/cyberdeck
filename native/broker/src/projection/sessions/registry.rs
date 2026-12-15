@@ -205,19 +205,24 @@ impl super::Sessions {
 use super::Sessions;
 use crate::projection::shared::{Cache, Shared, iso};
 use crate::store::{SessionStore, ThreadTranscriptStore};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
+
+fn active_worker(r: &Value) -> bool {
+    r["executionState"] == "active" && r["kind"] != "orchestrator"
+}
 
 impl Shared {
     // Writable registries own runtime objects independently of normalized
     // persistence. Derived views get immutable snapshots of these records.
     pub(in crate::projection) fn catalog_records(
         &self,
+        config: &Value,
     ) -> Result<(Vec<Arc<Value>>, HashSet<String>)> {
         if let Some(runtime) = self.runtime.get() {
             return Ok((runtime.lock().values().cloned().collect(), HashSet::new()));
         }
         let records = SessionStore::new(&self.ctx.state_dir).load()?;
-        let expired = expired(&records, &self.config()?["threadRetention"], self.started)?;
+        let expired = expired(&records, &config["threadRetention"], self.started)?;
         Ok((records.into_iter().map(Arc::new).collect(), expired))
     }
 
@@ -229,6 +234,12 @@ impl Shared {
             ))
             .is_ok()
         {
+            let rows = self.runtime.get().expect("installed above").lock();
+            self.active_workers.store(
+                rows.values().filter(|r| active_worker(r)).count() as u64,
+                Ordering::Release,
+            );
+            drop(rows);
             *self.transcript.lock() = ThreadTranscriptStore::writable(&self.ctx.state_dir);
             self.invalidate(Cache::Catalog);
         }
@@ -236,11 +247,23 @@ impl Shared {
 
     pub(crate) fn committed_record(&self, id: &str, record: Option<&Value>) {
         let runtime = self.runtime.get().expect("writable session registry");
-        if let Some(row) = record {
-            runtime.lock().insert(id.to_owned(), Arc::new(row.clone()));
-        } else {
-            runtime.lock().shift_remove(id);
+        let mut rows = runtime.lock();
+        let prior = match record {
+            Some(row) => rows.insert(id.to_owned(), Arc::new(row.clone())),
+            None => rows.shift_remove(id),
+        };
+        // Status runs inline on the reactor. Publish capacity alongside the
+        // runtime row, without taking any projection lock on the read side.
+        let was_active = prior.as_deref().is_some_and(active_worker);
+        let active = record.is_some_and(active_worker);
+        if was_active != active {
+            if active {
+                self.active_workers.fetch_add(1, Ordering::Release);
+            } else {
+                self.active_workers.fetch_sub(1, Ordering::Release);
+            }
         }
+        drop(rows);
         self.invalidate(Cache::Catalog);
     }
 }

@@ -225,7 +225,7 @@ fn retention_respects_resident_and_packet_sources_and_fails_closed() {
             state_dir: root.to_owned(),
         }))
         .unwrap();
-        let recovered = registry.list();
+        let recovered = registry.list().unwrap();
         let ids = recovered
             .as_array()
             .unwrap()

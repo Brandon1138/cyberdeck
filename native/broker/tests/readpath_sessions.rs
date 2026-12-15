@@ -404,7 +404,7 @@ fn telemetry_refuses_unusable_sink_and_truncated_budget_without_exporting() {
     ] {
         let config = json!({"sentry":{"enabled":true,"dsn":url,"dailyEnvelopeCap":32}});
         write(&dir, "config.json", jsjson::stringify(&config).unwrap());
-        assert_eq!(open(&dir).telemetry_health(), degraded);
+        assert_eq!(open(&dir).telemetry_health().unwrap(), degraded);
     }
     write(
         &dir,
@@ -416,7 +416,7 @@ fn telemetry_refuses_unusable_sink_and_truncated_budget_without_exporting() {
         "activity/telemetry-budget.json",
         "{\"day\":\"2026-12-15\",\"used\":0,\"seen\":[]}\n\"truncated\"",
     );
-    assert_eq!(open(&dir).telemetry_health(), degraded);
+    assert_eq!(open(&dir).telemetry_health().unwrap(), degraded);
 }
 
 #[test]
@@ -441,7 +441,10 @@ fn scout_terminal_recovery_uses_the_copied_card_and_ignores_external_links() {
     write(&external, "card.md", content);
     fs::remove_file(dir.path().join(&path)).unwrap();
     std::os::unix::fs::symlink(external.path().join("card.md"), dir.path().join(&path)).unwrap();
-    assert_eq!(open(&dir).list()[0]["scout"]["reportState"], "missing");
+    assert_eq!(
+        open(&dir).list().unwrap()[0]["scout"]["reportState"],
+        "missing"
+    );
 }
 
 #[test]

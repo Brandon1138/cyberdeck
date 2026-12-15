@@ -159,7 +159,7 @@ fn compare(a: &Value, b: &Value) -> Ordering {
 }
 
 fn reorder(model: &Model, store: &mut SessionStore, record: &Value, up: bool) -> MethodResult {
-    let Value::Array(mut group) = model.sessions.list() else {
+    let Value::Array(mut group) = model.sessions.list().map_err(store_error)? else {
         unreachable!()
     };
     group.retain(|r| r["cwd"] == record["cwd"] && r.get("kind") == record.get("kind"));

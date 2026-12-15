@@ -11,7 +11,7 @@ mod scout;
 
 use super::{
     context::ReadContext,
-    shared::{Cache, Shared, iso, now_ms},
+    shared::{Cache, Generation, Shared, iso, now_ms},
 };
 use crate::jsjson;
 use crate::store::{FleetDetachStore, FleetPreferenceStore, FleetPreferences, Result, StoreError};
@@ -74,19 +74,9 @@ pub struct Sessions {
     current: Mutex<Arc<View>>,
     preferences: Mutex<FleetPreferenceStore>,
     fleet: Mutex<Fleet>,
+    activity: Mutex<Option<(Generation, Activity)>>,
     pub(crate) fleet_readers: tokio::sync::Semaphore,
     updates: tokio::sync::watch::Sender<u64>,
-    borrowed: OnceLock<Box<Borrowed>>,
-}
-
-// The original session.launchRecord adapter returns &Value tied to Sessions.
-// Intern only versions actually lent through that API, never a whole catalog.
-// P2-MERGE(p2-fleet): use record_arc in Model::session and remove this bridge
-// once that adapter can return Arc<Value> instead of a registry-long borrow.
-struct Borrowed {
-    digest: [u8; 32],
-    record: Arc<Value>,
-    children: [OnceLock<Box<Borrowed>>; 2],
 }
 
 struct View {
@@ -98,7 +88,6 @@ struct View {
     legacy: Arc<Vec<Value>>,
     resident: Value,
     coordination: Mutex<Option<(u64, Arc<Coordination>)>>,
-    activity: Mutex<Option<(u64, Activity)>>,
     execution: OnceLock<Value>,
     telemetry: Value,
     config: Arc<jsjson::Document>,
@@ -115,9 +104,9 @@ impl Sessions {
             current: Mutex::new(View::load(&shared)?),
             preferences: Mutex::new(FleetPreferenceStore::new(&shared.ctx.state_dir)),
             fleet: Mutex::default(),
+            activity: Mutex::default(),
             fleet_readers: tokio::sync::Semaphore::new(64),
             updates: tokio::sync::watch::channel(0).0,
-            borrowed: OnceLock::new(),
             shared,
         })
     }
@@ -145,47 +134,25 @@ impl Sessions {
     }
 
     pub fn active_workers(&self) -> u64 {
-        self.view().map_or(0, |v| v.active_workers())
+        // Shadow recovery interrupts all previously active processes.
+        self.shared
+            .active_workers
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn list(&self) -> Value {
-        self.view().map_or_else(|_| json!([]), |v| v.list())
+    pub fn list(&self) -> Result<Value> {
+        Ok(self.view()?.list())
     }
 
     pub fn record_arc(&self, id: &str) -> Result<Option<Arc<Value>>> {
         Ok(self.view()?.catalog.get(id).map(|s| s.record.clone()))
     }
 
-    pub fn record(&self, id: &str) -> Option<&Value> {
-        self.borrow_record(self.record_arc(id).ok()??)
-    }
-
     /// Admission and reset already hold the binding lock. Loading the
     /// ownership view here would recursively lock it after a grant change.
-    /// The recovered catalog supplies the lifecycle fields directly.
-    pub(crate) fn binding_record(&self, id: &str) -> Option<&Value> {
-        let source = self.shared.catalog().ok()?;
-        let record = source.records.iter().find(|r| r["id"] == id)?;
-        self.borrow_record(record.clone())
-    }
-
-    fn borrow_record(&self, record: Arc<Value>) -> Option<&Value> {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(jsjson::stringify(&record).ok()?).into();
-        let mut slot = &self.borrowed;
-        loop {
-            let item = slot.get_or_init(|| {
-                Box::new(Borrowed {
-                    digest,
-                    record: record.clone(),
-                    children: Default::default(),
-                })
-            });
-            if item.digest == digest && item.record == record {
-                return Some(&item.record);
-            }
-            slot = &item.children[usize::from(digest > item.digest)];
-        }
+    pub(crate) fn binding_record(&self, id: &str) -> Result<Option<Arc<Value>>> {
+        let source = self.shared.catalog()?;
+        Ok(source.records.iter().find(|r| r["id"] == id).cloned())
     }
 
     pub fn thread_page(&self, id: Option<&str>, after: u64, limit: usize) -> Result<Value> {
@@ -208,8 +175,8 @@ impl Sessions {
         Ok(Value::Array(self.view()?.custody()?.views(now_ms())))
     }
 
-    pub fn ownership(&self) -> Value {
-        self.view().map_or_else(|_| json!([]), |v| v.ownership())
+    pub fn ownership(&self) -> Result<Value> {
+        Ok(self.view()?.ownership())
     }
 
     pub fn fleet_snapshot(
@@ -220,7 +187,7 @@ impl Sessions {
         let mut fleet = self.fleet.lock();
         let view = self.view()?;
         let projects = self.preferences(|p| json!(p.list_projects()))?;
-        fleet.read(&view, projects, version, retained)
+        fleet.read(&view, projects, version, retained, now_ms)
     }
 
     pub fn local_snapshot(&self, cursor: u64) -> Result<Value> {
@@ -228,14 +195,19 @@ impl Sessions {
     }
 
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
+        let mut cache = self.activity.lock();
         let view = self.view()?;
-        let mut cache = view.activity.lock();
-        let generation = self.shared.generation(Cache::Replay);
+        let mut generation = Generation {
+            catalog: view.generation,
+            replay: self.shared.generation(Cache::Replay),
+        };
         if cache.as_ref().is_none_or(|(g, _)| *g != generation) {
-            *cache = None;
-            let reader = self.shared.with_replay(|history| {
+            // Keep the last published cursor map even if this refresh fails.
+            let prior = cache.as_ref().map(|(_, activity)| activity);
+            let reader = self.shared.with_replay(|history, replay| {
+                generation.replay = replay;
                 coordination::migrate(&view, &mut history.state)?;
-                Activity::open(&view, history)
+                Activity::open(&view, history, prior)
             })?;
             *cache = Some((generation, reader));
         }
@@ -246,22 +218,12 @@ impl Sessions {
         self.view()?.execution_health()
     }
 
-    pub fn telemetry_health(&self) -> Value {
-        self.view()
-            .map_or_else(|_| json!({"degraded":true}), |v| v.telemetry.clone())
+    pub fn telemetry_health(&self) -> Result<Value> {
+        Ok(self.view()?.telemetry.clone())
     }
 }
 
 impl View {
-    fn active_workers(&self) -> u64 {
-        self.catalog
-            .values()
-            .filter(|s| {
-                s.record["executionState"] == "active" && s.record["kind"] != "orchestrator"
-            })
-            .count() as u64
-    }
-
     fn list(&self) -> Value {
         Value::Array(
             self.catalog
@@ -305,10 +267,9 @@ impl View {
             return Ok(value.clone());
         }
         // load() would acquire a SQLite lock and repair permissions in the copy.
-        let value = Arc::new(
-            self.shared
-                .with_replay(|history| Coordination::new(self, history))?,
-        );
+        let (generation, value) = self.shared.with_replay(|history, generation| {
+            Ok((generation, Arc::new(Coordination::new(self, history)?)))
+        })?;
         *cached = Some((generation, value.clone()));
         Ok(value)
     }
@@ -327,22 +288,12 @@ mod view {
     mod local;
     impl View {
         pub(super) fn load(shared: &Arc<Shared>) -> Result<Arc<Self>> {
-            for _ in 0..3 {
-                let generation = shared.generations().catalog;
-                let result = Self::build(shared.clone(), generation);
-                if generation == shared.generations().catalog {
-                    return result.map(Arc::new);
-                }
-            }
-            Err(StoreError::Changed("Session catalog changed"))
-        }
-        fn build(shared: Arc<Shared>, generation: [u64; 2]) -> Result<Self> {
             let ctx = shared.ctx.clone();
             let root = &ctx.state_dir;
-            let config = shared.config()?;
             let started_at = iso(shared.started);
-            let source = shared.catalog()?;
             let mut bindings = shared.bindings.lock();
+            let source = shared.catalog()?;
+            let config = source.config.clone();
             let resident = bindings.resident_state().unwrap_or_default();
             let mut records = source.records.clone();
             let expired = &source.expired;
@@ -371,21 +322,20 @@ mod view {
             }
             drop(threads);
             let legacy = source.legacy(|id| catalog.contains_key(id));
-            Ok(Self {
-                generation,
+            Ok(Arc::new(Self {
+                generation: source.generation,
                 telemetry: health::telemetry(root, &config["sentry"]),
                 config,
                 execution: OnceLock::new(),
                 coordination: Mutex::default(),
-                activity: Mutex::default(),
                 catalog,
-                shared,
+                shared: shared.clone(),
                 owners,
                 legacy,
                 resident,
                 ctx,
                 started_at,
-            })
+            }))
         }
 
         pub(super) fn local_snapshot(&self, cursor: u64) -> Result<Value> {

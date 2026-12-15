@@ -263,7 +263,7 @@ routes! {
 }
 
 fn list(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
-    Ok(model.sessions.list())
+    model.sessions.list().map_err(store_error)
 }
 fn snapshot<RawValue: RequestParams + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
     let p = Schema::Snapshot.parse(params)?;
@@ -361,7 +361,7 @@ fn visit(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
         .map_err(store_error)
 }
 fn ownership(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
-    Ok(model.sessions.ownership())
+    model.sessions.ownership().map_err(store_error)
 }
 fn coordination(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model.sessions.worker_coordination().map_err(store_error)
@@ -436,5 +436,5 @@ fn execution_health(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodR
     model.sessions.execution_health().map_err(store_error)
 }
 fn telemetry_health(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
-    Ok(model.sessions.telemetry_health())
+    model.sessions.telemetry_health().map_err(store_error)
 }
