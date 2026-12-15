@@ -130,10 +130,6 @@ impl Sessions {
         Ok(current.clone())
     }
 
-    pub(crate) fn ensure_current(&self) -> Result<()> {
-        self.view().map(drop)
-    }
-
     pub(crate) fn updates(&self) -> tokio::sync::watch::Receiver<u64> {
         self.updates.subscribe()
     }
@@ -369,7 +365,7 @@ mod view {
                 let id = text(&record["id"]).to_owned();
                 let ledger = jsjson::Document(threads.read_completion_ledger(&id)?);
                 let scout_completed = record["profile"] == "scout"
-                    && scout::recover(root, Arc::make_mut(&mut record), &started_at);
+                    && scout::recover_report(root, Arc::make_mut(&mut record), &started_at).0;
                 let truth = registry::truth(&record, &ledger, scout_completed);
                 catalog.insert(id, Session { record, truth });
             }

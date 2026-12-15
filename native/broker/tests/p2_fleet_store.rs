@@ -314,6 +314,15 @@ fn delete_refuses_unfinished_and_protected_threads_before_side_effects() {
     let dir = t.path().join("orchestration/strigoi");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("evidence-safety.json.initialized"), "1\n").unwrap();
+    // Loss of an initialized safety file is a storage error, distinct from
+    // a verified reference. Both must prevent deletion before activity checks.
+    let missing = delete();
+    assert_eq!(missing.code, "INTERNAL_ERROR");
+    assert_eq!(missing.message, "STRIGOI_EVIDENCE_SAFETY_MISSING");
+    fs::remove_file(dir.join("evidence-safety.json.initialized")).unwrap();
+    cyberdeck_broker::store::strigoi::StrigoiStore::new(t.path())
+        .retain(&[ONE.into()])
+        .unwrap();
     assert_eq!(delete().code, "STRIGOI_EVIDENCE_REFERENCED");
     assert_eq!(s.load().unwrap(), [r]);
     assert!(!t.path().join("events.jsonl").exists());
@@ -359,4 +368,45 @@ fn held_safety_state_prevents_startup_cleanup_even_without_a_supplied_hold() {
     assert_eq!(records, [r]);
     assert_eq!(store.load().unwrap(), records);
     assert!(!dir.path().join("threads").exists());
+}
+
+#[test]
+fn non_bmp_launch_bound_on_write_compaction_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(dir.path());
+    let mut row = record();
+    row["launchRecord"]["args"] = json!(["🦀".repeat(4096)]);
+    store.put(&row).unwrap();
+    store.compact(std::slice::from_ref(&row)).unwrap();
+    assert_eq!(SessionStore::new(dir.path()).load().unwrap(), [row.clone()]);
+    row["launchRecord"]["args"] = json!(["🦀".repeat(4097)]);
+    assert!(store.put(&row).is_err());
+    assert!(store.compact(&[row]).is_err());
+}
+
+#[test]
+fn conflicting_ledger_is_quarantined_only_by_a_writer() {
+    use cyberdeck_broker::store::ThreadTranscriptStore;
+    let dir = tempfile::tempdir().unwrap();
+    let ledgers = dir.path().join("threads/turn-ledgers");
+    fs::create_dir_all(&ledgers).unwrap();
+    let path = ledgers.join(format!("{ONE}.json"));
+    let body=jsjson::stringify(&json!({"sessionId":TWO,"turns":[],"instructionTargets":[],"completedTurns":0,"canonicalTurns":0})).unwrap();
+    fs::write(&path, &body).unwrap();
+    ThreadTranscriptStore::new(dir.path())
+        .read_completion_ledger(ONE)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), body);
+    ThreadTranscriptStore::writable(dir.path())
+        .read_completion_ledger(ONE)
+        .unwrap();
+    assert!(!path.exists());
+    let moved = fs::read_dir(ledgers)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(moved.to_str().unwrap().contains(".worker-ledger-conflict-"));
+    assert_eq!(fs::read_to_string(moved).unwrap(), body);
 }

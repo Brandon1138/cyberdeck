@@ -166,7 +166,7 @@ impl<R: Runtime> Orchestrators<R> {
     pub fn new(ctx: Arc<ReadContext>, runtime: R) -> Self {
         Self::from_shared(Shared::new(ctx), runtime)
     }
-    fn from_shared(shared: Arc<Shared>, runtime: R) -> Self {
+    pub(crate) fn from_shared(shared: Arc<Shared>, runtime: R) -> Self {
         let preferences = Mutex::new(WorkerPreferenceStore::new(&shared.ctx.state_dir));
         Self {
             runtime,
@@ -181,7 +181,7 @@ impl<R: Runtime> Orchestrators<R> {
         let p = params::parse(method, raw)?;
         match method {
             "orchestrator.cavemanWorkers" => self.caveman(&p),
-            "orchestrator.reset" => self.reset(&p, false),
+            "orchestrator.reset" => self.reset(&p, false, |_| Ok(())),
             "orchestrator.fableWorkers" => self.toggle(&p, "worker.start.fable"),
             "orchestrator.peerCreate" => self.toggle(&p, "orchestrator.create"),
             "agent.orchestrator.create" => self.create(&p),
@@ -275,10 +275,23 @@ impl<R: Runtime> Orchestrators<R> {
 
     /// Final ordinary binding step in session.delete, after its terminal check.
     pub fn reset_session_binding(&self, session_id: &str) -> MethodResult {
-        self.reset(&json!({"sessionId":session_id}), true)
+        self.reset_session_binding_observed(session_id, |_| Ok(()))
     }
 
-    fn reset(&self, p: &Value, deleting: bool) -> MethodResult {
+    pub(crate) fn reset_session_binding_observed(
+        &self,
+        id: &str,
+        removed: impl FnOnce(&Value) -> Result<(), RpcError>,
+    ) -> MethodResult {
+        self.reset(&json!({"sessionId":id}), true, removed)
+    }
+
+    fn reset(
+        &self,
+        p: &Value,
+        deleting: bool,
+        removed: impl FnOnce(&Value) -> Result<(), RpcError>,
+    ) -> MethodResult {
         let mut store = self.shared.bindings.lock();
         let (key, binding) = target(&mut store, p, deleting)?;
         let Some(binding) = binding else {
@@ -311,7 +324,8 @@ impl<R: Runtime> Orchestrators<R> {
             .map_err(store_error)?;
         drop(store);
         self.shared.invalidate(Cache::Catalog);
-        // P2-MERGE(p2-notify): after tombstone sync, await attention.bindingRemoved(binding).
+        removed(&binding)?;
+        // P2-MERGE(p2-notify): use the same observer for standalone orchestrator.reset.
         // P2-MERGE(p2-coord): then await orchestratorLiveness.bindingRemoved(binding)
         // and invalidate Cache::Replay after its durable append.
         Ok(if deleting {

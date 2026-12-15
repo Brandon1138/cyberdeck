@@ -57,6 +57,18 @@ impl Client {
 #[derive(Default, Clone)]
 pub(crate) struct Clients(Arc<Mutex<HashMap<Uuid, Arc<Client>>>>);
 impl Clients {
+    // The blocking owner outlives a cancelled connection or join waiter.
+    pub(super) fn dispatch(
+        &self,
+        method: &str,
+        work: impl FnOnce() -> super::MethodResult,
+    ) -> super::MethodResult {
+        let result = work();
+        if result.is_ok() && super::WRITE_METHODS.contains(&method) {
+            self.invalidate();
+        }
+        result
+    }
     // Successful matching RPCs invalidate Fleet only. They are not session
     // bus updates and must not increment the local-worker telemetry cursor.
     pub(crate) fn invalidate(&self) {
@@ -132,7 +144,7 @@ async fn observe(
                     let cursor=*changes.borrow();
                     let reader=model.clone();
                     if let Ok(Ok(snapshot))=tokio::task::spawn_blocking(move||{
-                        reader.current()?.sessions.local_snapshot(cursor).map_err(super::store_error)
+                        reader.sessions.local_snapshot(cursor).map_err(super::store_error)
                     }).await
                         && model.client.local.lock().current()==Some(generation) {
                         push(ServerFrame::LocalWorkerTelemetry{snapshot});
@@ -212,6 +224,46 @@ mod tests {
             Some(ServerFrame::FleetInvalidated)
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_cannot_suppress_committed_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(
+            Sessions::open(Arc::new(ReadContext {
+                state_dir: dir.path().to_owned(),
+            }))
+            .unwrap(),
+        );
+        let clients = Clients::default();
+        let model = Model::writable(sessions);
+        let subscriber = Arc::new(Client::default());
+        subscriber.fleet(true);
+        clients.0.lock().insert(Uuid::new_v4(), subscriber.clone());
+        let mut notifications = subscriber.rpc.subscribe();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let waiter = tokio::spawn(super::super::blocking(move || {
+            clients.dispatch("fleet.nvimLayout.set", || {
+                entered.send(()).unwrap();
+                paused.recv().unwrap();
+                super::super::handle(
+                    &model,
+                    "fleet.nvimLayout.set",
+                    &serde_json::json!({"enabled":false}),
+                )
+            })
+        }));
+        started.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(!notifications.has_changed().unwrap());
+        resume.send(()).unwrap();
+        timeout(Duration::from_secs(5), notifications.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dir.path().join("ui/fleet-preferences.jsonl").exists());
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(super) fn new() -> (Self, mpsc::Receiver<ServerFrame>) {
+    pub(crate) fn new() -> (Self, mpsc::Receiver<ServerFrame>) {
         let (events, rx) = mpsc::channel(PUSH_CAPACITY);
         (
             Self {
@@ -95,8 +95,12 @@ impl MethodRegistry {
             state_dir: paths.app_state_directory.clone(),
         });
         let sessions = Arc::new(
-            crate::projection::sessions::Sessions::open(ctx.clone())
-                .map_err(std::io::Error::other)?,
+            if writable {
+                crate::projection::sessions::Sessions::open_writable(ctx.clone())
+            } else {
+                crate::projection::sessions::Sessions::open(ctx.clone())
+            }
+            .map_err(std::io::Error::other)?,
         );
         let status = sessions.clone();
         let mut registry = Self::broker(ceiling, move || status.active_workers());
@@ -105,6 +109,10 @@ impl MethodRegistry {
             crate::methods::orchestrators::register(&mut registry, ctx.clone(), sessions.clone());
         }
         if writable {
+            registry.feed = Some(crate::methods::agents::register_with_feed(
+                &mut registry,
+                ctx.clone(),
+            ));
             crate::methods::sessions::register_loaded(&mut registry, sessions);
         } else {
             crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
@@ -113,12 +121,7 @@ impl MethodRegistry {
             crate::methods::control::register(&mut registry, ctx.clone());
             crate::methods::strigoi::register(&mut registry, ctx.clone());
         }
-        if writable {
-            registry.feed = Some(crate::methods::agents::register_with_feed(
-                &mut registry,
-                ctx,
-            ));
-        } else {
+        if !writable {
             crate::methods::agents::register_shadow(&mut registry, ctx);
         }
         if writable {

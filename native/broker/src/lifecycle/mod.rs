@@ -54,24 +54,20 @@ impl Startup {
         // openActivityRecorder is best effort. A corrupt manifest disables the
         // recorder and pin capability without preventing ordinary operations.
         let mut recorder = AgentActivityStore::open_writable(&paths.activity_directory()).ok();
-        ThreadTranscriptStore::new(root).init()?;
+        ThreadTranscriptStore::writable(root).init()?;
         let config = config::load(&paths.broker_config_path())?;
         runtime(RuntimeStep::TelemetryAndCapture);
-        // P2-MERGE(p2-strigoi): evidence.startup(transcripts, catalog) reconciles
-        // deletion fences and verifies retention pins before any compaction.
-        // retainStartupThreads (p2-fleet): retention + conditional compaction, then
-        // durable lifecycle recovery of the retained rows. Deviation: this store
-        // instance is dropped before registration, so a space backoff observed here
-        // does not carry into the dispatch writer.
-        // P2-MERGE(p2-strigoi): pass the verified evidence protections and hold.
+        // Keep a strong owner through registration, including any startup hold.
+        let evidence = crate::store::strigoi::StrigoiStore::new(root);
+        let protection = evidence.startup_evidence(crate::methods::sessions::controller_id);
         let retained = {
             let mut catalog = crate::store::SessionStore::new(root);
             let retained = crate::methods::sessions::compact_catalog_on_startup(
                 &mut catalog,
                 &config["threadRetention"],
                 (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
-                &std::collections::HashSet::new(),
-                false,
+                &protection.protected_session_ids,
+                protection.skip_destructive_retention,
             )
             .map_err(std::io::Error::other)?;
             crate::methods::sessions::recover_catalog_on_startup(&mut catalog, &retained)

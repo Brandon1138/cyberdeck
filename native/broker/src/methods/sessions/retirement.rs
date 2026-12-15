@@ -1,14 +1,20 @@
 //! Startup housekeeping and operator deletion share artifact cleanup, but
 //! only operator deletion unlinks family members and emits session.deleted.
 mod execution;
+#[cfg(test)]
+mod tests;
 use super::{
     Cache, MethodResult, Model, RpcError, Sessions, store_error,
     write::{now, persist, text},
 };
 use crate::{
     jsjson,
-    store::{Journal, Result, SessionStore, StoreError, ThreadTranscriptStore, files},
+    store::{
+        Journal, Result, SessionStore, StoreError, ThreadTranscriptStore, files,
+        strigoi::StrigoiStore,
+    },
 };
+pub(super) use execution::ExecutionWriter;
 use execution::RetirementRuntime;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, io::Write, path::Path};
@@ -31,8 +37,6 @@ pub fn compact_catalog_on_startup(
     let root = store.state_dir();
     let mut expired = Sessions::retention_candidates(&records, policy, now_ms)?;
     if !expired.is_empty() {
-        // P2-MERGE(p2-strigoi): supply startup's verified pins, reconciled
-        // pending deletions and skip flag before selecting any cleanup.
         let Ok(pins) = Sessions::retention_pins(root) else {
             return Ok(records);
         };
@@ -43,13 +47,14 @@ pub fn compact_catalog_on_startup(
         return Ok(records);
     }
 
-    let mut transcript = Transcript::new(root);
+    let evidence = StrigoiStore::new(root);
+    let mut transcript = Transcript::new(root, &evidence);
     records.retain(|r| {
         if !expired.contains(text(&r["id"])) {
             return true;
         }
         // TS Promise.allSettled: stop on the first failure for this id only.
-        let _ = cleanup(r, &mut transcript, None);
+        let _ = evidence.deletion_authority(|| cleanup(r, &mut transcript, None));
         false
     });
     store.compact(&records)?;
@@ -59,10 +64,19 @@ pub fn compact_catalog_on_startup(
 /// SessionRuntimeAssembly.recover writes changed lifecycle observations after
 /// retention. The original slice stays unchanged for migration 0001.
 pub fn recover_catalog_on_startup(store: &mut SessionStore, retained: &[Value]) -> Result<()> {
+    let mut scouts = Vec::new();
     for original in retained {
         let mut row = original.clone();
         if Sessions::recover_retained(&mut row, &now()) {
             store.put(&row)?;
+        }
+        if row["scout"].is_object() {
+            scouts.push(row);
+        }
+    }
+    for mut scout in scouts {
+        if Sessions::recover_scout(store.state_dir(), &mut scout, &now()) {
+            store.put(&scout)?;
         }
     }
     Ok(())
@@ -74,12 +88,25 @@ fn referenced() -> RpcError {
         "STRIGOI_EVIDENCE_REFERENCED: this thread is retained for resident continuity; use strigoi suspend or disable without deleting history",
     )
 }
-fn before_delete(root: &Path, id: &str) -> std::result::Result<(), RpcError> {
-    // P2-MERGE(p2-strigoi): replace conservative read-only pins with
-    // evidence.beforeDelete(id) including held and durable source relevance.
-    match Sessions::retention_pins(root) {
-        Ok(pins) if !pins.contains(id) => Ok(()),
-        _ => Err(referenced()),
+pub(crate) fn controller_id(binding: &Value) -> String {
+    text(&crate::projection::coordination_authority::controller(binding)["controllerId"]).to_owned()
+}
+
+fn before_delete(evidence: &StrigoiStore, id: &str) -> Result<()> {
+    // A held shard may itself be unreadable. Check the fence first.
+    let controller = if evidence.held() {
+        None
+    } else {
+        evidence.read()?.get("activeBinding").map(controller_id)
+    };
+    evidence.before_delete(id, controller.as_deref())
+}
+
+fn deletion_error(e: StoreError) -> RpcError {
+    if e.to_string().starts_with("STRIGOI_EVIDENCE_REFERENCED") {
+        referenced()
+    } else {
+        store_error(e)
     }
 }
 
@@ -93,10 +120,12 @@ fn delete_with_runtime(
     record: &Value,
     runtime: &dyn RetirementRuntime,
 ) -> MethodResult {
-    let shared = &model.sessions.shared;
-    let root = &shared.ctx.state_dir;
     let id = text(&record["id"]);
-    before_delete(root, id)?;
+    let writers = model.writers.as_ref().expect("writable");
+    let evidence = &writers.evidence;
+    evidence
+        .deletion_authority(|| before_delete(evidence, id))
+        .map_err(deletion_error)?;
     if matches!(text(&record["executionState"]), "active" | "starting")
         || record["exitCode"].is_null()
     {
@@ -107,28 +136,61 @@ fn delete_with_runtime(
     }
     execution::retire(model, id, runtime)?;
     runtime.drain_launch(id)?;
-    // P2-MERGE(p2-strigoi): withDeletion(id, commit) saves pending under
-    // binding authority, then releases it before this callback begins.
-    before_delete(root, id)?;
+    evidence.with_deletion_result(
+        id,
+        || before_delete(evidence, id),
+        || delete_retired(model, store, record, runtime),
+        deletion_error,
+    )
+}
+
+fn delete_retired(
+    model: &Model,
+    store: &mut SessionStore,
+    record: &Value,
+    runtime: &dyn RetirementRuntime,
+) -> MethodResult {
+    let id = text(&record["id"]);
+    let writers = model.writers.as_ref().expect("writable");
+    let evidence = &writers.evidence;
+    evidence
+        .deletion_authority(|| before_delete(evidence, id))
+        .map_err(deletion_error)?;
+    let shared = &model.sessions.shared;
+    let root = &shared.ctx.state_dir;
     if record["kind"] == "orchestrator" {
-        // P2-MERGE(p2-orch): resetSessionBinding(id), including the reset
-        // tombstone and removal observer, before persisting detached children.
-        if shared
-            .bindings
-            .lock()
-            .find_by_session_id(id)
-            .map_err(store_error)?
-            .is_some_and(|binding| binding["kind"] == "resident")
-        {
-            return Err(referenced());
-        }
+        let manager = crate::methods::orchestrators::Orchestrators::from_shared(
+            shared.clone(),
+            model.sessions.clone(),
+        );
+        manager
+            .reset_session_binding_observed(id, |binding| {
+                if let Some(feed) = &writers.feed {
+                    feed.binding_changed(binding, true)?;
+                } else {
+                    crate::methods::notify::Feed::open(root).binding_changed(binding, true)?;
+                }
+                crate::methods::leases::lifecycle::binding_removed(shared.clone(), binding)?;
+                Ok(())
+            })
+            .map_err(|e| {
+                if e.message.starts_with("STRIGOI_EVIDENCE_REFERENCED") {
+                    referenced()
+                } else {
+                    e
+                }
+            })?;
     }
     let mut detached = HashSet::new();
     for child in record["childIds"].as_array().into_iter().flatten() {
         if !detached.insert(text(child)) {
             continue;
         }
-        if let Some(mut r) = model.sessions.record(text(child)).cloned()
+        if let Some(mut r) = model
+            .sessions
+            .record_arc(text(child))
+            .map_err(store_error)?
+            .map(|v| (*v).clone())
             && r["parentSessionId"] == id
         {
             r.as_object_mut()
@@ -143,17 +205,23 @@ fn delete_with_runtime(
         "sessionId":id,"occurredAt":now(),"data":{"executionState":record["executionState"]}}),
         )
         .map_err(store_error)?;
-    let mut transcript = Transcript::new(root);
-    {
-        let mut cached = shared.transcript.lock();
-        transcript.cursor = Some(cached.latest_cursor().map_err(store_error)?);
-        transcript
-            .append(id, "session deleted", json!({}))
-            .map_err(store_error)?;
-        *cached = ThreadTranscriptStore::new(root);
-    }
+    let mut transcript = Transcript::new(root, evidence);
+    evidence
+        .deletion_authority(|| {
+            let mut cached = shared.transcript.lock();
+            jsjson::discard(cached.read_completion_ledger(id)?);
+            transcript.cursor = Some(cached.latest_cursor()?);
+            transcript.append(id, "session deleted", json!({}))?;
+            *cached = ThreadTranscriptStore::writable(root);
+            Ok(())
+        })
+        .map_err(deletion_error)?;
     if let Some(parent) = record["parentSessionId"].as_str()
-        && let Some(mut r) = model.sessions.record(parent).cloned()
+        && let Some(mut r) = model
+            .sessions
+            .record_arc(parent)
+            .map_err(store_error)?
+            .map(|v| (*v).clone())
     {
         if detached.contains(parent) && r["parentSessionId"] == id {
             r.as_object_mut()
@@ -168,15 +236,17 @@ fn delete_with_runtime(
     }
     runtime.retire_turns(id);
     let launch_cleanup = runtime.cleanup_launch(record);
-    {
-        let mut cached = shared.transcript.lock();
-        cleanup(record, &mut transcript, Some(launch_cleanup)).map_err(store_error)?;
-        *cached = ThreadTranscriptStore::new(root);
-    }
+    evidence
+        .deletion_authority(|| {
+            let mut cached = shared.transcript.lock();
+            transcript.cursor = Some(cached.latest_cursor()?);
+            let result = cleanup(record, &mut transcript, Some(launch_cleanup));
+            *cached = ThreadTranscriptStore::writable(root);
+            result
+        })
+        .map_err(deletion_error)?;
     store.delete(id).map_err(store_error)?;
-    shared.invalidate(Cache::Catalog);
-    // P2-MERGE(p2-strigoi): return from the deletion callback here. Mark
-    // complete under binding authority only after the synced tombstone.
+    shared.committed_record(id, None);
     Ok(json!({"deleted":true}))
 }
 
@@ -216,14 +286,13 @@ fn cleanup(
         attempt(result.map_err(StoreError::from))?;
     }
     for provider in ["claude", "codex"] {
-        // P2-MERGE(p2-strigoi): continuity.beforeDelete(id) immediately
-        // before each binding removal. Continuity failures must propagate.
+        before_delete(transcript.evidence, id)?;
         let path = root.join(format!("threads/{provider}-conversations/{id}.json"));
         attempt(remove_file(&path).and_then(|_| {
             remove_file(&root.join(format!("containers/native-bindings/{id}.json")))
         }))?;
     }
-    // P2-MERGE(p2-strigoi): continuity.beforeDelete(id) before retirement.
+    before_delete(transcript.evidence, id)?;
     attempt(
         transcript
             .append(id, "turn ledger retired", json!({"turnLedgerRetired":true}))
@@ -245,15 +314,20 @@ fn cleanup(
 struct Transcript<'a> {
     root: &'a Path,
     cursor: Option<u64>,
+    evidence: &'a StrigoiStore,
 }
 impl<'a> Transcript<'a> {
-    fn new(root: &'a Path) -> Self {
-        Self { root, cursor: None }
+    fn new(root: &'a Path, evidence: &'a StrigoiStore) -> Self {
+        Self {
+            root,
+            cursor: None,
+            evidence,
+        }
     }
     fn append(&mut self, id: &str, label: &str, data: Value) -> Result<()> {
         let cursor = match self.cursor {
             Some(n) => n,
-            None => ThreadTranscriptStore::new(self.root).latest_cursor()?,
+            None => ThreadTranscriptStore::writable(self.root).latest_cursor()?,
         } + 1;
         self.cursor = Some(cursor);
         if cursor > jsjson::MAX_SAFE_INTEGER {
@@ -261,9 +335,12 @@ impl<'a> Transcript<'a> {
         }
         let event = json!({"id":Uuid::new_v4().to_string(),"cursor":cursor,"sessionId":id,
             "occurredAt":now(),"kind":"lifecycle","source":"broker","text":label,"data":data});
-        // P2-MERGE(p2-orch): serialize transcript writes under binding
-        // authority before the local queue, including the cursor selection.
-        // P2-MERGE(p2-strigoi): continuity.event(event) before rotation.
+        let controller = self
+            .evidence
+            .read()?
+            .get("activeBinding")
+            .map(controller_id);
+        self.evidence.record_event(&event, controller.as_deref())?;
         let mut body = jsjson::stringify(&event)?;
         body.push('\n');
         let dir = self.root.join("threads");

@@ -1,5 +1,7 @@
 // Run from the checkout with node --import tsx native/broker/tests/oracles/p2-fleet/generate.ts.
 // No server, provider, real session or user profile is opened.
+import { createHash } from "node:crypto";
+import { compareDisplayOrder } from "../../../../../src/orchestration/session/session-record-projection.js";
 import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, stat, appendFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,6 +15,7 @@ import { fleetMethods } from "../../../../../src/broker/server/fleet-methods.js"
 import { BrokerRuntimeConfigSchema } from "../../../../../src/config.js";
 import { SessionRecordSchema, type SessionRecord } from "../../../../../src/domain/session.js";
 import { retainStartupThreads } from "../../../../../src/orchestration/startup-thread-retention.js";
+import { composeStrigoiEvidence } from "../../../../../src/persistence/strigoi-evidence-runtime.js";
 import { SessionStore } from "../../../../../src/persistence/session-store.js";
 import { Journal } from "../../../../../src/persistence/journal.js";
 import { WorkerLedgerStore } from "../../../../../src/persistence/worker-ledger-store.js";
@@ -47,7 +50,7 @@ function record(n: number, patch: Partial<SessionRecord> = {}) {
 function stable(body: string) {
   return body.replace(/("(?:eventId|id)":")([0-9a-f-]{36})"/g, (s, key, value) =>
     value.startsWith("10000000-0000-4000-8000-") ? s : key + "<uuid>\"")
-    .replace(/("(?:persistedAt|occurredAt|updatedAt)":")(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"/g,
+    .replace(/("(?:persistedAt|occurredAt|updatedAt|meaningfulUpdatedAt)":")(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"/g,
       (s, key, value) => value === time || value === old ? s : key + "<now>\"");
 }
 type Item = { path: string, mode: number, body?: string };
@@ -107,11 +110,37 @@ async function generate(name: string) {
   try {
     const seed = new SessionStore(root, options);
     const detaches = new FleetDetachStore(root, options);
-    const transcripts = new ExecutionTranscriptStore(root, {}, new ContainerNativeSource(join(root, "containers")), () => undefined);
+    const evidence = composeStrigoiEvidence(root);
+    const transcripts = new ExecutionTranscriptStore(root, { continuity: evidence.transcriptContinuity }, new ContainerNativeSource(join(root, "containers")), () => undefined);
     const scoutReports = new ScoutReportStore(root);
     const calls: Call[] = [];
     let executions: WorkerExecutionService | undefined;
-    if (name === "edits") {
+    if (name === "mixed") {
+      for (const [i, displayOrder] of [0, 2, 3, 1].entries()) {
+        await seed.put(record(i + 1, { displayOrder, ...(i === 2 ? { pinned: false } : {}) }));
+      }
+      calls.push(["session.reorder", { sessionId: target, direction: "down" }]);
+    } else if (name === "unpin") {
+      await seed.put(record(1, { meaningfulUpdatedAt: old, pinned: true }));
+      await detaches.record("ready", target);
+      calls.push(edits[1]!, ["session.list", {}], ["fleet.reattach", { detachIdentity: "ready" }], edits[1]!);
+    } else if (name === "unicode") {
+      const session = record(1);
+      session.launchRecord!.args = ["🦀".repeat(2050)];
+      await seed.put(session);
+      calls.push(edits[0]!, ["session.list", {}]);
+    } else if (name === "scout") {
+      const dropBoxPath = join(root, "scouts", target);
+      const reportPath = join(dropBoxPath, "card.md");
+      await mkdir(dropBoxPath, { recursive: true, mode: 0o700 });
+      await writeFile(reportPath, "CYBERDECK_SCOUT_PARTIAL\nnot finished", { mode: 0o600 });
+      await seed.put(record(1, { profile: "scout", scout: {
+        dropBoxPath, reportPath, canary: { status: "pending" }, reportState: "missing",
+      } }));
+    } else if (name === "io") {
+      await mkdir(join(root, "ui/fleet-preferences.jsonl"), { recursive: true, mode: 0o700 });
+      calls.push(["fleet.nvimLayout.set", { enabled: true }]);
+    } else if (name === "edits") {
       await seed.put(record(1)); await seed.put(record(2)); await seed.put(record(3, { kind: "orchestrator" }));
       calls.push(...edits);
     } else if (name === "container") {
@@ -156,6 +185,11 @@ async function generate(name: string) {
       await writeFile(join(root, "threads/semantic-transcript.jsonl"), JSON.stringify({
         id: id(80), cursor: 15, sessionId: target, occurredAt: time, kind: "lifecycle", source: "broker", text: "start", data: {},
       }) + "\n", { mode: 0o600 });
+      if (name === "retry") {
+        await evidence.withDeletion(target, async () => { throw new Error("interrupted"); })
+          .catch(error => { if (error.message !== "interrupted") throw error; });
+        await writeFile(join(root, "threads/turn-ledgers", target + ".json"), "broken");
+      }
       if (!startup) calls.push(["session.delete", { sessionId: target }], ["session.list", {}]);
     }
 
@@ -166,7 +200,16 @@ async function generate(name: string) {
       await retainStartupThreads({ catalog: store, scoutReports, claudeBindings: transcripts, protectedSessionIds: new Set([parent]) },
         { maxAgeDays: 7, maxThreads: 200, keepPinned: true }, Date.parse("2026-01-01T00:00:00Z"));
     } else {
+      if (name === "delete" || name === "retry") {
+        await transcripts.init();
+        const startup = await evidence.startup(transcripts, store);
+        if (startup.skipDestructiveRetention || startup.protectedSessionIds.has(target) !== (name === "retry")) {
+          throw new Error("unexpected protection");
+        }
+      }
       const registry = new SessionRegistry({
+        residentLifecycle: { beforeDelete: evidence.beforeDelete, withDeletion: evidence.withDeletion,
+          async beforeStop() {}, async beforeResume() {}, async validateReservation() {} },
         adapters: {}, ...(executions ? { executions } : {}), config: BrokerRuntimeConfigSchema.parse({}), journal: new Journal(root), store, transcripts, scoutReports,
         sessionRuntimeFactory: () => { throw new Error("no runtime"); },
         recoveredSessions: await store.load(), workerTurnObservation: new WorkerTurnObservationAdapter(),
@@ -179,14 +222,31 @@ async function generate(name: string) {
           const value = await handlers[method]!({ options } as never, {} as never, { params } as never);
           answers.push({ method, params, result: JSON.parse(stable(JSON.stringify(value))) });
         } catch (error) {
-          if (name !== "errors" && name !== "container") throw error;
+          if (name !== "errors" && name !== "container" && name !== "io") throw error;
           const code = error instanceof ZodError ? "INVALID_REQUEST" : (error as {code?: string}).code ?? "INTERNAL_ERROR";
           answers.push({ method, params, error: { code, message: (error as Error).message } });
         }
       }
     }
     const after = await tree(root);
-    await writeFile(join(here, name + ".json"), JSON.stringify({ before, answers, after }) + "\n");
+    await writeFile(join(here, name + ".json"), JSON.stringify({ before, answers, after }).replaceAll(root, "<root>")
+      .replace(/(worker-ledger-invalid-)\d+/g, "$1<ms>") + "\n");
   } finally { await rm(root, { force: true, recursive: true }); }
 }
-for (const name of ["edits", "fleet", "delete", "retention", "tail", "compact", "errors", "recovery", "container"]) await generate(name);
+for (const name of ["edits", "mixed", "unpin", "unicode", "scout", "io", "fleet", "delete", "retry", "retention", "tail", "compact", "errors", "recovery", "container"]) await generate(name);
+
+// Cover merging and galloping without checking in hundreds of catalogs.
+const digest = createHash("sha256");
+let state = 7;
+function random() { return state = (Math.imul(state, 1664525) + 1013904223) >>> 0; }
+for (let trial = 0; trial < 256; trial++) {
+  const size = 2 + random() % 500;
+  const group = Array.from({ length: size }, (_, index) => {
+    const n = random() % (size * 3);
+    return { index, displayOrder: n, updatedAt: time,
+      ...(n % 3 ? { pinned: n % 3 === 2 } : {}) };
+  });
+  group.sort((a, b) => compareDisplayOrder(a as unknown as SessionRecord, b as unknown as SessionRecord));
+  digest.update(JSON.stringify(group.map(row => row.index)) + "\n");
+}
+await writeFile(join(here, "display-order.sha256"), digest.digest("hex") + "\n");

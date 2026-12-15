@@ -1,9 +1,11 @@
 //! Session and Fleet handlers. R1 owns broker.status and obtains the live count from
 //! the same recovered registry that serves session.list.
+mod display_order;
 mod params;
 mod retirement;
 mod write;
 mod write_params;
+pub(crate) use retirement::controller_id;
 pub use retirement::{compact_catalog_on_startup, recover_catalog_on_startup};
 pub use write::WRITE_METHODS;
 use write::Writers;
@@ -95,7 +97,7 @@ fn install(
             .fleet_invalidate
             .set(Box::new(move || subscribers.invalidate()));
     }
-    let writers = catalog.map(|s| Arc::new(Writers::new(s)));
+    let writers = catalog.map(|s| Arc::new(Writers::new(s, registry.feed.clone())));
     let additional = if writers.is_some() {
         WRITE_METHODS
     } else {
@@ -123,6 +125,9 @@ fn install(
                             })
                         })
                         .await?;
+                    if writers.is_some() {
+                        sessions.enable_writes();
+                    }
                     let model = if matches!(
                         method,
                         "fleet.snapshot" | "fleet.subscribe" | "fleet.unsubscribe"
@@ -137,15 +142,13 @@ fn install(
                     };
                     // A cancelled connection may abandon this blocking task.
                     // Keep the result guarded until the join actually succeeds.
-                    let result = blocking(move || {
-                        handle(&model, method, params.as_ref()).map(crate::jsjson::Document)
+                    blocking(move || {
+                        clients
+                            .dispatch(method, || handle(&model, method, params.as_ref()))
+                            .map(crate::jsjson::Document)
                     })
                     .await
-                    .map(crate::jsjson::Document::into_value);
-                    if result.is_ok() && WRITE_METHODS.contains(&method) {
-                        clients.invalidate();
-                    }
-                    result
+                    .map(crate::jsjson::Document::into_value)
                 }
             },
         );
@@ -171,26 +174,23 @@ impl Model {
 
     /// Direct writable dispatcher. Clone this model to share its writer queues.
     pub fn writable(sessions: Arc<Sessions>) -> Self {
-        let writers = Some(Arc::new(Writers::new(SessionStore::new(
-            &sessions.shared.ctx.state_dir,
-        ))));
+        sessions.enable_writes();
+        let writers = Some(Arc::new(Writers::new(
+            SessionStore::new(&sessions.shared.ctx.state_dir),
+            None,
+        )));
         Self {
             writers,
             ..Self::new(sessions)
         }
     }
-    fn current(&self) -> Result<Self, RpcError> {
-        let mut current = self.clone();
-        if let Some(writers) = &self.writers {
-            current.sessions = writers.current(&self.sessions)?;
-        }
-        Ok(current)
-    }
-
-    fn session(&self, id: &str) -> Result<&Value, RpcError> {
-        self.sessions.record(id).ok_or_else(|| {
-            RpcError::new("SESSION_NOT_FOUND", format!("Session {id} was not found"))
-        })
+    fn session(&self, id: &str) -> Result<Arc<Value>, RpcError> {
+        self.sessions
+            .record_arc(id)
+            .map_err(store_error)?
+            .ok_or_else(|| {
+                RpcError::new("SESSION_NOT_FOUND", format!("Session {id} was not found"))
+            })
     }
 }
 
@@ -215,8 +215,6 @@ macro_rules! routes {
             if let Some(writers)=&model.writers && (WRITE_METHODS.contains(&method) || method=="fleet.reattach") {
                 return writers.dispatch(model,method,params);
             }
-            let current = model.current()?;
-            let model=&current;
             match method {
                 $($name=>$handler(model,params),)+
                 _=>Err(RpcError::new("METHOD_NOT_FOUND",format!("Unknown method {method}"))),
