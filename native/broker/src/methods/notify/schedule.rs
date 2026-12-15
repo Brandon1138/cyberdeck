@@ -60,7 +60,7 @@ pub(super) fn stable_id(seed: &str) -> String {
 
 impl Feed {
     pub fn schedule(&self, cid: &str) -> Result<()> {
-        self.serialized(|| self.tick(cid, &self.inbox()?))
+        self.serialized(|| self.tick(cid, &*self.inbox()?))
     }
 
     fn scheduling_update(
@@ -127,7 +127,6 @@ impl Feed {
                 && *at > millis(&json!(self.now()))
         });
         self.set_deadline(cid, review);
-        let mut store = InstructionStore::new(self.root());
         let actor = text(&r["actorSessionId"]).to_owned();
         let instructions = self.mailbox(&actor)?;
         for row in &instructions {
@@ -136,7 +135,7 @@ impl Feed {
                     || row["wake"]["attentionEpoch"] != r["epoch"]
                     || row["messageId"] != r["pendingIntent"]["messageId"])
             {
-                self.withdraw_wake(&mut store, row.clone())?;
+                self.withdraw_wake(row.clone())?;
             }
         }
         if r["status"] != "armed" || self.predecessor(&r)? {
@@ -157,7 +156,7 @@ impl Feed {
                 .iter()
                 .find(|i| i["messageId"] == intent["messageId"])
             {
-                self.withdraw_wake(&mut store, row.clone())?;
+                self.withdraw_wake(row.clone())?;
             }
             r = self.scheduling_update(cid, |current| {
                 if current["pendingIntent"]["messageId"] == intent["messageId"] {
@@ -224,10 +223,7 @@ impl Feed {
         let row = if let Some(row) = instructions.iter().find(|i| i["messageId"] == *message) {
             if matches!(text(&row["status"]), "accepted" | "queued") {
                 self.flush_instructions(actor)?;
-                let Some(fresh) = InstructionStore::new(self.root())
-                    .get(text(&row["id"]))
-                    .map_err(internal)?
-                else {
+                let Some(fresh) = self.instruction(text(&row["id"]))? else {
                     return Ok(());
                 };
                 fresh

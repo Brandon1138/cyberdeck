@@ -1,4 +1,26 @@
 use super::*;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(super) struct Announced {
+    ids: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+}
+impl Announced {
+    pub(super) fn insert(&mut self, id: &str) -> bool {
+        let id = Arc::<str>::from(id);
+        if !self.ids.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > 4096
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+}
 
 impl Feed {
     /// Startup order matches notificationFeed.start. Replayed settlements
@@ -15,9 +37,7 @@ impl Feed {
                 self.tick(text(&record["controllerId"]), &inbox)?;
             }
             // Scheduling can itself queue receipts before delivery starts.
-            if !records.is_empty() {
-                inbox = self.inbox()?;
-            }
+            self.refresh_inbox(&mut inbox)?;
             for cid in inbox
                 .controllers()
                 .into_iter()
@@ -86,7 +106,7 @@ impl Feed {
         dedupe: Dedupe,
         recipient: Option<&str>,
     ) -> MethodResult {
-        self.publish_draft(&mut self.inbox()?, session, draft, dedupe, recipient, true)
+        self.publish_draft(&mut *self.inbox()?, session, draft, dedupe, recipient, true)
     }
 
     pub(super) fn publish_draft(
@@ -166,19 +186,30 @@ impl Feed {
     /// Call after the coordination transaction is durable and Replay invalidated.
     pub fn append_worker_notification(&self, event: &Value, ack: &Value) -> MethodResult {
         self.serialized(|| {
-            // Attention observes every submitted worker event, including
-            // kinds with no corresponding inbox entry. Keep the two effects
-            // independent if either side encounters a persistence failure.
-            let result = self.worker_event(event, ack);
-            self.sources_changed(text(&event["workerId"]))?;
+            // Own the TS ObservedWorkerCoordinationService FIFO here, once,
+            // before either callback. Replayed accepted acks are not new events.
+            if !matches!(text(&ack["code"]), "accepted" | "superseded") {
+                return Ok(Value::Null);
+            }
+            let Some(id) = event["eventId"].as_str() else {
+                return Ok(Value::Null);
+            };
+            if !self.announced.lock().insert(id) {
+                return Ok(Value::Null);
+            }
+            let result = self.worker_event(event);
+            self.observe_attention(text(&event["workerId"]));
             result
         })
     }
 
-    fn worker_event(&self, event: &Value, ack: &Value) -> MethodResult {
-        if !matches!(text(&ack["code"]), "accepted" | "superseded") {
-            return Ok(Value::Null);
+    fn observe_attention(&self, id: &str) {
+        if let Err(error) = self.sources_changed(id) {
+            tracing::warn!(code=%error.code, subject=id, "Attention observation failed");
         }
+    }
+
+    fn worker_event(&self, event: &Value) -> MethodResult {
         let sources = self.sources();
         let id = text(&event["workerId"]);
         let session = sources
@@ -225,23 +256,38 @@ impl Feed {
 
     pub fn append_handoff_notifications(&self, result: &Value) -> Result<()> {
         self.serialized(|| {
-            let sources = self.sources();
-            let h = &result["handoff"];
-            for member in rows(&h["manifest"]) {
-                let id = text(&member["workerId"]);
-                self.sources_changed(id)?;
-                let Some(subject) = sources.model.feed_subjects()?.get(id) else {
-                    continue;
-                };
-                let Some(session) = subject["resources"]["sessionId"].as_str() else {
-                    continue;
-                };
-                let draft = json!({"kind":"handoff","severity":"info","dedupeKey":format!("handoff:{}:{id}",text(&h["handoffId"])),
-                    "summary":format!("handoff: {}",text(&h["directive"])),"refs":[h["handoffId"]],"workerId":id});
-                self.produce(session, draft, Dedupe::Once, h["recipient"]["controllerId"].as_str())?;
+            if result["committed"] == false {
+                return Ok(());
             }
-            Ok(())
+            let h = &result["handoff"];
+            let published = self.publish_manifest(h);
+            for member in rows(&h["manifest"]) {
+                self.observe_attention(text(&member["workerId"]));
+            }
+            published
         })
+    }
+
+    fn publish_manifest(&self, h: &Value) -> Result<()> {
+        let sources = self.sources();
+        for member in rows(&h["manifest"]) {
+            let id = text(&member["workerId"]);
+            let Some(subject) = sources.model.feed_subjects()?.get(id) else {
+                continue;
+            };
+            let Some(session) = subject["resources"]["sessionId"].as_str() else {
+                continue;
+            };
+            let draft = json!({"kind":"handoff","severity":"info","dedupeKey":format!("handoff:{}:{id}",text(&h["handoffId"])),
+                    "summary":format!("handoff: {}",text(&h["directive"])),"refs":[h["handoffId"]],"workerId":id});
+            self.produce(
+                session,
+                draft,
+                Dedupe::Once,
+                h["recipient"]["controllerId"].as_str(),
+            )?;
+        }
+        Ok(())
     }
     pub fn append_budget_notification(&self, id: &str, budget: &Value) -> MethodResult {
         self.serialized(|| {
@@ -262,17 +308,29 @@ impl Feed {
     }
     pub fn sources_changed(&self, id: &str) -> Result<()> {
         self.serialized(|| {
-            for r in records::list_records(self.root()).map_err(store_error)? {
+            let mut first_error = None;
+            for record in records::iter_records(self.root()).map_err(store_error)? {
+                let r = match record {
+                    Ok(r) => r,
+                    Err(e) => {
+                        first_error.get_or_insert_with(|| store_error(e));
+                        continue;
+                    }
+                };
                 if r["status"] == "armed"
                     && (r["actorSessionId"] == id
                         || capture::find(&r["statement"]["targets"], id).is_some())
                 {
                     let cid = text(&r["controllerId"]);
-                    self.reconcile(cid, None)?;
-                    self.announce(cid);
+                    match self.reconcile(cid, None) {
+                        Ok(_) => self.announce(cid),
+                        Err(e) => {
+                            first_error.get_or_insert(e);
+                        }
+                    }
                 }
             }
-            Ok(())
+            first_error.map_or(Ok(()), Err)
         })
     }
 }

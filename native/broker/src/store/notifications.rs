@@ -1,4 +1,6 @@
+pub(super) mod writer;
 use super::files;
+use super::lines::Version;
 use super::{
     Result, StoreError, complete_jsonl_lines, lines::Boundary, list, number, replay::Log, string,
     wire,
@@ -193,8 +195,14 @@ impl Controller {
     }
 }
 
+fn version(path: &Path) -> Result<Option<Version>> {
+    super::lines::version(path).map_err(|e| super::bindings::node::open(e, path))
+}
+
 pub struct OrchestratorNotificationStore {
     path: PathBuf,
+    version: Option<Version>,
+    uncertain: bool,
     record_ids: HashSet<String>,
     controllers: HashMap<String, Controller>,
     pub boundary: Boundary,
@@ -203,18 +211,36 @@ impl OrchestratorNotificationStore {
     pub fn load(directory: &Path) -> Result<Self> {
         let mut controllers = HashMap::<String, Controller>::new();
         let path = directory.join("orchestration/orchestrator-notifications-v1.jsonl");
+        let before = version(&path)?;
         let mut record_ids = HashSet::new();
         let boundary = read_notification_log(&path, |row| {
             record_ids.insert(string(&row, "recordId")?.to_owned());
             let id = string(row.get("notification").unwrap_or(&row), "controllerId")?;
             controllers.entry(id.to_owned()).or_default().apply(row)
+        })
+        .map_err(|e| {
+            if matches!(&e, StoreError::Io(io) if io.kind() == std::io::ErrorKind::IsADirectory) {
+                super::bindings::node::failure(e, "read", None)
+            } else {
+                super::bindings::node::open(e, &path)
+            }
         })?;
+        if version(&path)? != before {
+            return Err(StoreError::Changed(
+                "Notification journal changed during replay",
+            ));
+        }
         Ok(Self {
             path,
+            version: before,
+            uncertain: false,
             record_ids,
             controllers,
             boundary,
         })
+    }
+    pub(crate) fn current(&self) -> Result<bool> {
+        Ok(!self.uncertain && version(&self.path)? == self.version)
     }
     pub fn controllers(&self) -> Vec<&str> {
         let mut keys: Vec<_> = self.controllers.keys().map(String::as_str).collect();
@@ -274,8 +300,6 @@ pub enum Dedupe {
     Once,
     Replace,
 }
-/// A transaction owns a freshly replayed log under the state-directory writer.
-/// Discard the transaction on error, including an uncertain sync/close.
 impl OrchestratorNotificationStore {
     fn records(&self, cid: &str) -> impl Iterator<Item = &Value> {
         self.controllers
@@ -283,41 +307,6 @@ impl OrchestratorNotificationStore {
             .into_iter()
             .flat_map(|c| c.records.values())
     }
-    fn persist(&mut self, clock: &dyn Stamps, op: &str, mut payload: Value) -> Result<Value> {
-        let id = clock.id();
-        payload["schemaVersion"] = json!(1);
-        payload["recordId"] = json!(id);
-        payload["persistedAt"] = json!(clock.now());
-        payload["recordType"] = json!(format!("orchestrator-notification.{op}"));
-        let row = wire::parse("notification", &payload)?;
-        if self.record_ids.contains(&id) {
-            return Err(StoreError::diagnostic(
-                "DUPLICATE_RECORD_ID",
-                "Duplicate notification record ID",
-                None,
-            ));
-        }
-        let cid = string(row.get("notification").unwrap_or(&row), "controllerId")?;
-        let bytes = wire::line(&row)?;
-        let mut file = files::open_private_append_file(&self.path)?;
-        if self.boundary.tail_bytes != 0 {
-            // The re-encoded complete_bytes may include replacement characters.
-            file.set_len(self.boundary.committed_bytes)?;
-        }
-        file.write_all(&bytes)?;
-        files::sync_and_close(file)?;
-        self.boundary.tail_bytes = 0;
-        self.boundary.committed_bytes += bytes.len() as u64;
-        self.boundary.complete_bytes += bytes.len() as u64;
-        self.boundary.lines += 1;
-        self.record_ids.insert(id);
-        self.controllers
-            .entry(cid.to_owned())
-            .or_default()
-            .apply(row.clone())?;
-        Ok(row)
-    }
-
     pub(crate) fn append(
         &mut self,
         clock: &dyn Stamps,
@@ -450,22 +439,6 @@ impl OrchestratorNotificationStore {
             )?;
         }
         Ok(())
-    }
-    pub(crate) fn consume(&mut self, clock: &dyn Stamps, cid: &str, key: &str) -> Result<bool> {
-        let Some(id) = self
-            .records(cid)
-            .find(|r| pending(r) && r["dedupeKey"] == key)
-            .map(|r| r["id"].clone())
-        else {
-            return Ok(false);
-        };
-        // A crash between these two syncs must leave the target pending.
-        self.persist(
-            clock,
-            "deliver",
-            json!({"controllerId":cid,"ids":[id],"via":"wait","at":clock.now()}),
-        )?;
-        self.ack(clock, cid, 0, Some(&[id]))
     }
     pub(crate) fn notice(&mut self, clock: &dyn Stamps, cid: &str, cursor: u64) -> Result<()> {
         check(

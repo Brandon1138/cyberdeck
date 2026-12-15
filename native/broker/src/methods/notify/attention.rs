@@ -259,7 +259,16 @@ impl Feed {
         let reason = "Orchestrator turn cancelled after arming";
         if self.predecessor(r)? {
             if cancelled()? {
-                return Ok(self.cancelled(r, reason));
+                // successionWait preserves historical wake evidence, including
+                // its hold reason, even when the actor cancelled after arming.
+                let at = self.now();
+                let mut next = r.clone();
+                remove(&mut next, &["pendingIntent"]);
+                next["status"] = json!("cancelled");
+                next["cancelledAt"] = json!(at);
+                next["updatedAt"] = json!(at);
+                next["cancelReason"] = json!(reason);
+                return Ok(next);
             }
             let mut next = r.clone();
             next["recovery"] = json!("held-missing-process");

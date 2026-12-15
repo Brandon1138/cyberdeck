@@ -17,10 +17,8 @@ impl Feed {
             if wake != request.get("wake").is_some() || wake && request["actorSessionId"] != id {
                 return Err(internal("Invalid broker wake context"));
             }
-            let mut store = InstructionStore::new(self.root());
-            let prior = store
-                .list(Some(id))
-                .map_err(internal)?
+            let prior = self
+                .instruction_list(Some(id))?
                 .into_iter()
                 .find(|r| r["messageId"] == request["messageId"]);
             let r = if let Some(row) = prior {
@@ -50,19 +48,18 @@ impl Feed {
                 row["updatedAt"] = json!(now);
                 row["brokerOwned"] = json!(true);
                 row["hop"] = json!(0);
-                self.put(&mut store, &row)?
+                self.put(&row)?
             };
             self.flush_instructions(id)?;
-            Ok(store.get(text(&r["id"])).map_err(internal)?.unwrap_or(r))
+            Ok(self.instruction(text(&r["id"]))?.unwrap_or(r))
         })
     }
 
     pub fn flush_instructions(&self, id: &str) -> Result<Vec<Value>> {
         self.serialized(|| {
-            let mut store = InstructionStore::new(self.root());
             // P2-MERGE(p2-strigoi): reserve resident routing key before selecting
             // unsettled records and delegate generation-specific attempts below.
-            let records = store.list(Some(id)).map_err(internal)?;
+            let records = self.instruction_list(Some(id))?;
             if records.iter().any(|r| {
                 target(r) == id && r.get("logicalRecipient").is_some() && r["status"] == "rendered"
             }) {
@@ -82,7 +79,7 @@ impl Feed {
                         head["holdReason"].as_str().unwrap_or("composer-occupied")
                     };
                     if wake && hold == "human-controller" {
-                        results.push(self.try_deliver(&mut store, r)?);
+                        results.push(self.try_deliver(r)?);
                     } else {
                         remove(&mut r, &["holdDetail"]);
                         extend(&mut r, head, &["holdDetail"]);
@@ -91,11 +88,11 @@ impl Feed {
                         } else {
                             json!(hold)
                         };
-                        results.push(self.persist(&mut store, r, "queued")?);
+                        results.push(self.persist(r, "queued")?);
                     }
                     continue;
                 }
-                let row = self.try_deliver(&mut store, r)?;
+                let row = self.try_deliver(r)?;
                 let bypass = row.get("workflowRunId").is_some()
                     && row["holdReason"] == "STRIGOI_WORKFLOW_CONTINUATION_REQUIRED"
                     && row.get("renderedAt").is_none()
@@ -112,15 +109,15 @@ impl Feed {
         })
     }
 
-    fn persist(&self, store: &mut InstructionStore, mut r: Value, state: &str) -> MethodResult {
+    fn persist(&self, mut r: Value, state: &str) -> MethodResult {
         if state != "queued" || eligible(&r) {
             r["status"] = json!(state);
         }
         r["updatedAt"] = json!(self.now());
-        self.put(store, &r)
+        self.put(&r)
     }
 
-    pub(super) fn try_deliver(&self, store: &mut InstructionStore, mut r: Value) -> MethodResult {
+    pub(super) fn try_deliver(&self, mut r: Value) -> MethodResult {
         let sources = self.sources();
         let id = target(&r).to_owned();
         let worker = match sources.model.feed_session(&id) {
@@ -136,7 +133,7 @@ impl Feed {
                     return Ok(r);
                 }
                 r["holdReason"] = json!("worker-terminal");
-                return self.persist(store, r, "undelivered");
+                return self.persist(r, "undelivered");
             };
             if w["initialInstructionId"] == r["id"]
                 && num(&w["pid"]) > 0
@@ -145,17 +142,17 @@ impl Feed {
                 remove(&mut r, &["holdReason"]);
                 r["expectedTurn"] = json!(1);
                 r["renderedAt"] = w["updatedAt"].clone();
-                return self.persist(store, r, "rendered");
+                return self.persist(r, "rendered");
             }
             r["holdReason"] = json!("provider-starting");
-            return self.persist(store, r, "queued");
+            return self.persist(r, "queued");
         }
         if r.get("deliveryAttemptAt").is_some() {
             r["holdReason"] = json!("delivery-outcome-unknown");
             r["holdDetail"] = json!(
                 "Delivery attempt has no durable outcome. Inspect this instruction ID in the worker transcript before retrying; text will not be resent automatically"
             );
-            return self.persist(store, r, "queued");
+            return self.persist(r, "queued");
         }
         if r.get("logicalRecipient").is_some()
             || r.get("submissionAttempt").is_some()
@@ -172,7 +169,7 @@ impl Feed {
             r["holdDetail"] = json!(
                 "Broker recovery lost the process generation. Resume this same session to retry the retained instruction; no replacement or automatic restart is performed"
             );
-            return self.persist(store, r, "queued");
+            return self.persist(r, "queued");
         }
         let source = if r["brokerOwned"] == true {
             "broker"
@@ -186,16 +183,16 @@ impl Feed {
         let mut attempt = r.clone();
         attempt["deliveryAttemptAt"] = json!(at);
         attempt["updatedAt"] = json!(self.now());
-        self.put(store, &attempt)?;
+        self.put(&attempt)?;
         let Some(w) = worker else {
             r["holdReason"] = json!("worker-terminal");
-            return self.persist(store, r, "undelivered");
+            return self.persist(r, "undelivered");
         };
         if r["submissionKind"] == "wake"
             && let Some((reason, obsolete)) = self.wake_hold(&r)?
         {
             r["holdReason"] = json!(reason);
-            return self.persist(store, r, if obsolete { "cancelled" } else { "queued" });
+            return self.persist(r, if obsolete { "cancelled" } else { "queued" });
         }
         // P2-MERGE(p2-strigoi): wrap final admission in the resident gate.
         // P2-MERGE(p2-replay): persist the engine's instruction-state observation
@@ -229,7 +226,7 @@ impl Feed {
                     }
                 };
                 r["holdReason"] = json!(reason);
-                return self.persist(store, r, state);
+                return self.persist(r, state);
             }
         };
         let state = text(&result["state"]);
@@ -254,13 +251,12 @@ impl Feed {
             }
             _ => return Err(internal("Invalid delivery receipt")),
         }
-        self.persist(store, r, state)
+        self.persist(r, state)
     }
 
     pub fn recover_launch_instructions(&self) -> Result<()> {
         self.serialized(|| {
-            let mut store = InstructionStore::new(self.root());
-            for mut row in store.list_unsettled().map_err(internal)? {
+            for mut row in self.unsettled()? {
                 let Some(native) = row["launch"].as_bool() else {
                     continue;
                 };
@@ -282,16 +278,12 @@ impl Feed {
                             }
                             row["completedAt"] = json!(at);
                         }
-                        self.persist(
-                            &mut store,
-                            row,
-                            if cancelled { "cancelled" } else { "completed" },
-                        )?;
+                        self.persist(row, if cancelled { "cancelled" } else { "completed" })?;
                         continue;
                     }
                     if self.runtime.recovery_pending(&id) {
                         row["holdReason"] = json!("native-recovery-unavailable");
-                        self.persist(&mut store, row, "queued")?;
+                        self.persist(row, "queued")?;
                         continue;
                     }
                 }
@@ -299,13 +291,13 @@ impl Feed {
                 match sources.model.feed_session(&id) {
                     Ok(w) if matches!(text(&w["executionState"]), "starting" | "active") => {
                         if eligible(&row) {
-                            self.try_deliver(&mut store, row)?;
+                            self.try_deliver(row)?;
                         }
                     }
                     Err(e) if e.code != "SESSION_NOT_FOUND" => return Err(e),
                     _ => {
                         row["holdReason"] = json!("worker-terminal");
-                        self.persist(&mut store, row, "undelivered")?;
+                        self.persist(row, "undelivered")?;
                     }
                 }
             }

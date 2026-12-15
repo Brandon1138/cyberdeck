@@ -1,5 +1,5 @@
 //! Provider-hook sidecars are private and atomically visible, intentionally unsynced.
-use super::{Result, StoreError, attention, files, wire};
+use super::{Result, StoreError, attention, bindings::node, files, wire};
 use crate::jsjson;
 use serde_json::Value;
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
@@ -10,7 +10,8 @@ pub(crate) fn rewrite(root: &Path, session: &str, notice: Option<&Value>) -> Res
     let dir = parent.join(session);
     let path = dir.join("notice.json");
     let Some(row) = notice else {
-        files::optional(fs::remove_file(path))?;
+        files::optional(fs::remove_file(&path))
+            .map_err(|e| node::failure(e.into(), "unlink", Some(&path)))?;
         return Ok(());
     };
     if row["sessionId"] != session {
@@ -19,21 +20,33 @@ pub(crate) fn rewrite(root: &Path, session: &str, notice: Option<&Value>) -> Res
         ));
     }
     let body = jsjson::stringify(row)?;
-    files::ensure_private_directory(&parent)?;
-    files::ensure_private_directory(&dir)?;
+    for directory in [&parent, &dir] {
+        files::ensure_private_directory(directory)
+            .map_err(|e| node::failure(e, "mkdir", Some(directory)))?;
+    }
     let tmp = dir.join(format!(".notice.json.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
     let result = (|| {
-        file.write_all(body.as_bytes())?;
-        files::close(file)?;
-        fs::rename(&tmp, path)?;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| node::failure(e.into(), "open", Some(&tmp)))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| node::failure(e.into(), "write", None))?;
+        files::close(file).map_err(|e| node::failure(e, "close", None))?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            let error = node::failure(e.into(), "rename", Some(&tmp));
+            if let StoreError::Diagnostic { code, message, .. } = error {
+                StoreError::diagnostic(code, format!("{message} -> '{}'", path.display()), None)
+            } else {
+                error
+            }
+        })?;
         Ok(())
     })();
-    files::optional(fs::remove_file(tmp))?;
+    files::optional(fs::remove_file(&tmp))
+        .map_err(|e| node::failure(e.into(), "unlink", Some(&tmp)))?;
     result
 }
 

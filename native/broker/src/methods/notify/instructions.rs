@@ -15,22 +15,41 @@ fn can_cancel(r: &Value) -> bool {
         && r["submissionAttempt"]["outcome"] != "unknown"
 }
 
+fn instruction_error(e: store::StoreError) -> RpcError {
+    match e {
+        store::StoreError::Diagnostic { .. } => store_error(e),
+        _ => internal(e),
+    }
+}
+
 impl Feed {
-    // Share the read model's file-identity-checked ValidatedJournal across
-    // controllers. Cold-start wake recovery must not replay it per controller.
+    // Keep guards inside selectors. Observing an append may synchronously
+    // trigger another queue operation or read the very same mailbox.
+    pub(super) fn instruction_list(&self, target: Option<&str>) -> Result<Vec<Value>> {
+        self.instructions
+            .lock()
+            .list(target)
+            .map_err(instruction_error)
+    }
+    pub(super) fn instruction(&self, id: &str) -> Result<Option<Value>> {
+        self.instructions.lock().get(id).map_err(instruction_error)
+    }
+    pub(super) fn unsettled(&self) -> Result<Vec<Value>> {
+        self.instructions
+            .lock()
+            .list_unsettled()
+            .map_err(instruction_error)
+    }
     pub(super) fn mailbox(&self, actor: &str) -> Result<Vec<Value>> {
-        let list = self
-            .sources()
-            .model
-            .instructions(&json!({"targetSessionId":actor}))?;
-        match list {
-            Value::Array(rows) => Ok(rows),
-            _ => Err(internal("Expected an instruction list")),
-        }
+        self.instruction_list(Some(actor))
     }
 
-    pub(super) fn put(&self, store: &mut InstructionStore, row: &Value) -> MethodResult {
-        let record = store.put(row).map_err(internal)?;
+    pub(super) fn put(&self, row: &Value) -> MethodResult {
+        let record = self
+            .instructions
+            .lock()
+            .put(row)
+            .map_err(instruction_error)?;
         // P2-MERGE(p2-startup): record instruction activity for the parsed snapshot
         // after append fsync, before notifying the producer. Ignore activity failures.
         self.observe_instruction(&record);
@@ -38,14 +57,9 @@ impl Feed {
     }
 
     pub(super) fn withdraw(&self, p: &Value) -> MethodResult {
-        let mut store = InstructionStore::new(self.root());
-        let Some(mut r) = store
-            .get(text(&p["instructionId"]))
-            .map_err(internal)?
-            .filter(|r| {
-                r["targetSessionId"] == p["targetSessionId"] || target(r) == p["targetSessionId"]
-            })
-        else {
+        let Some(mut r) = self.instruction(text(&p["instructionId"]))?.filter(|r| {
+            r["targetSessionId"] == p["targetSessionId"] || target(r) == p["targetSessionId"]
+        }) else {
             return Ok(json!({"outcome":"NOT_FOUND"}));
         };
         if r["targetSessionId"] != p["targetSessionId"] || r["messageId"] != p["messageId"] {
@@ -59,7 +73,7 @@ impl Feed {
             r["status"] = json!("cancelled");
             r["withdrawal"] = json!({"kind":"operator","reason":p["reason"],"authority":p["authority"],"at":self.now()});
             r["updatedAt"] = json!(self.now());
-            r = self.put(&mut store, &r)?;
+            r = self.put(&r)?;
         }
         Ok(json!({"outcome":"CANCELLED","instruction":r}))
     }
@@ -70,11 +84,7 @@ impl Feed {
         let session = text(&update["sessionId"]);
         let state = text(&update["state"]);
         self.serialized(|| {
-            let mut store = InstructionStore::new(self.root());
-            let Some(mut r) = store
-                .get(text(&update["instructionId"]))
-                .map_err(internal)?
-            else {
+            let Some(mut r) = self.instruction(text(&update["instructionId"]))? else {
                 return Ok(());
             };
             let old = text(&r["status"]);
@@ -121,7 +131,7 @@ impl Feed {
             if state == "completed" {
                 r["completedAt"] = update["at"].clone();
             }
-            self.put(&mut store, &r)?;
+            self.put(&r)?;
             Ok(())
         })?;
         if reached(state) {
@@ -131,28 +141,23 @@ impl Feed {
     }
 
     pub fn recover_pending_instructions(&self) -> Result<()> {
-        let pending = InstructionStore::new(self.root())
-            .list_unsettled()
-            .map_err(internal)?;
-        let mut sessions = indexmap::IndexSet::new();
+        let pending = self.unsettled()?;
+        let mut sessions = indexmap::IndexMap::<&str, Vec<&Value>>::new();
         for r in &pending {
             if r.get("launch").is_none()
                 && r.get("logicalRecipient").is_none()
                 && rows(&r["continuations"]).is_empty()
                 && r.get("submissionAttempt").is_none()
             {
-                sessions.insert(text(&r["targetSessionId"]));
+                sessions
+                    .entry(text(&r["targetSessionId"]))
+                    .or_default()
+                    .push(r);
             }
         }
-        for session in sessions {
+        for (session, records) in sessions {
             let ledger = self.ledger(session)?;
-            for r in pending.iter().filter(|r| {
-                r["targetSessionId"] == session
-                    && r.get("launch").is_none()
-                    && r.get("logicalRecipient").is_none()
-                    && rows(&r["continuations"]).is_empty()
-                    && r.get("submissionAttempt").is_none()
-            }) {
+            for r in records {
                 let Some(t) = rows(&ledger["instructionTargets"])
                     .iter()
                     .find(|t| t["instructionId"] == r["id"])
@@ -176,11 +181,11 @@ impl Feed {
         Ok(())
     }
 
-    pub(super) fn withdraw_wake(&self, store: &mut InstructionStore, mut row: Value) -> Result<()> {
+    pub(super) fn withdraw_wake(&self, mut row: Value) -> Result<()> {
         if can_cancel(&row) {
             row["status"] = json!("cancelled");
             row["updatedAt"] = json!(self.now());
-            self.put(store, &row)?;
+            self.put(&row)?;
         }
         Ok(())
     }
@@ -195,10 +200,7 @@ impl Feed {
         let row = self.serialized(|| self.accept(&p, None))?;
         // P2-MERGE(p2-strigoi): defer flush until nested admission is released.
         self.flush_instructions(id)?;
-        Ok(InstructionStore::new(self.root())
-            .get(text(&row["id"]))
-            .map_err(internal)?
-            .unwrap_or(row))
+        Ok(self.instruction(text(&row["id"]))?.unwrap_or(row))
     }
 
     /// Called by activation before the launch target exists in the catalog.
@@ -239,9 +241,8 @@ impl Feed {
                 "Target thread is outside this orchestrator's enqueue grant",
             ));
         }
-        let mut store = InstructionStore::new(self.root());
         let target = text(&p["targetSessionId"]);
-        let existing = store.list(Some(target)).map_err(internal)?;
+        let existing = self.instruction_list(Some(target))?;
         let mut row = p.clone();
         if row.get("messageId").is_none() {
             row["messageId"] = json!(self.clock.id());
@@ -265,7 +266,7 @@ impl Feed {
         } else {
             row["id"] = json!(self.clock.id());
         }
-        self.put(&mut store, &row)
+        self.put(&row)
     }
 
     /// Only the trusted resident router supplies the actor resolver. A replay
@@ -278,20 +279,19 @@ impl Feed {
     ) -> MethodResult {
         self.serialized(|| {
             let message = message.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}');
-            let mut store = InstructionStore::new(self.root());
-            let prior = store.list(None).map_err(internal)?.into_iter().find(|r| r.get("logicalRecipient").is_some() && r["messageId"] == message_id);
+            let prior = self.instruction_list(None)?.into_iter().find(|r| r.get("logicalRecipient").is_some() && r["messageId"] == message_id);
             if let Some(r) = prior {
                 if r["message"] != message {
                     return Err(RpcError::new("STRIGOI_MESSAGE_CONFLICT", "Message ID reused"));
                 }
-                return self.put(&mut store, &r);
+                return self.put(&r);
             }
             let actor = resolve()?;
             let at = self.now();
             let row = json!({"id":self.clock.id(),"actorSessionId":actor,"targetSessionId":actor,
                 "message":message,"messageId":message_id,"logicalRecipient":{"kind":"resident","key":"resident:strigoi"},
                 "status":"accepted","createdAt":at,"updatedAt":at});
-            self.put(&mut store, &row)
+            self.put(&row)
         })
     }
 
@@ -302,14 +302,13 @@ impl Feed {
         edit: impl FnOnce(&mut Value) -> Result<bool>,
     ) -> Result<()> {
         self.serialized(|| {
-            let mut store = InstructionStore::new(self.root());
-            if let Some(mut row) = store.get(id).map_err(internal)?
+            if let Some(mut row) = self.instruction(id)?
                 && edit(&mut row)?
             {
                 if row["id"] != id {
                     return Err(internal("INSTRUCTION_ORIGINAL_IMMUTABLE"));
                 }
-                self.put(&mut store, &row)?;
+                self.put(&row)?;
             }
             Ok(())
         })
