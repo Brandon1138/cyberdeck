@@ -1,5 +1,8 @@
-//! Writable activity endpoint. Only lifecycle recovery has a writer to register.
-use super::invalid;
+//! Writable activity endpoints share the recorder recovered by lifecycle startup.
+use super::{
+    invalid,
+    sessions::{self, Schema},
+};
 use crate::{
     jsjson,
     projection::{context::ReadContext, sessions::valid_uuid, shared::Cache},
@@ -145,21 +148,46 @@ pub fn pin(
     Ok(json!({"runId":run,"pinned":pinned}))
 }
 
+pub(super) const READ_METHODS: &[&str] =
+    &["activity.read", "activity.readSession", "activity.health"];
+const PIN: &str = "activity.pin";
+
+fn read(store: &mut AgentActivityStore, method: &str, params: &RawValue) -> MethodResult {
+    let events = match method {
+        "activity.health" => return store.health().map_err(error),
+        "activity.read" => {
+            let p = Schema::Activity.parse(params)?;
+            store.read(&p.id, p.after, p.limit)
+        }
+        "activity.readSession" => {
+            let p = Schema::ActivitySession.parse(params)?;
+            store.read_session(&p.id, p.after, p.limit)
+        }
+        _ => unreachable!("only activity reads are registered here"),
+    }
+    .map_err(error)?;
+    // As in activity-methods.ts, sample health after the page (which may recover).
+    let mut page = json!({});
+    page["events"] = Value::Array(events);
+    page["health"] = store.health().map_err(error)?;
+    Ok(page)
+}
+
 type Reply = oneshot::Sender<MethodResult>;
-type Writer = Box<dyn FnMut(&RawValue) -> MethodResult + Send>;
+type Writer = Box<dyn FnMut(&'static str, &RawValue) -> MethodResult + Send>;
 
 // Exactly one owner is either parked here or draining the FIFO. Enqueue
 // synchronously during dispatch, before scheduling any blocking work.
-struct PinQueue {
+struct ActivityQueue {
     idle: Option<Writer>,
-    pending: std::collections::VecDeque<(Box<RawValue>, Reply)>,
+    pending: std::collections::VecDeque<(&'static str, Box<RawValue>, Reply)>,
     replies: std::collections::HashMap<Uuid, oneshot::Receiver<()>>,
 }
 
 // FuturesUnordered may poll an already completed second job before the
 // first one's waker runs. Gate replies per connection, never the writer.
 struct ReplyTurn {
-    queue: Arc<parking_lot::Mutex<PinQueue>>,
+    queue: Arc<parking_lot::Mutex<ActivityQueue>>,
     connection: Uuid,
     done: oneshot::Sender<()>,
 }
@@ -177,9 +205,9 @@ impl Drop for ReplyTurn {
     }
 }
 
-impl PinQueue {
+impl ActivityQueue {
     fn new(
-        writer: impl FnMut(&RawValue) -> MethodResult + Send + 'static,
+        writer: impl FnMut(&'static str, &RawValue) -> MethodResult + Send + 'static,
     ) -> Arc<parking_lot::Mutex<Self>> {
         Arc::new(parking_lot::Mutex::new(Self {
             idle: Some(Box::new(writer)),
@@ -191,6 +219,7 @@ impl PinQueue {
     fn submit(
         queue: &Arc<parking_lot::Mutex<Self>>,
         connection: Uuid,
+        method: &'static str,
         params: Box<RawValue>,
     ) -> impl Future<Output = MethodResult> + use<> {
         let (reply, result) = oneshot::channel();
@@ -202,20 +231,20 @@ impl PinQueue {
             connection,
             done,
         };
-        state.pending.push_back((params, reply));
+        state.pending.push_back((method, params, reply));
         if let Some(mut writer) = state.idle.take() {
             let queue = queue.clone();
             tokio::task::spawn_blocking(move || {
                 loop {
                     let mut state = queue.lock();
-                    let Some((params, reply)) = state.pending.pop_front() else {
+                    let Some((method, params, reply)) = state.pending.pop_front() else {
                         state.idle = Some(writer);
                         return;
                     };
                     drop(state);
                     // Send before starting the next operation. A disconnected
                     // client cannot cancel admitted writes or stall the queue.
-                    let _ = reply.send(writer(&params));
+                    let _ = reply.send(writer(method, &params));
                 }
             });
         }
@@ -237,23 +266,40 @@ pub(crate) fn register(
     store: Option<AgentActivityStore>,
     lock: Arc<impl Send + Sync + 'static>,
 ) {
-    let queue = pin_queue(registry.reads(ctx), store, lock);
-    registry.register(
-        "activity.pin",
-        move |connection: crate::server::Connection, params: Box<RawValue>| {
-            PinQueue::submit(&queue, connection.id, params)
-        },
-    );
+    let shared = registry.reads(ctx);
+    let reads = if store.is_some() {
+        READ_METHODS
+    } else {
+        sessions::register_activity_fallback(registry, shared.clone());
+        &[]
+    };
+    let queue = activity_queue(shared, store, lock);
+    for method in std::iter::once(PIN).chain(reads.iter().copied()) {
+        let queue = queue.clone();
+        registry.register(
+            method,
+            move |connection: crate::server::Connection, params: Box<RawValue>| {
+                ActivityQueue::submit(&queue, connection.id, method, params)
+            },
+        );
+    }
 }
 
-fn pin_queue(
+fn activity_queue(
     shared: Arc<crate::projection::shared::Shared>,
     mut store: Option<AgentActivityStore>,
     lock: Arc<impl Send + Sync + 'static>,
-) -> Arc<parking_lot::Mutex<PinQueue>> {
-    PinQueue::new(move |params| {
+) -> Arc<parking_lot::Mutex<ActivityQueue>> {
+    ActivityQueue::new(move |method, params| {
         // Keep broker exclusion through the final fsync even on disconnect.
         let _guard = &lock;
+        if method != PIN {
+            return read(
+                store.as_mut().expect("registered with recorder"),
+                method,
+                params,
+            );
+        }
         let result = pin(store.as_mut(), params)?;
         shared.invalidate(Cache::Replay);
         Ok(result)
@@ -283,12 +329,12 @@ mod tests {
         });
         let store = AgentActivityStore::open_writable(&home.path().join("activity")).unwrap();
         let sessions = Sessions::open(ctx).unwrap();
-        let queue = pin_queue(sessions.shared.clone(), Some(store), Arc::new(()));
+        let queue = activity_queue(sessions.shared.clone(), Some(store), Arc::new(()));
         let pins = expected();
         let id = pins["runId"].as_str().unwrap();
         for (i, snapshot) in pins["snapshots"].as_array().unwrap().iter().enumerate() {
             if i != 0 {
-                let reply = PinQueue::submit(&queue, Uuid::nil(), request(id, i == 1))
+                let reply = ActivityQueue::submit(&queue, Uuid::nil(), PIN, request(id, i == 1))
                     .await
                     .unwrap();
                 assert_eq!(reply, json!({"runId":id,"pinned":i == 1}));
@@ -315,7 +361,7 @@ mod tests {
         let (entered, waiting) = oneshot::channel();
         let mut first = Some(entered);
         let (release, barrier) = std::sync::mpsc::channel();
-        let queue = PinQueue::new(move |raw| {
+        let queue = ActivityQueue::new(move |_, raw| {
             if let Some(entered) = first.take() {
                 entered.send(()).unwrap();
                 barrier
@@ -326,7 +372,7 @@ mod tests {
         });
         let mut replies = FuturesUnordered::new();
         let enqueue = |i| {
-            let job = PinQueue::submit(&queue, Uuid::nil(), request(id, i % 2 == 1));
+            let job = ActivityQueue::submit(&queue, Uuid::nil(), PIN, request(id, i % 2 == 1));
             async move { (i, job.await.unwrap()) }
         };
         let first = enqueue(1);
@@ -352,3 +398,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod read_tests;

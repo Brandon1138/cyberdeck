@@ -22,7 +22,7 @@ use crate::projection::{
 use crate::protocol::{MethodResult, RpcError};
 use crate::server::{Connection, MethodRegistry};
 use crate::store::{SessionStore, StoreError};
-use params::Schema;
+pub(super) use params::Schema;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -34,6 +34,13 @@ use tokio::sync::OnceCell;
 pub(crate) fn register_loaded(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
     let catalog = SessionStore::new(&sessions.shared.ctx.state_dir);
     register_loaded_with_catalog(registry, sessions, catalog);
+}
+
+/// Recorder open failed. Reuse the shadow projection on this registry's stores.
+pub(super) fn register_activity_fallback(registry: &mut MethodRegistry, stores: Arc<Shared>) {
+    install(registry, stores, OnceCell::new(), None, |method| {
+        super::activity::READ_METHODS.contains(&method)
+    });
 }
 
 /// P2-MERGE(p2-startup): keep the same exclusive writer through startup
@@ -48,18 +55,20 @@ pub fn register_loaded_with_catalog(
         sessions.shared.ctx.state_dir,
         "mixed catalog roots"
     );
+    // Writable startup installs activity routes after recorder reconciliation.
     install(
         registry,
         sessions.shared.clone(),
         OnceCell::new_with(Some(sessions)),
         Some(catalog),
+        |method| !super::activity::READ_METHODS.contains(&method),
     );
 }
 
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
     let stores = registry.reads(ctx);
     let catalog = SessionStore::new(&stores.ctx.state_dir);
-    install(registry, stores, OnceCell::new(), Some(catalog));
+    install(registry, stores, OnceCell::new(), Some(catalog), |_| true);
 }
 
 /// P2-MERGE(p2-startup): use this registration instead of register_loaded
@@ -70,6 +79,7 @@ pub fn register_loaded_shadow(registry: &mut MethodRegistry, sessions: Arc<Sessi
         sessions.shared.clone(),
         OnceCell::new_with(Some(sessions)),
         None,
+        |_| true,
     );
 }
 
@@ -86,6 +96,7 @@ fn install(
     stores: Arc<Shared>,
     initial: OnceCell<Arc<Sessions>>,
     catalog: Option<SessionStore>,
+    include: fn(&str) -> bool,
 ) {
     let shared = Arc::new(initial);
     // One Clients per registry (p2fix-jobs); orchestrator writes reach it
@@ -103,7 +114,7 @@ fn install(
     } else {
         &[]
     };
-    for &method in METHODS.iter().chain(additional) {
+    for &method in METHODS.iter().chain(additional).filter(|m| include(m)) {
         let writers = writers.clone();
         let shared = shared.clone();
         let clients = clients.clone();
