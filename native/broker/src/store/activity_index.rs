@@ -46,7 +46,12 @@ impl ActivityDiskIndex {
         } else {
             Connection::open("")?
         };
-        db.execute_batch("PRAGMA page_size=1024; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
+        // The startup rebuild inserts random-key rows into a ~60 MB file. A 2 MiB
+        // cache spills pages on almost every insert, so a named index builds with
+        // 32 MiB and drops back to TS's 2 MiB (releasing it) at commit.
+        let cache = if directory.is_some() { -32768 } else { -2048 };
+        db.execute_batch(&format!("PRAGMA cache_size={cache};"))?;
+        db.execute_batch("PRAGMA page_size=1024; PRAGMA temp_store=FILE;
           PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
           CREATE TABLE activity(sequence INTEGER PRIMARY KEY, source BLOB UNIQUE NOT NULL, run BLOB NOT NULL,
             segment INTEGER NOT NULL, offset INTEGER NOT NULL, bytes INTEGER NOT NULL, observed REAL NOT NULL,
@@ -59,6 +64,12 @@ impl ActivityDiskIndex {
     }
     pub fn commit(&self) -> Result<()> {
         Ok(self.0.execute_batch("COMMIT")?)
+    }
+    /// Commit the open-time rebuild and return to the steady-state cache.
+    pub fn commit_rebuild(&self) -> Result<()> {
+        Ok(self
+            .0
+            .execute_batch("COMMIT; PRAGMA cache_size=-2048; PRAGMA shrink_memory;")?)
     }
     pub fn bytes(&self) -> Result<u64> {
         Ok(self

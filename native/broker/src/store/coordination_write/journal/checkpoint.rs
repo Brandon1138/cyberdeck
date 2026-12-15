@@ -142,7 +142,12 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 
 fn compact(path: &Path) -> Result<Option<u64>> {
     let source = File::open(path)?;
-    source.set_permissions(Permissions::from_mode(0o600))?;
+    // chmod updates ctime even when the mode is unchanged, and a changed
+    // version makes the writer re-parse the whole journal after a checkpoint
+    // that wrote nothing. The resulting mode is identical either way.
+    if source.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+        source.set_permissions(Permissions::from_mode(0o600))?;
+    }
     files::close(source)?;
     let before = Version::from(fs::metadata(path)?);
     let spans = bounds(path)?;

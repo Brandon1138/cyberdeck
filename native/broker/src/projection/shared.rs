@@ -33,6 +33,10 @@ pub(crate) struct Shared {
     catalog: Mutex<Option<Arc<Catalog>>>,
     replay: Mutex<Option<Replay>>,
     pub(crate) publication: std::sync::OnceLock<Publication>,
+    /// The one coordination writer session for this state root. Startup
+    /// migration, liveness observation and lease methods share its validated
+    /// replay and checkpoint policy instead of each re-parsing the journal.
+    pub(crate) coordination: crate::store::coordination_write::Writer,
     generations: [AtomicU64; 3],
 }
 
@@ -101,6 +105,7 @@ impl Shared {
             catalog: Mutex::default(),
             replay: Mutex::default(),
             publication: Default::default(),
+            coordination: Default::default(),
             generations: Default::default(),
         })
     }
