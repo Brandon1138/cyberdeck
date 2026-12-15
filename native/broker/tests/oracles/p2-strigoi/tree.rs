@@ -73,7 +73,11 @@ pub(super) fn compare(actual: &Tree, want: &Tree) {
     );
     for (name, (mode, body, link)) in want {
         assert_eq!(&actual[name].2, link, "link {name}");
-        assert_eq!(actual[name].0, *mode, "mode {name}");
+        // Symlink permission bits are platform noise: Linux always reports
+        // 0777, macOS applies the umask. Neither uses them for access.
+        if link.is_none() {
+            assert_eq!(actual[name].0, *mode, "mode {name}");
+        }
         let got = &actual[name].1;
         if got != body {
             let show =
