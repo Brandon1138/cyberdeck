@@ -15,12 +15,18 @@ use std::{
 };
 use uuid::Uuid;
 
+use super::jobs::schema::uuid as valid_uuid;
 mod archive;
 mod artifact;
+mod errors;
+pub(crate) use errors::rpc_code;
 mod evidence;
 mod observation;
 mod packets;
 mod prompt;
+#[cfg(test)]
+mod reader_tests;
+mod readers;
 mod recovery;
 mod schema;
 mod sources;
@@ -78,6 +84,7 @@ struct Authority {
     serial: ReentrantMutex<()>,
     deleting: Mutex<HashSet<String>>,
     held: std::sync::atomic::AtomicBool,
+    readers: std::sync::OnceLock<Arc<readers::Readers>>,
 }
 static OWNERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Authority>>>> = LazyLock::new(Default::default);
 
@@ -258,6 +265,7 @@ pub struct StrigoiStore {
     dir: PathBuf,
     env: Arc<dyn Environment>,
     owner: Arc<Authority>,
+    readers: Arc<readers::Readers>,
     pins_changed: Box<dyn Fn() + Send + Sync>,
     records: Mutex<ValidatedJournal<Records>>,
     bindings: Mutex<super::OrchestratorStore>,
@@ -279,6 +287,10 @@ impl StrigoiStore {
         *slot = Arc::downgrade(&owner);
         Self {
             env,
+            readers: owner
+                .readers
+                .get_or_init(|| Arc::new(readers::Readers::new(&root)))
+                .clone(),
             owner,
             pins_changed: Box::new(|| {}),
             records: Mutex::new(ValidatedJournal::new(dir.join("records.jsonl"), Records)),
@@ -318,7 +330,11 @@ impl StrigoiStore {
             })?;
         // R2 checks the current resident against the ordinary log on every
         // selection, even when the resident inode has not changed.
-        let current = self.bindings.lock().resident_state()?;
+        let current = self
+            .bindings
+            .lock()
+            .resident_state()
+            .map_err(errors::ordinary)?;
         if current["activeBinding"] != active {
             return Err(StoreError::Changed("Resident changed during validation"));
         }
@@ -404,7 +420,8 @@ impl StrigoiStore {
                 && self
                     .bindings
                     .lock()
-                    .find_by_session_id(session)?
+                    .find_by_session_id(session)
+                    .map_err(errors::ordinary)?
                     .is_some_and(|b| b["kind"] != "resident")
             {
                 return Err(diagnostic(

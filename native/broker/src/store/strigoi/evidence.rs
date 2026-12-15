@@ -14,7 +14,7 @@ fn safety(body: &[u8]) -> Result<Value> {
     let retained = list(state, "retainedSessionIds");
     let mut ids = HashSet::new();
     for id in retained {
-        require(id.as_str().is_some_and(wire::uuid))?;
+        require(id.as_str().is_some_and(valid_uuid))?;
         ids.insert(id.as_str());
     }
     let mut deletions = Vec::new();
@@ -23,7 +23,7 @@ fn safety(body: &[u8]) -> Result<Value> {
         let phase = string(deletion, "phase")?;
         require(
             deletion.as_object().is_some_and(|o| o.len() == 2)
-                && wire::uuid(id)
+                && valid_uuid(id)
                 && ids.insert(Some(id))
                 && matches!(phase, "complete" | "pending"),
         )?;
@@ -38,14 +38,10 @@ impl StrigoiStore {
     pub fn evidence_safety(&self) -> Result<Value> {
         self.with_authority(|| {
             let path = self.dir.join("evidence-safety.json");
-            if let Some(body) = files::optional(std::fs::read(path))? {
+            if let Some(body) = errors::optional(&path)? {
                 return safety(&body).map_err(|_| plain("STRIGOI_EVIDENCE_SAFETY_CORRUPT"));
             }
-            if self
-                .dir
-                .join("evidence-safety.json.initialized")
-                .try_exists()?
-            {
+            if errors::optional(&self.dir.join("evidence-safety.json.initialized"))?.is_some() {
                 return Err(plain("STRIGOI_EVIDENCE_SAFETY_MISSING"));
             }
             Ok(json!({"schemaVersion":1,"retainedSessionIds":[],"deletions":[]}))
@@ -54,7 +50,7 @@ impl StrigoiStore {
     fn save_safety(&self, state: &Value) -> Result<()> {
         let path = self.dir.join("evidence-safety.json");
         let body = wire::line(&json!({"state":state,"sha256":hash(state)?}))?;
-        if files::optional(std::fs::read(&path))?.as_ref() == Some(&body) {
+        if errors::optional(&path)?.as_ref() == Some(&body) {
             files::sync_private_file(&path)?;
         } else {
             files::write_atomic_private_file(&path, body)?;
@@ -248,12 +244,12 @@ pub struct StartupEvidence {
     pub error: Option<StoreError>,
 }
 impl StrigoiStore {
-    /// P2-MERGE(p2-startup): after opening the transcript/catalog and before
+    /// After opening the transcript/catalog and before
     /// any compaction or deletion, supply the shared controller derivation.
     pub fn startup_evidence(&self, controller: impl FnOnce(&Value) -> String) -> StartupEvidence {
         let mut interrupted = HashSet::new();
         let startup = || -> Result<HashSet<String>> {
-            let sessions = super::super::SessionStore::new(&self.root).load()?;
+            let sessions = self.sessions()?;
             let visible = sessions
                 .iter()
                 .filter_map(|s| s["id"].as_str())
@@ -277,16 +273,9 @@ impl StrigoiStore {
                 error: None,
             },
             Err(error) => {
-                let name = match error.code() {
-                    "STRIGOI_CORRUPT_PINS" | "STRIGOI_MISSING_PIN_INDEX" => "StrigoiArchiveError",
-                    "STRIGOI_CORRUPT_STATE" | "STRIGOI_SESSION_CONFLICT" => "StrigoiStoreError",
-                    "ATTENTION_CORRUPT" => "AttentionError",
-                    s if s.starts_with("ARTIFACT_") => "ArtifactStoreError",
-                    _ => "Error",
-                };
                 // The very journal that would contain the hold can itself be
                 // unreadable. Keep the in-process fence and the original cause.
-                let _ = self.hold_evidence(&format!("{name}: {error}"), true);
+                let _ = self.hold_evidence(&errors::detail(&error), true);
                 StartupEvidence {
                     protected_session_ids: HashSet::new(),
                     skip_destructive_retention: true,
@@ -298,7 +287,7 @@ impl StrigoiStore {
     }
     pub(crate) fn before_delete(&self, id: &str, controller: Option<&str>) -> Result<()> {
         if self.held()
-            || self.relevant(&[id.to_owned()], controller)?
+            || self.relevance(&[id.to_owned()], controller, false)?
             || self.source_pins()?.contains(id)
         {
             return Err(plain("STRIGOI_EVIDENCE_REFERENCED"));
@@ -362,8 +351,7 @@ impl StrigoiStore {
             .last()
             .and_then(|r| r["effectiveTargetSessionId"].as_str())
             .unwrap_or(string(record, "targetSessionId")?);
-        let mut transcripts = super::super::ThreadTranscriptStore::new(&self.root);
-        let ledger = jsjson::Document(transcripts.read_completion_ledger(target)?);
+        let ledger = jsjson::Document(self.transcript(|t| t.read_completion_ledger(target))?);
         Ok(super::super::indexed_instruction_receipt(record, &ledger))
     }
 }

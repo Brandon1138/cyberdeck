@@ -115,7 +115,10 @@ impl Writer {
             publication
                 .selections
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut ownership =
+                publication.take_ownership(snapshot.version(), &current.lock().state);
             let mut journal = Journal {
+                ownership: &mut ownership,
                 current: &mut current.lock(),
                 session: &mut session,
                 version: snapshot.version(),
@@ -128,6 +131,10 @@ impl Writer {
             };
             let result = operation(&mut journal);
             if !journal.failed {
+                if !journal.maintenance {
+                    let version = journal.version;
+                    publication.publish_ownership(ownership, version);
+                }
                 *slot = Some(session);
             }
             Ok(result)
@@ -139,6 +146,7 @@ pub(crate) struct Journal<'a> {
     current: &'a mut Current,
     session: &'a mut Session,
     version: Option<lines::Version>,
+    ownership: &'a mut publication::Ownership,
     publication: &'a Publication,
     pending: &'a mut Option<Uncertain>,
     first: Option<JournalSnapshot>,
@@ -219,6 +227,8 @@ impl Journal<'_> {
             Ok(self.version)
         })?;
         self.shared.invalidate(Cache::Replay);
+        self.ownership
+            .update(&self.current.state, store::list(&row, "subjects"));
         self.current.apply(row)?;
         self.failed = false;
         // A maintenance failure cannot undo the just-fsynced mutation.

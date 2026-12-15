@@ -203,7 +203,13 @@ impl JournalFold for EvidenceFold {
         Err(super::corrupt())
     }
 }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EVIDENCE_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn project_evidence(path: &Path, file: Option<&std::fs::File>) -> Result<CoordinationEvidence> {
+    #[cfg(test)]
+    EVIDENCE_REPLAYS.set(EVIDENCE_REPLAYS.get() + 1);
     let r = transactions(path, file, true)?;
     Ok(CoordinationEvidence {
         subjects: r.subjects.into_values().collect(),

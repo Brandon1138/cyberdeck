@@ -78,6 +78,20 @@ fn binding_issues(raw: &Value) -> String {
         return message;
     };
     for issue in &mut issues {
+        // A discriminated union rejects non-objects before trying any branch.
+        if issue["path"] == json!(["scope"]) && !raw["scope"].is_object() {
+            let kind = match raw.get("scope") {
+                None => "undefined",
+                Some(Value::Null) => "null",
+                Some(Value::Bool(_)) => "boolean",
+                Some(Value::Number(_)) => "number",
+                Some(Value::String(_)) => "string",
+                Some(Value::Array(_)) => "array",
+                Some(Value::Object(_)) => unreachable!(),
+            };
+            *issue = json!({"code":"invalid_type","expected":"object","path":["scope"],
+                "message":format!("Invalid input: expected object, received {kind}")});
+        }
         if issue["path"] == json!(["provider"])
             && issue["code"] == "custom"
             && raw["provider"].is_string()

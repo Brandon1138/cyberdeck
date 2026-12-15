@@ -246,9 +246,8 @@ impl ArtifactStore {
         })
     }
     // Metadata always names the lexical sha256 path. Reads can follow a
-    // relocated blob directory inside this state copy. Walk its resolved
-    // components from the state descriptor, refusing a subsequent symlink
-    // substitution and never following a symlink at the digest itself.
+    // relocated directory or blob inside this state copy. Walk the resolved
+    // target from the state descriptor, refusing subsequent substitutions.
     fn open_content(&self, hex: &str) -> Result<Option<File>> {
         use nix::{
             errno::Errno,
@@ -264,11 +263,15 @@ impl ArtifactStore {
         let Some(resolved) = files::optional(dir.canonicalize())? else {
             return Ok(None);
         };
-        let relative = resolved.strip_prefix(&state).map_err(|_| escape(&dir))?;
+        resolved.strip_prefix(&state).map_err(|_| escape(&dir))?;
+        let blob = resolved.join(hex);
+        let Some(target) = files::optional(blob.canonicalize())? else {
+            return Ok(None);
+        };
+        let relative = target.strip_prefix(&state).map_err(|_| escape(&blob))?;
         let mut fd = File::open(state)?;
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
-        let path = relative.join(hex);
-        let mut components = path.iter().peekable();
+        let mut components = relative.iter().peekable();
         while let Some(part) = components.next() {
             let mode = if components.peek().is_some() {
                 flags | OFlag::O_DIRECTORY

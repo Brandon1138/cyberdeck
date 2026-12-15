@@ -288,7 +288,7 @@ pub(crate) fn uuid(s: &str) -> bool {
         && (!s.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff")
             || s == "ffffffff-ffff-ffff-ffff-ffffffffffff")
 }
-fn datetime(s: &str) -> bool {
+pub(in crate::store) fn datetime(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 20
         && b[10] == b'T'

@@ -1,19 +1,28 @@
 //! Durable side of StrigoiTurns and StrigoiDemand. No effect is dispatched
 //! from a receipt, a transcript preview or the size of an evidence packet.
-use super::super::ThreadTranscriptStore;
 use super::*;
 use indexmap::IndexMap;
 const MAP: &str = "STRIGOI_RECOVERY_SOURCE_IDS ";
 
+// Different JSON objects can never be identical JS references. Keep
+// undefined distinct from null and use JS Number equality for ordinals.
+fn same_ordinal(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (Some(Value::Array(_) | Value::Object(_)), _) => false,
+        (Some(Value::Number(a)), Some(Value::Number(b))) => a.as_f64() == b.as_f64(),
+        _ => a == b,
+    }
+}
+
 fn visit_events(
-    transcripts: &mut ThreadTranscriptStore,
+    store: &StrigoiStore,
     id: &str,
     incomplete: &'static str,
     mut visit: impl FnMut(jsjson::Document) -> Result<()>,
 ) -> Result<()> {
     let mut cursor = 0;
     loop {
-        let mut page = jsjson::Document(transcripts.read(id, cursor, 100)?);
+        let mut page = jsjson::Document(store.transcript(|t| t.read(id, cursor, 100))?);
         if page.get("fragment").is_some() || page.get("continuation").is_some() {
             return Err(plain(incomplete));
         }
@@ -104,7 +113,7 @@ impl StrigoiStore {
         };
         let resolved;
         let ids = if parsed.as_object().is_some_and(|o| o.len() == 2)
-            && parsed["artifactId"].as_str().is_some_and(wire::uuid)
+            && parsed["artifactId"].as_str().is_some_and(valid_uuid)
             && archive::digest_string(&parsed["sha256"])
         {
             resolved = jsjson::Document(self.resolve_recovery_source_map(&parsed)?);
@@ -140,9 +149,8 @@ impl StrigoiStore {
         for row in self.archived_turn_events(id)? {
             by_id.insert(string(&row, "id")?.to_owned(), jsjson::Document(row));
         }
-        let mut transcripts = ThreadTranscriptStore::new(&self.root);
         visit_events(
-            &mut transcripts,
+            self,
             id,
             "STRIGOI_TURN_EVIDENCE_REQUIRES_PAGED_READER",
             |row| {
@@ -171,7 +179,10 @@ impl StrigoiStore {
         };
         let Some(turn) = events.iter().find(|e| {
             e["kind"] == "turn"
-                && e["data"].get("turnNumber") == rendered["data"].get("expectedTurn")
+                && same_ordinal(
+                    e["data"].get("turnNumber"),
+                    rendered["data"].get("expectedTurn"),
+                )
                 && e["data"]["transport"] == "provider-native"
         }) else {
             if rendered["data"]["expectedTurn"].is_number()
@@ -248,23 +259,17 @@ impl StrigoiStore {
                 evidence.push(format!("result:{key}:{completed}"));
             }
         }
-        let mut transcripts = ThreadTranscriptStore::new(&self.root);
         for id in pins {
             let mut pending = None;
-            visit_events(
-                &mut transcripts,
-                &id,
-                "STRIGOI_DEMAND_EVIDENCE_INCOMPLETE",
-                |event| {
-                    if event["kind"] == "prompt" && event["source"] == "human" {
-                        pending = Some(string(&event, "id")?.to_owned());
-                    }
-                    if event["kind"] == "turn" && event["data"]["transport"] == "provider-native" {
-                        pending = None;
-                    }
-                    Ok(())
-                },
-            )?;
+            visit_events(self, &id, "STRIGOI_DEMAND_EVIDENCE_INCOMPLETE", |event| {
+                if event["kind"] == "prompt" && event["source"] == "human" {
+                    pending = Some(string(&event, "id")?.to_owned());
+                }
+                if event["kind"] == "turn" && event["data"]["transport"] == "provider-native" {
+                    pending = None;
+                }
+                Ok(())
+            })?;
             if let Some(event) = pending {
                 evidence.push(format!("conversation:{id}:{event}"));
             }
