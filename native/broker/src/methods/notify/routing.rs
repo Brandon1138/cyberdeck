@@ -220,6 +220,57 @@ impl Feed {
         Ok(())
     }
 
+    // Verify the exact rendered attempt again before an automatic Enter.
+    pub(crate) fn retry_admitted<T>(
+        &self,
+        id: &str,
+        instruction: &str,
+        generation: u64,
+        work: impl FnOnce() -> T,
+    ) -> Result<T> {
+        self.serialized(|| {
+            let Some(record) = self.instruction(instruction)? else {
+                return Err(failure("SESSION_NOT_FOUND"));
+            };
+            let next = effective(&record);
+            if next["status"] != "rendered" || next["targetSessionId"] != id {
+                return Err(failure("SESSION_NOT_ACTIVE"));
+            }
+            self.with_sender(&next, || {
+                self.admitted(id, || {
+                    let sources = self.sources();
+                    let worker = sources.model.feed_session(id)?;
+                    if worker["generation"].as_u64().unwrap_or(1) != generation {
+                        return Err(failure("STRIGOI_STALE_INCARNATION"));
+                    }
+                    let actor = text(&next["actorSessionId"]);
+                    if next["brokerOwned"] != true {
+                        let binding = sources
+                            .model
+                            .feed_binding(actor, false)?
+                            .unwrap_or_default();
+                        grant(&binding, worker)?;
+                        if binding["kind"] == "resident"
+                            && actor != id
+                            && worker["kind"] != "orchestrator"
+                        {
+                            self.custody.lock().authorize_instruction(
+                                &self.shared,
+                                &Agents::feed_controller(&binding),
+                                id,
+                                &self.now(),
+                            )?;
+                        }
+                    }
+                    if next["submissionKind"] == "wake" && self.wake_hold(&next)?.is_some() {
+                        return Err(failure("WAKE_HELD"));
+                    }
+                    Ok(work())
+                })
+            })
+        })
+    }
+
     pub(super) fn submit_admitted(
         &self,
         r: &mut Value,
@@ -239,9 +290,8 @@ impl Feed {
                 if next["submissionKind"] == "wake" && let Some((reason,obsolete)) = self.wake_hold(next)? {
                     return Ok(json!({"state":if obsolete {"cancelled"} else {"queued"},"wakeHold":reason}));
                 }
-                // RT-SEAM(rt-session): submit is the final composer operation.
-                // Live engines must preflight outside the permit and supply
-                // typed refusals separately from ambiguous transport errors.
+                // Preflight ran outside this permit. Only the synchronous,
+                // epoch-checked composer operation can render here.
                 let result = self.runtime.submit(next,source).unwrap_or_else(||Ok(recovered(worker)));
                 if resident && (result.as_ref().is_ok_and(|v| matches!(text(&v["state"]), "queued"|"undelivered"))
                     || result.as_ref().is_err_and(|e| e.code == "SESSION_BUSY" && e.message == "A human controller currently owns this thread")) {

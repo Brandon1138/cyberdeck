@@ -1,8 +1,10 @@
 //! Session and Fleet handlers. R1 owns broker.status and obtains the live count from
 //! the same recovered registry that serves session.list.
+pub mod core;
 mod display_order;
 mod params;
 mod retirement;
+mod start_params;
 mod write;
 mod write_params;
 pub(crate) use retirement::controller_id;
@@ -30,12 +32,6 @@ use subscriptions::Client;
 pub(crate) use subscriptions::Clients;
 use tokio::sync::OnceCell;
 
-/// Startup already recovered sessions for broker.status under the broker lock.
-pub(crate) fn register_loaded(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
-    let catalog = SessionStore::new(&sessions.shared.ctx.state_dir);
-    register_loaded_with_catalog(registry, sessions, catalog);
-}
-
 /// Recorder open failed. Reuse the shadow projection on this registry's stores.
 pub(super) fn register_activity_fallback(registry: &mut MethodRegistry, stores: Arc<Shared>) {
     install(registry, stores, OnceCell::new(), None, |method| {
@@ -43,8 +39,12 @@ pub(super) fn register_activity_fallback(registry: &mut MethodRegistry, stores: 
     });
 }
 
-/// P2-MERGE(p2-startup): keep the same exclusive writer through startup
-/// recovery and dispatch so space backoff and sync proofs survive registration.
+#[cfg(test)]
+fn register_loaded(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
+    let catalog = SessionStore::new(&sessions.shared.ctx.state_dir);
+    register_loaded_with_catalog(registry, sessions, catalog)
+}
+
 pub fn register_loaded_with_catalog(
     registry: &mut MethodRegistry,
     sessions: Arc<Sessions>,
@@ -60,7 +60,7 @@ pub fn register_loaded_with_catalog(
         registry,
         sessions.shared.clone(),
         OnceCell::new_with(Some(sessions)),
-        Some(catalog),
+        Some(Arc::new(Writers::new(catalog, registry.feed.clone()))),
         |method| !super::activity::READ_METHODS.contains(&method),
     );
 }
@@ -68,11 +68,15 @@ pub fn register_loaded_with_catalog(
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
     let stores = registry.reads(ctx);
     let catalog = SessionStore::new(&stores.ctx.state_dir);
-    install(registry, stores, OnceCell::new(), Some(catalog), |_| true);
+    install(
+        registry,
+        stores,
+        OnceCell::new(),
+        Some(Arc::new(Writers::new(catalog, registry.feed.clone()))),
+        |_| true,
+    );
 }
 
-/// P2-MERGE(p2-startup): use this registration instead of register_loaded
-/// in explicit shadow mode. Even a stale reattach remains read-only.
 pub fn register_loaded_shadow(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
     install(
         registry,
@@ -91,133 +95,8 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| RpcError::new("INTERNAL_ERROR", "Request failed"))?
 }
 
-fn install(
-    registry: &mut MethodRegistry,
-    stores: Arc<Shared>,
-    initial: OnceCell<Arc<Sessions>>,
-    catalog: Option<SessionStore>,
-    include: fn(&str) -> bool,
-) {
-    let shared = Arc::new(initial);
-    // One Clients per registry (p2fix-jobs); orchestrator writes reach it
-    // through Shared::fleet_invalidate (p2fix-orch).
-    let clients = registry.fleet_clients.clone();
-    if catalog.is_some() {
-        let subscribers = clients.clone();
-        let _ = stores
-            .fleet_invalidate
-            .set(Box::new(move || subscribers.invalidate()));
-    }
-    let writers = catalog.map(|s| Arc::new(Writers::new(s, registry.feed.clone())));
-    let additional = if writers.is_some() {
-        WRITE_METHODS
-    } else {
-        &[]
-    };
-    for &method in METHODS.iter().chain(additional).filter(|m| include(m)) {
-        let writers = writers.clone();
-        let shared = shared.clone();
-        let clients = clients.clone();
-        let stores = stores.clone();
-        registry.register(
-            method,
-            move |connection: Connection, params: Box<serde_json::value::RawValue>| {
-                let writers = writers.clone();
-                let shared = shared.clone();
-                let clients = clients.clone();
-                let stores = stores.clone();
-                async move {
-                    let sessions = shared
-                        .get_or_try_init(|| {
-                            blocking(move || {
-                                Sessions::from_shared(stores)
-                                    .map(Arc::new)
-                                    .map_err(store_error)
-                            })
-                        })
-                        .await?;
-                    if writers.is_some() {
-                        sessions.enable_writes();
-                    }
-                    if matches!(method, "thread.list" | "session.list") {
-                        // The generation-pinned catalog is already in TS Map
-                        // order. Skip Client/watch allocation, but retain the
-                        // writer guard for ledger hydration after invalidation.
-                        let sessions = sessions.clone();
-                        return blocking(move || {
-                            sessions
-                                .list()
-                                .map(crate::jsjson::Document)
-                                .map_err(store_error)
-                        })
-                        .await
-                        .map(crate::jsjson::Document::into_value);
-                    }
-                    let model = if matches!(
-                        method,
-                        "fleet.snapshot" | "fleet.subscribe" | "fleet.unsubscribe"
-                    ) || method.starts_with("local.worker.v1.")
-                    {
-                        clients.model(sessions.clone(), connection, writers)
-                    } else {
-                        Model {
-                            writers,
-                            ..Model::new(sessions.clone())
-                        }
-                    };
-                    // Node projects these replies synchronously. Keep only a
-                    // snapshot handle queued, then materialize in the same poll
-                    // as encoding, before write_all can suspend. I/O, locks and
-                    // validation stay on the blocking worker.
-                    match method {
-                        "session.list" | "thread.list" => {
-                            let snapshot = blocking(move || {
-                                model.sessions.list_snapshot().map_err(store_error)
-                            })
-                            .await?;
-                            return Ok(snapshot.into_value());
-                        }
-                        "fleet.snapshot" => {
-                            let render = blocking(move || fleet_reply(&model, &params)).await?;
-                            return Ok(render());
-                        }
-                        "local.worker.v1.snapshot" => {
-                            let render = blocking(move || local_reply(&model, &params)).await?;
-                            return Ok(render());
-                        }
-                        _ => {}
-                    }
-                    // A cancelled connection may abandon this blocking task.
-                    // Keep the result guarded until the join actually succeeds.
-                    blocking(move || {
-                        clients
-                            .dispatch(method, || handle(&model, method, params.as_ref()))
-                            .map(crate::jsjson::Document)
-                    })
-                    .await
-                    .map(crate::jsjson::Document::into_value)
-                }
-            },
-        );
-    }
-    for method in [
-        "execution.health",
-        "telemetry.health",
-        "session.launchRecord",
-        "thread.list",
-        "session.list",
-    ] {
-        if include(method) {
-            let stores = stores.clone();
-            super::health::cache_read(registry, method, move || {
-                Some([
-                    stores.generation(Cache::Config),
-                    stores.generation(Cache::Catalog),
-                ])
-            });
-        }
-    }
-}
+mod routes;
+use routes::install;
 
 /// One connection's retained Fleet generation and subscription flags.
 #[derive(Clone)]
@@ -249,6 +128,13 @@ impl Model {
         }
     }
     fn session(&self, id: &str) -> Result<Arc<Value>, RpcError> {
+        if let Some(core) = self.writers.as_ref().and_then(|w| w.live()) {
+            return core
+                .registry()
+                .session(id)
+                .map(|s| Arc::new(s.lock().record.clone()))
+                .map_err(core::rpc);
+        }
         self.sessions
             .record_arc(id)
             .map_err(store_error)?
@@ -321,7 +207,12 @@ fn list(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
 fn snapshot<RawValue: RequestParams + ?Sized>(model: &Model, params: &RawValue) -> MethodResult {
     let p = Schema::Snapshot.parse(params)?;
     model.session(&p.id)?;
-    // PTY replay belongs to a running generation, never a recovered process.
+    if let Some(core) = model.writers.as_ref().and_then(|w| w.live()) {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        return Ok(
+            json!({"data":STANDARD.encode(core.registry().snapshot(&p.id).map_err(core::rpc)?)}),
+        );
+    }
     Ok(json!({"data":""}))
 }
 fn launch_record<RawValue: RequestParams + ?Sized>(

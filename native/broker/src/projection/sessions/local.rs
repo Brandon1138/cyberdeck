@@ -1,4 +1,4 @@
-use super::{Coordination, Sessions, millis, number, text};
+use super::{Coordination, SessionList as Sessions, millis, number, text};
 use serde_json::{Value, json};
 
 fn truncate(value: &str, max: usize) -> String {
@@ -32,14 +32,15 @@ pub(super) fn snapshot(
     cursor: u64,
     generated: Value,
 ) -> Value {
-    let mut workers = Vec::with_capacity(sessions.catalog.len());
-    for (id, session) in &sessions.catalog {
+    let mut workers = Vec::with_capacity(sessions.0.catalog.len());
+    for (id, session) in sessions.rows() {
         let r = &session.record;
         if r["kind"] == "orchestrator" {
             continue;
         }
         let parent = r["parentSessionId"].as_str().map(|p| {
             let kind = sessions
+                .0
                 .record(p)
                 .map_or("unknown", |row| row["kind"].as_str().unwrap_or("worker"));
             json!({"sessionId": p, "kind": kind})

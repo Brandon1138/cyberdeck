@@ -1,5 +1,4 @@
-//! Runtime-wave provider ports. P2-MERGE(rt-prov-a): expose from providers/mod.rs,
-//! share the LaunchSpec, child environment, worker mode and notice hook helpers.
+//! Provider command and configuration helpers.
 #[path = "antigravity/mod.rs"]
 pub mod antigravity;
 #[path = "codex/mod.rs"]
@@ -22,27 +21,6 @@ use std::{
 
 pub type Environment = IndexMap<String, String>;
 pub type Result<T> = std::result::Result<T, ProviderError>;
-
-/// P2-MERGE(rt-spine): minimal broker-facing port until runtime/contract.rs
-/// lands. Inputs are validated session records, never raw RPC parameters.
-// RT-SEAM(rt-session): reconcile with runtime::contract::ProviderSessionAdapter.
-#[allow(dead_code)]
-pub trait ProviderSessionAdapter: Send + Sync {
-    const ID: &'static str;
-    fn build_launch_spec(&self, session: &Value, prompt: Option<&str>) -> Result<LaunchSpec>;
-    fn build_resume_spec(&self, session: &Value) -> Result<LaunchSpec>;
-    fn prepare_launch(
-        &self,
-        session: &Value,
-        spec: &LaunchSpec,
-    ) -> impl Future<Output = Result<()>> + Send;
-    fn cleanup_launch(&self, _session: &Value) -> impl Future<Output = Result<()>> + Send {
-        std::future::ready(Ok(()))
-    }
-    fn defer_initial_prompt(&self, _session: &Value) -> bool {
-        false
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]

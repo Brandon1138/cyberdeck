@@ -60,6 +60,8 @@ where
 
 pub struct MethodRegistry {
     reads: Option<Arc<Shared>>,
+    pub(crate) session_core: Option<Arc<crate::methods::sessions::core::SessionCore>>,
+
     pub(super) job_order: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub(crate) fleet_clients: crate::methods::sessions::Clients,
     methods: HashMap<&'static str, Box<dyn Method>>,
@@ -91,14 +93,41 @@ impl MethodRegistry {
         ceiling: Option<u64>,
         writable: bool,
     ) -> Result<Self, BrokerError> {
+        let owner = if writable {
+            let mut catalog = crate::store::SessionStore::new(&paths.app_state_directory);
+            let records = catalog.load()?;
+            Some((catalog, records))
+        } else {
+            None
+        };
+        Self::for_catalog(paths, ceiling, owner)
+    }
+
+    pub fn runtime(&self) -> Option<crate::runtime::RegistryHandle> {
+        self.session_core.as_ref().map(|s| s.registry().clone())
+    }
+    pub fn sessions(&self) -> Option<Arc<crate::methods::sessions::core::SessionCore>> {
+        self.session_core.clone()
+    }
+    pub fn nvim(&self) -> Option<Arc<crate::nvim::NvimBindingService>> {
+        self.session_core.as_ref()?.nvim()
+    }
+    pub(crate) fn for_catalog(
+        paths: &AppPaths,
+        ceiling: Option<u64>,
+        owner: Option<(crate::store::SessionStore, Vec<serde_json::Value>)>,
+    ) -> Result<Self, BrokerError> {
         let ctx = Arc::new(ReadContext {
             state_dir: paths.app_state_directory.clone(),
         });
+        let writable = owner.is_some();
         let sessions = Arc::new(
-            if writable {
-                crate::projection::sessions::Sessions::open_writable(ctx.clone())
-            } else {
-                crate::projection::sessions::Sessions::open(ctx.clone())
+            match &owner {
+                Some((_, records)) => crate::projection::sessions::Sessions::from_retained(
+                    ctx.clone(),
+                    records.clone(),
+                ),
+                None => crate::projection::sessions::Sessions::open(ctx.clone()),
             }
             .map_err(std::io::Error::other)?,
         );
@@ -108,12 +137,14 @@ impl MethodRegistry {
         if writable {
             crate::methods::orchestrators::register(&mut registry, ctx.clone(), sessions.clone());
         }
-        if writable {
-            registry.feed = Some(crate::methods::agents::register_with_feed(
+        if let Some((catalog, records)) = owner {
+            crate::methods::sessions::core::register(
                 &mut registry,
-                ctx.clone(),
-            ));
-            crate::methods::agents::register_sessions(&mut registry, sessions);
+                sessions,
+                catalog,
+                records,
+                ceiling,
+            )?;
         } else {
             crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
         }
@@ -140,6 +171,7 @@ impl MethodRegistry {
         let mut registry = Self {
             methods: HashMap::new(),
             reads: None,
+            session_core: None,
             job_order: Default::default(),
             fleet_clients: Default::default(),
             feed: None,

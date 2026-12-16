@@ -11,7 +11,7 @@ impl LiveRegistry {
         cancelled: bool,
     ) -> Result<()> {
         let session = self.session(id)?;
-        let updates = {
+        let (updates, publishing) = {
             let mut r = session.lock();
             if !r.is_current(epoch) || turn <= r.completed_turns {
                 return Ok(());
@@ -36,10 +36,18 @@ impl LiveRegistry {
                     r.outcomes.shift_remove_index(0);
                 }
             }
-            r.inputs.advance(id, state, Some(turn))
+            (
+                r.inputs.advance(id, state, Some(turn)),
+                r.gate.commit_poisoned == Some(false),
+            )
         };
         self.transitions(updates);
-        self.update(id);
+        // The serialized batch owner publishes its final update after the
+        // ordered preview, model and attention writes. A wait must not race
+        // those effects by waking on the first ordinal of the batch.
+        if !publishing {
+            self.update(id);
+        }
         Ok(())
     }
 
@@ -89,7 +97,6 @@ impl LiveRegistry {
                 };
                 let abandoned = observation.is_some();
                 if let Some(obs) = observation {
-                    // P2-MERGE(rt-session): resolve only after banking this exact receipt at turn.
                     self.effects.apply(Effect::Retire(Box::new(obs))).await?;
                 }
                 let updates = {

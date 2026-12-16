@@ -92,7 +92,7 @@ pub(crate) fn controller_id(binding: &Value) -> String {
     text(&crate::projection::coordination_authority::controller(binding)["controllerId"]).to_owned()
 }
 
-fn before_delete(evidence: &StrigoiStore, id: &str) -> Result<()> {
+pub(super) fn before_delete(evidence: &StrigoiStore, id: &str) -> Result<()> {
     // A held shard may itself be unreadable. Check the fence first.
     let controller = if evidence.held() {
         None
@@ -102,7 +102,7 @@ fn before_delete(evidence: &StrigoiStore, id: &str) -> Result<()> {
     evidence.before_delete(id, controller.as_deref())
 }
 
-fn deletion_error(e: StoreError) -> RpcError {
+pub(super) fn deletion_error(e: StoreError) -> RpcError {
     if e.to_string().starts_with("STRIGOI_EVIDENCE_REFERENCED") {
         referenced()
     } else {
@@ -112,6 +112,38 @@ fn deletion_error(e: StoreError) -> RpcError {
 
 pub(super) fn delete(model: &Model, store: &mut SessionStore, record: &Value) -> MethodResult {
     delete_with_runtime(model, store, record, &execution::Unavailable)
+}
+
+pub(super) fn commit_live_delete(
+    model: &Model,
+    store: &mut SessionStore,
+    record: &Value,
+    executed: bool,
+    cleanup: Option<String>,
+) -> MethodResult {
+    struct Prepared(Option<String>);
+    impl RetirementRuntime for Prepared {
+        fn retire(&self, _: &Value) -> std::result::Result<(), RpcError> {
+            Ok(())
+        }
+        fn cleanup_launch(&self, _: &Value) -> Result<()> {
+            if let Some(message) = &self.0 {
+                return Err(std::io::Error::other(message.clone()).into());
+            }
+            Ok(())
+        }
+    }
+    let id = text(&record["id"]);
+    let evidence = &model.writers.as_ref().expect("writable").evidence;
+    if !executed {
+        execution::retire(model, id, &execution::Unavailable)?
+    }
+    evidence.with_deletion_result(
+        id,
+        || before_delete(evidence, id),
+        || delete_retired(model, store, record, &Prepared(cleanup)),
+        deletion_error,
+    )
 }
 
 fn delete_with_runtime(
@@ -196,7 +228,7 @@ fn delete_retired(
             r.as_object_mut()
                 .expect("record")
                 .shift_remove("parentSessionId");
-            persist(model, store, &mut r)?;
+            persist(model, store, &mut r, Some(id))?;
         }
     }
     Journal::new(root)
@@ -232,7 +264,7 @@ fn delete_retired(
             .as_array_mut()
             .expect("childIds")
             .retain(|v| v != id);
-        persist(model, store, &mut r)?;
+        persist(model, store, &mut r, Some(id))?;
     }
     runtime.retire_turns(id);
     let launch_cleanup = runtime.cleanup_launch(record);

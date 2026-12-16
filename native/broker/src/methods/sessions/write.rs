@@ -27,7 +27,8 @@ pub(super) fn now() -> String {
 }
 
 pub(super) struct Writers {
-    catalog: Mutex<SessionStore>,
+    pub(super) catalog: Mutex<SessionStore>,
+    pub(super) core: std::sync::OnceLock<std::sync::Weak<core::SessionCore>>,
     preferences: Mutex<FleetPreferenceStore>,
     detaches: Mutex<FleetDetachStore>,
     pub(super) feed: Option<Arc<crate::methods::notify::Feed>>,
@@ -43,11 +44,15 @@ impl Writers {
             detaches: Mutex::new(FleetDetachStore::new(root)),
             evidence: crate::store::strigoi::StrigoiStore::new(root),
             catalog: Mutex::new(catalog),
+            core: Default::default(),
             feed,
             execution: Default::default(),
         }
     }
 
+    pub(super) fn live(&self) -> Option<Arc<core::SessionCore>> {
+        self.core.get()?.upgrade()
+    }
     pub fn dispatch(
         &self,
         model: &Model,
@@ -95,7 +100,7 @@ impl Writers {
             "session.delete" => return retirement::delete(model, &mut store, &record),
             _ => unreachable!(),
         }
-        persist(model, &mut store, &mut record)?;
+        persist(model, &mut store, &mut record, None)?;
         Ok(record)
     }
 
@@ -104,6 +109,9 @@ impl Writers {
         let Some(id) = store.latest_session_id(identity).map_err(store_error)? else {
             return Ok(json!({"status":"none"}));
         };
+        if let Some(core) = self.live() {
+            return Ok(core.resolve_reattach_target(&id));
+        }
         if let Some(record) = model.sessions.record_arc(&id).map_err(store_error)? {
             let active = record["executionState"] == "active";
             if active
@@ -127,13 +135,18 @@ pub(super) fn persist(
     model: &Model,
     store: &mut SessionStore,
     record: &mut Value,
+    unlink: Option<&str>,
 ) -> Result<(), RpcError> {
+    let live = model.writers.as_ref().and_then(|w| w.live());
     record["updatedAt"] = now().into();
     store.put(record).map_err(store_error)?;
     model
         .sessions
         .shared
         .committed_record(text(&record["id"]), Some(record));
+    if let Some(live) = live {
+        live.operator_edit(record, unlink)
+    }
     Ok(())
 }
 
@@ -178,7 +191,7 @@ fn reorder(model: &Model, store: &mut SessionStore, record: &Value, up: bool) ->
         group.swap(i, target);
         for (order, r) in group.iter_mut().enumerate() {
             r["displayOrder"] = order.into();
-            persist(model, store, r)?;
+            persist(model, store, r, None)?;
         }
     }
     Ok(Value::Array(group))

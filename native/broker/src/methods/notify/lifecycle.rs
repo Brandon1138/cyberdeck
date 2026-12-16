@@ -35,13 +35,14 @@ pub(crate) fn register(
     registry: &mut MethodRegistry,
     shared: Arc<Shared>,
     _reads: Arc<crate::projection::agents::Agents>,
+    runtime: Option<Arc<dyn Runtime>>,
 ) -> Arc<Feed> {
     let model = Arc::new(Agents::new(shared.clone()));
     let feed = Arc::new(Feed::new(
         shared.clone(),
         model,
         Arc::new(System),
-        Arc::new(System),
+        runtime.unwrap_or_else(|| Arc::new(System)),
     ));
     let _ = shared.coordination.feed.set(Arc::downgrade(&feed));
     for name in [

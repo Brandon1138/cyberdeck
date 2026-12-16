@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn parse_thread_event(line: &str) -> Option<Value> {
     wire::parse("thread", &*crate::jsjson::document(line).ok()?).ok()
@@ -178,6 +179,10 @@ struct Metadata {
     hydrated: HashMap<String, jsjson::Document>,
     initial: HashMap<String, Value>,
     // TS refreshes the insertion order of a duplicate semantic id.
+    // A native ordinal stays claimed even if a duplicate semantic id
+    // prevents its turn from changing the completion ledger.
+    native_ordinals: HashSet<Arc<str>>,
+    native_order: VecDeque<Arc<str>>,
     seen: HashMap<String, u64>,
     order: BTreeMap<u64, String>,
     index: u64,
@@ -204,6 +209,20 @@ impl Metadata {
             }
             self.initial.insert(session.into(), initial);
         }
+        if data["transport"] == "provider-native"
+            && let Some(provider) = data["provider"].as_str()
+            && let Some(ordinal) = data["turnNumber"].as_u64()
+        {
+            let key: Arc<str> = format!("{session}:{provider}:{ordinal}").into();
+            if self.native_ordinals.insert(key.clone()) {
+                self.native_order.push_back(key);
+                if self.native_order.len() > 100_000
+                    && let Some(first) = self.native_order.pop_front()
+                {
+                    self.native_ordinals.remove(&first);
+                }
+            }
+        }
         if let Some(id) = data["semanticTurnId"].as_str() {
             let key = format!("{session}:{id}");
             if row["kind"] == "turn"
@@ -226,6 +245,9 @@ impl Metadata {
         Ok(())
     }
 }
+
+#[path = "../methods/sessions/receipts.rs"]
+mod receipts;
 
 pub struct ThreadTranscriptStore {
     paths: Vec<PathBuf>,

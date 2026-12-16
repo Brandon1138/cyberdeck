@@ -73,6 +73,8 @@ struct Session {
 pub struct Sessions {
     pub(crate) shared: Arc<Shared>,
     current: Mutex<Arc<View>>,
+    pub(crate) observe: OnceLock<Box<Observation>>,
+    live: Mutex<Option<Arc<LiveRows>>>,
     preferences: Mutex<FleetPreferenceStore>,
     fleet: Mutex<Fleet>,
     activity: Mutex<Option<(Generation, Activity)>>,
@@ -97,16 +99,29 @@ struct View {
 
 /// One immutable catalog generation. Cloning the Arc lets an unpolled
 /// connection wait without a private copy of every launch payload.
-pub(crate) struct SessionList(Arc<View>);
+pub(crate) struct SessionList(Arc<View>, Arc<LiveRows>);
+
+// Pin membership and durable history first. Overlay only the same generation's
+// live rows, without invalidating the transcript projection at PTY frame rate.
+type Observation = dyn Fn(&str, &Value) -> Option<(Value, Value)> + Send + Sync;
+struct LiveRows {
+    generation: [u64; 2],
+    revision: (u64, i64),
+    rows: IndexMap<String, Session>,
+}
 
 impl SessionList {
+    fn rows(&self) -> impl Iterator<Item = (&String, &Session)> {
+        self.0
+            .catalog
+            .iter()
+            .map(|(id, row)| (id, self.1.rows.get(id).unwrap_or(row)))
+    }
     /// CPU only. Resolve the generation and do all store I/O in list_snapshot.
     pub(crate) fn into_value(self) -> Value {
         Value::Array(
-            self.0
-                .catalog
-                .values()
-                .map(|s| s.record.as_ref().clone())
+            self.rows()
+                .map(|(_, s)| s.record.as_ref().clone())
                 .collect(),
         )
     }
@@ -120,6 +135,8 @@ impl Sessions {
     pub(crate) fn from_shared(shared: Arc<Shared>) -> Result<Self> {
         Ok(Self {
             current: Mutex::new(View::load(&shared)?),
+            observe: Default::default(),
+            live: Default::default(),
             preferences: Mutex::new(FleetPreferenceStore::new(&shared.ctx.state_dir)),
             fleet: Mutex::default(),
             activity: Mutex::default(),
@@ -163,7 +180,40 @@ impl Sessions {
     }
 
     pub(crate) fn list_snapshot(&self) -> Result<SessionList> {
-        self.view().map(SessionList)
+        let view = self.view()?;
+        let cursor = self.cursor();
+        let second = now_ms() / 1000;
+        let mut cache = self.live.lock();
+        if let Some(active) = &*cache
+            && active.generation == view.generation
+            && active.revision.0 == cursor
+            && (active.rows.is_empty() || active.revision.1 == second)
+        {
+            return Ok(SessionList(view, active.clone()));
+        }
+        let mut rows = IndexMap::new();
+        if let Some(observe) = self.observe.get() {
+            for (id, session) in &view.catalog {
+                if session.record["exitCode"].is_null()
+                    && let Some((record, truth)) = observe(id, &session.record)
+                {
+                    rows.insert(
+                        id.clone(),
+                        Session {
+                            record: Arc::new(record),
+                            truth,
+                        },
+                    );
+                }
+            }
+        }
+        let live = Arc::new(LiveRows {
+            generation: view.generation,
+            revision: (cursor, second),
+            rows,
+        });
+        *cache = Some(live.clone());
+        Ok(SessionList(view, live))
     }
 
     pub fn record_arc(&self, id: &str) -> Result<Option<Arc<Value>>> {
@@ -216,7 +266,7 @@ impl Sessions {
         retained: &mut Option<String>,
     ) -> Result<FleetReply> {
         let mut fleet = self.fleet.lock();
-        let view = self.view()?;
+        let view = self.list_snapshot()?;
         let projects = self.preferences(|p| json!(p.list_projects()))?;
         fleet.read(&view, projects, version, retained, now_ms)
     }
@@ -226,7 +276,7 @@ impl Sessions {
     }
 
     pub(crate) fn local_reply(&self, cursor: u64) -> Result<impl FnOnce() -> Value + use<>> {
-        self.view()?.local_reply(cursor)
+        self.list_snapshot()?.local_reply(cursor)
     }
 
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
@@ -363,16 +413,15 @@ mod view {
                 started_at,
             }))
         }
-
-        pub(super) fn local_reply(
-            self: Arc<Self>,
-            cursor: u64,
-        ) -> Result<impl FnOnce() -> Value + use<>> {
-            let custody = self.custody()?;
+    }
+    impl SessionList {
+        pub(super) fn local_reply(self, cursor: u64) -> Result<impl FnOnce() -> Value + use<>> {
+            let custody = self.0.custody()?;
             let generated = Value::String(timestamp());
             Ok(move || local::snapshot(&self, &custody, cursor, generated))
         }
-
+    }
+    impl View {
         pub(super) fn execution_health(&self) -> Result<Value> {
             if let Some(value) = self.execution.get() {
                 return Ok(value.clone());

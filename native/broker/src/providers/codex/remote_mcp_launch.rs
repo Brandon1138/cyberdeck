@@ -1,6 +1,5 @@
 //! PTY-owned launcher. Signal forwarding belongs in this child process only,
-//! never in the long-running broker. P2-MERGE(rt-prov-a): select this entry
-//! from the durable PTY launcher with the same arguments as remote-mcp-launch.
+//! never in the long-running broker. See providers/runtime.rs for the Node entry point.
 use super::super::{CyberdeckMcpLaunch, Environment};
 use super::{
     ProviderError, Result,

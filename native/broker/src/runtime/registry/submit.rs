@@ -246,6 +246,38 @@ impl LiveRegistry {
             bytes,
         ))
     }
+    /// Re-enter admission only after asynchronous preflight has finished.
+    /// The caller already owns binding authority on this blocking worker.
+    pub(crate) fn render_preflighted(
+        self: &Arc<Self>,
+        id: &str,
+        input: &Instruction,
+        epoch: u64,
+        revision: u64,
+        permitted: bool,
+    ) -> Result<(InstructionDelivery, usize)> {
+        let session = self.session(id)?;
+        let held = |reason| {
+            let mut r = session.lock();
+            r.delivery_held = reason != "worker-terminal" && !delivery_hold_failed(reason);
+            if reason == "provider-starting" && r.startup_timer.is_none() {
+                self.arm_startup(&session, &mut r)
+            }
+            Ok((InstructionDelivery::held(reason), 0))
+        };
+        let (a, adapter, wake) = match self.admit(&session, id, input)? {
+            Ok(parts) => parts,
+            Err(reason) => return held(reason),
+        };
+        if !permitted || a.epoch != epoch || a.revision != revision + 1 {
+            return held("observation-changed");
+        }
+        match self.render(&a, &adapter, input, wake)? {
+            Render::Hold(reason) => held(reason),
+            Render::Wrote(delivery, n) => Ok((delivery, n)),
+        }
+    }
+
     pub async fn submit_instruction(
         self: &Arc<Self>,
         id: &str,

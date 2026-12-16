@@ -159,6 +159,11 @@ impl Feed {
             let id = text(&next["targetSessionId"]);
             let sources = self.sources();
             let worker = sources.model.feed_session(id);
+            if !self.runtime.recovered_session(id)
+                && let Some(held) = self.runtime.preflight(&next)
+            {
+                return Ok(held);
+            }
             if !resident {
                 if worker.as_ref().is_ok_and(|w| {
                     w["executionState"] == "cancelled" && w["attentionState"] == "interrupted"
@@ -173,7 +178,7 @@ impl Feed {
                 attempted = Some(at);
             }
             let worker = worker?;
-            if self.runtime.recovered_only() {
+            if self.runtime.recovered_session(id) {
                 return self.recovered_delivery(&next, worker, source);
             }
             self.submit_admitted(&mut r, &next, resident, source)

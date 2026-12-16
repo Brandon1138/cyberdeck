@@ -79,14 +79,13 @@ pub struct ProviderWorkCycle {
     pub active: bool,
 }
 
-// P2-MERGE(rt-spine): implement this seam for the live ReplayDigest.
 // Input frame is empty on an unreliable projection. Historical text can
 // preserve a draft hold but must never authorize input.
 pub trait ReplayDigest {
     fn new(replay_chars: usize) -> Self;
     fn append_bytes(&mut self, bytes: &[u8]);
     fn reset(&mut self, replay: &str);
-    fn frame_text(&self) -> &str;
+    fn frame_text(&self) -> std::borrow::Cow<'_, str>;
     fn input_frame_text(&self) -> &str;
     fn current_screen(&self) -> Option<&str>;
     fn stripped_tail(&self, max_chars: usize) -> BoundedReplayTail;
@@ -114,7 +113,7 @@ impl<D: ReplayDigest> ReplayObservation<D> {
         self.digest.reset(replay);
         self.progress.reset();
     }
-    pub fn frame_text(&self) -> &str {
+    pub fn frame_text(&self) -> std::borrow::Cow<'_, str> {
         self.digest.frame_text()
     }
     pub fn modal_frame_text(&self) -> &str {
@@ -159,9 +158,12 @@ impl<D: ReplayDigest> WorkerTurnObservationAdapter<D> {
     }
     pub fn composer(provider: &str, replay: &ReplayObservation<D>) -> Value {
         let d = &replay.digest;
-        let frame = d.current_screen().unwrap_or_else(|| replay.frame_text());
+        let frame = d
+            .current_screen()
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| replay.frame_text());
         let activity = Self::activity(provider, replay);
-        let mut state = D::frame_composer_state(provider, frame, activity == "needs-input");
+        let mut state = D::frame_composer_state(provider, &frame, activity == "needs-input");
         state["inputReady"] = Value::Bool(
             state["modalOpen"] == false
                 && state["occupied"] == false

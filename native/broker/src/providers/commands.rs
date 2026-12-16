@@ -37,7 +37,6 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, request: CommandRequest<'_>) -> std::result::Result<String, CommandFailure>;
 }
 
-// P2-MERGE(rt-prov-b): implement this port using the separate orchestrator home.
 pub trait CodexOrchestratorHome: Send + Sync {
     fn directory(&self) -> &str;
     fn prepare(&self) -> Result<()>;

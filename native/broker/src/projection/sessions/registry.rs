@@ -203,7 +203,7 @@ impl super::Sessions {
 }
 
 use super::Sessions;
-use crate::projection::shared::{Cache, Shared, iso};
+use crate::projection::shared::{Cache, Shared};
 use crate::store::{SessionStore, ThreadTranscriptStore};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -270,14 +270,23 @@ impl Shared {
 
 impl Sessions {
     // Startup has already selected membership (including any global hold).
+    #[cfg(test)]
     pub(crate) fn open_writable(ctx: Arc<super::ReadContext>) -> Result<Self> {
-        let shared = Shared::new(ctx);
-        let mut rows = SessionStore::new(&shared.ctx.state_dir).load()?;
-        let now = iso(shared.started);
+        let mut rows = SessionStore::new(&ctx.state_dir).load()?;
+        let now = super::timestamp();
         for row in &mut rows {
-            recover(row, &now);
+            recover(row, &now)
         }
-        shared.set_runtime(rows.into_iter().map(Arc::new));
+        Self::from_retained(ctx, rows)
+    }
+    pub(crate) fn from_retained(ctx: Arc<super::ReadContext>, rows: Vec<Value>) -> Result<Self> {
+        let shared = Shared::new(ctx);
+        // Even when the lifecycle outcome hasn't changed (and TS skips
+        // the store write), a previous broker's clients are detached.
+        shared.set_runtime(rows.into_iter().map(|mut row| {
+            row["attachmentState"] = "detached".into();
+            Arc::new(row)
+        }));
         Self::from_shared(shared)
     }
 

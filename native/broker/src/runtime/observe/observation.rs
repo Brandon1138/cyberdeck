@@ -155,7 +155,6 @@ impl BoundObservation {
 
 pub struct PreparedObservation {
     pub observation: Value,
-    /// P2-MERGE(rt-session): submit capture_running only when this is Some.
     pub running: Option<(Value, u64)>,
 }
 

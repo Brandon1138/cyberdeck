@@ -72,33 +72,8 @@ pub enum Launch<'a> {
     Resume,
 }
 
-// P2-MERGE(rt-spine): reconcile with runtime::contract::ProviderSessionAdapter.
-// Codex sets codexActorMarker on the record. Persist only the prepared spec.
-pub trait ProviderSessionAdapter: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn build_spec(&self, session: &mut Value, mode: Launch<'_>) -> Result<ProviderLaunchSpec>;
-    fn prepare_launch(
-        &self,
-        session: &mut Value,
-        spec: &mut ProviderLaunchSpec,
-    ) -> Result<Vec<LaunchFile>>;
-    fn plan(&self, session: &mut Value, mode: Launch<'_>) -> Result<LaunchPlan> {
-        let mut spec = self.build_spec(session, mode)?;
-        let files = self.prepare_launch(session, &mut spec)?;
-        Ok(LaunchPlan { spec, files })
-    }
-    fn cleanup_launch(&self, _session: &Value) -> Result<()> {
-        Ok(())
-    }
-    fn submit_key(&self) -> &'static [u8] {
-        b"\r"
-    }
-    fn submit_input(&self, message: &str) -> Vec<u8> {
-        let mut bytes = jsjson::node_utf8(message).into_owned().into_bytes();
-        bytes.extend(self.submit_key());
-        bytes
-    }
-}
+pub(crate) mod runtime;
+pub use runtime::register_providers;
 
 /// Supplied only by the broker policy boundary. An omitted callback means
 /// the native dialog is left alone. No launch adapter infers authorization.

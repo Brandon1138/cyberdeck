@@ -27,8 +27,8 @@ impl ReplayDigest for Recorded {
     fn reset(&mut self, replay: &str) {
         self.append_bytes(replay.as_bytes());
     }
-    fn frame_text(&self) -> &str {
-        text(&self.row["history"])
+    fn frame_text(&self) -> std::borrow::Cow<'_, str> {
+        text(&self.row["history"]).into()
     }
     fn input_frame_text(&self) -> &str {
         text(&self.row["input"])

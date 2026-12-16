@@ -1,8 +1,8 @@
 //! Top-level Codex selection and preflight. The platform-specific remote
 //! bridge, isolated home and native config reader live in rt-prov-b.
 use super::{
-    CyberdeckMcpLaunch, Environment, Launch, LaunchFile, ProviderLaunchSpec,
-    ProviderSessionAdapter, Result, WorkspaceTrust,
+    CyberdeckMcpLaunch, Environment, Launch, LaunchFile, ProviderLaunchSpec, Result,
+    WorkspaceTrust,
     commands::{CodexOrchestratorHome, CommandFailure, CommandRequest, CommandRunner},
     environment::{Controls, session_launch_environment},
     error, extend,
@@ -15,7 +15,6 @@ use crate::jsjson;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
-// P2-MERGE(rt-prov-b): use effective-instructions reader with the spec env.
 pub type DeveloperInstructionsReader =
     dyn Fn(&str, &Environment) -> Result<Option<String>> + Send + Sync;
 pub struct RemoteLauncher {
@@ -38,28 +37,19 @@ pub struct CodexProviderAdapter {
     pub workspace_trust: Option<Arc<WorkspaceTrust>>,
     pub read_instructions: Arc<DeveloperInstructionsReader>,
 }
-impl ProviderSessionAdapter for CodexProviderAdapter {
+impl CodexProviderAdapter {
+    pub fn plan(&self, session: &mut Value, mode: Launch<'_>) -> Result<super::LaunchPlan> {
+        let mut spec = self.build_spec(session, mode)?;
+        let files = self.prepare_launch(session, &mut spec)?;
+        Ok(super::LaunchPlan { spec, files })
+    }
     fn id(&self) -> &'static str {
         "codex"
     }
-    fn submit_key(&self) -> &'static [u8] {
-        b"\x1b[13u"
+    pub fn submit_input(&self, message: &str) -> Vec<u8> {
+        super::codex::native_session_identity::submit_input(message)
     }
-    fn submit_input(&self, message: &str) -> Vec<u8> {
-        let message = jsjson::node_utf8(message);
-        let mut bytes = vec![];
-        let framed = message.starts_with("\x1b[200~") && message.ends_with("\x1b[201~");
-        if !framed {
-            bytes.extend(b"\x1b[200~");
-        }
-        bytes.extend(message.as_bytes());
-        if !framed {
-            bytes.extend(b"\x1b[201~");
-        }
-        bytes.extend(self.submit_key());
-        bytes
-    }
-    fn build_spec(&self, session: &mut Value, mode: Launch<'_>) -> Result<ProviderLaunchSpec> {
+    pub fn build_spec(&self, session: &mut Value, mode: Launch<'_>) -> Result<ProviderLaunchSpec> {
         let mut args = vec![];
         let native = match mode {
             Launch::Start(_) => None,
@@ -242,13 +232,10 @@ impl CodexProviderAdapter {
                 None => policy,
             });
         }
-        // P2-MERGE(rt-prov-b): share codexDeveloperInstructions.
-        let marker = format!("[cyberdeck-native-session:{id}]");
-        let text = match text {
-            Some(original) if original.lines().any(|line| line == marker) => original,
-            Some(original) => format!("{original}\n\n{marker}"),
-            None => marker,
-        };
+        let text = super::codex::native_session_identity::codex_developer_instructions(
+            id,
+            text.as_deref(),
+        );
         Ok(format!(
             "developer_instructions={}",
             jsjson::stringify(&Value::String(text))?
