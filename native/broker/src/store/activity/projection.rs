@@ -393,7 +393,6 @@ impl AgentActivityStore {
         {
             "failed"
         } else {
-            // RT-SEAM(rt-session): submit container turn receipts to TurnNativeCapture.
             return;
         };
         {

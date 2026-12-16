@@ -62,6 +62,7 @@ impl LiveRegistry {
         r.terminal_finalizing = false;
         r.native_activity = None;
         r.native_turn_settled = false;
+        r.last_confirmed = None;
         r.gate.native_available = false;
         r.gate.native_refused = false;
         r.gate.observed_working = false;
@@ -208,7 +209,7 @@ impl LiveRegistry {
 
     fn begin_exit(self: &Arc<Self>, session: &LiveSession, binding: Adoption, exit: ProcessExit) {
         let epoch = binding.epoch;
-        let (headless, settle, launch_tail) = {
+        let (headless, settle, launch_tail, exit_tail) = {
             let mut r = session.lock();
             if !binding.owns(&r) || r.terminal_finalizing || !r.record["exitCode"].is_null() {
                 return;
@@ -224,11 +225,20 @@ impl LiveRegistry {
             if !settle {
                 self.effects.discard_screen_turns(&mut r);
             }
-            (r.headless(), settle, r.launch_tail.clone())
+            (
+                r.headless(),
+                settle,
+                r.launch_tail.clone(),
+                r.exit_tail.clone(),
+            )
         };
         let session = session.clone();
         let reg = self.clone();
         tokio::spawn(async move {
+            let guard = exit_tail.lock_owned().await;
+            if !binding.owns(&session.lock()) {
+                return;
+            }
             if headless
                 && matches!(
                     reg.effects
@@ -284,23 +294,18 @@ impl LiveRegistry {
                     .await;
                 drop(cleanup);
             };
-            let persist = async {
-                if reg
-                    .effects
-                    .apply(Effect::Persist(record.clone()))
-                    .await
-                    .is_ok()
-                {
-                    let _ = reg.effects.apply(Effect::SweepRetention).await;
-                }
-            };
-            let _ = tokio::join!(
+            let persist = reg.effects.apply(Effect::Persist(record.clone()));
+            let (_, _, saved, _, _) = tokio::join!(
                 reg.event(&id, "session.exited", event),
                 reg.transcript(&id, "lifecycle", "broker", "session exited", data),
                 persist,
                 artifacts,
                 retire
             );
+            drop(guard);
+            if saved.is_ok() {
+                let _ = reg.effects.apply(Effect::SweepRetention).await;
+            }
         });
     }
 }

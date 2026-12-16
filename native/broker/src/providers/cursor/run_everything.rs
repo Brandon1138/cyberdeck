@@ -104,60 +104,9 @@ async fn verify(
     Ok(())
 }
 
-// P2-MERGE(rt-spine): use plainTerminalText here. OSC titles are not composer text.
 fn plain(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        i += 1;
-        if b == 27 && i < bytes.len() {
-            let c = bytes[i];
-            if c == b']' {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j] != 7 && !bytes[j..].starts_with(b"\x1b\\") {
-                    j += 1;
-                }
-                if j < bytes.len() {
-                    i = j + if bytes[j] == 7 { 1 } else { 2 };
-                    continue;
-                }
-            }
-            if c == b'[' {
-                let mut j = i + 1;
-                while bytes.get(j).is_some_and(|c| (0x30..=0x3f).contains(c)) {
-                    j += 1;
-                }
-                while bytes.get(j).is_some_and(|c| (0x20..=0x2f).contains(c)) {
-                    j += 1;
-                }
-                if let Some(&end @ 0x40..=0x7e) = bytes.get(j) {
-                    if matches!(end, b'C' | b'G') && bytes[i + 1..j].iter().all(u8::is_ascii_digit)
-                    {
-                        out.push(b' ');
-                    }
-                    i = j + 1;
-                    continue;
-                }
-            }
-            if matches!(c, b'(' | b')')
-                && bytes
-                    .get(i + 1)
-                    .is_some_and(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
-            {
-                i += 2;
-            } else if (b'@'..=b'_').contains(&c) {
-                i += 1;
-            }
-        } else if b == b'\r' {
-            if bytes.get(i) != Some(&b'\n') {
-                out.push(b'\n');
-            }
-        } else if !b.is_ascii_control() || matches!(b, b'\t' | b'\n') {
-            out.push(b.to_ascii_lowercase());
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::runtime::terminal::plain_terminal_text(&String::from_utf8_lossy(bytes))
+        .to_ascii_lowercase()
 }
 
 pub fn input_ready(replay: &[u8]) -> bool {

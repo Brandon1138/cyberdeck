@@ -90,8 +90,6 @@ pub(super) fn retire(
         return Ok(());
     }
     backend.retire(&record).inspect_err(|_| {
-        // P2-MERGE(p2-startup): WorkerExecutionStore.open must save and sync
-        // execution-torn-tail evidence before truncation, before serving RPCs.
         // Never splice a best-effort failure record onto unresolved evidence.
         if boundary.tail_bytes != 0 {
             return;

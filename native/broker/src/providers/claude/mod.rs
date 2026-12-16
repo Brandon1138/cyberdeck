@@ -5,8 +5,8 @@ pub mod stream;
 pub mod trust;
 
 use super::{
-    CyberdeckMcpLaunch, Environment, Launch, LaunchFile, ProviderLaunchSpec,
-    ProviderSessionAdapter, Result, SessionLaunchFiles, WorkspaceTrust,
+    CyberdeckMcpLaunch, Environment, Launch, LaunchFile, ProviderLaunchSpec, Result,
+    SessionLaunchFiles, WorkspaceTrust,
     environment::{self, Controls},
     error, extend,
     hooks::HookCommand,
@@ -102,16 +102,17 @@ impl ClaudeProviderAdapter {
     }
 }
 
-impl ProviderSessionAdapter for ClaudeProviderAdapter {
+impl ClaudeProviderAdapter {
+    pub fn plan(&self, session: &mut Value, mode: Launch<'_>) -> Result<super::LaunchPlan> {
+        let mut spec = self.build_spec(session, mode)?;
+        let files = self.prepare_launch(session, &mut spec)?;
+        Ok(super::LaunchPlan { spec, files })
+    }
     fn id(&self) -> &'static str {
         "claude"
     }
 
-    fn submit_key(&self) -> &'static [u8] {
-        b"\x1b[13u"
-    }
-
-    fn build_spec(&self, session: &mut Value, mode: Launch<'_>) -> Result<ProviderLaunchSpec> {
+    pub fn build_spec(&self, session: &mut Value, mode: Launch<'_>) -> Result<ProviderLaunchSpec> {
         safety(self.id(), session["model"].as_str())?;
         let id = required(session, "id")?;
         let cwd = required(session, "cwd")?;
@@ -246,7 +247,7 @@ impl ProviderSessionAdapter for ClaudeProviderAdapter {
         }
         Ok(files)
     }
-    fn cleanup_launch(&self, session: &Value) -> Result<()> {
+    pub fn cleanup_launch(&self, session: &Value) -> Result<()> {
         self.launch_files.remove(required(session, "id")?)
     }
 }

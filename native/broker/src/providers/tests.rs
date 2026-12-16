@@ -143,8 +143,8 @@ fn claude(root: &Path, malformed: bool) -> ClaudeProviderAdapter {
     adapter
 }
 
-#[test]
-fn ts_launch_resume_specs_records_submit_and_files() {
+#[tokio::test]
+async fn ts_launch_resume_specs_records_submit_and_files() {
     let input = &GOLDEN["inputs"];
     let prompt = strval(&GOLDEN, "prompt");
     for expected in GOLDEN["launches"].as_array().unwrap() {
@@ -170,31 +170,31 @@ fn ts_launch_resume_specs_records_submit_and_files() {
             trace.lock().push(json!(["trust", cwd]));
             Ok(())
         });
-        let adapter: Box<dyn ProviderSessionAdapter> = if session["provider"] == "claude" {
-            let mut a = claude(root, test["malformed"] == true);
-            a.mcp = mcp;
-            a.native_session_id = native;
-            a.workspace_trust = Some(trust);
-            if test["noHooks"] != true {
-                a.state_directory = Some(strval(input, "stateDirectory").into());
-            }
-            Box::new(a)
-        } else {
-            fs::create_dir(root.join("launch")).unwrap();
-            let mut a = codex(
-                root,
-                Arc::new(Fake {
-                    calls: calls.clone(),
-                    probe: false,
-                    output: Ok(r#"{"status":"connected"}"#.into()),
-                }),
-            );
-            a.native_session_id = native;
-            a.mcp = mcp;
-            a.workspace_trust = Some(trust);
-            Box::new(a)
-        };
-        let plan = adapter.plan(&mut session, mode).unwrap();
+        let (plan, adapter): (_, Box<dyn crate::runtime::ProviderSessionAdapter>) =
+            if session["provider"] == "claude" {
+                let mut a = claude(root, test["malformed"] == true);
+                a.mcp = mcp;
+                a.native_session_id = native;
+                a.workspace_trust = Some(trust);
+                if test["noHooks"] != true {
+                    a.state_directory = Some(strval(input, "stateDirectory").into());
+                }
+                (a.plan(&mut session, mode).unwrap(), Box::new(a))
+            } else {
+                fs::create_dir(root.join("launch")).unwrap();
+                let mut a = codex(
+                    root,
+                    Arc::new(Fake {
+                        calls: calls.clone(),
+                        probe: false,
+                        output: Ok(r#"{"status":"connected"}"#.into()),
+                    }),
+                );
+                a.native_session_id = native;
+                a.mcp = mcp;
+                a.workspace_trust = Some(trust);
+                (a.plan(&mut session, mode).unwrap(), Box::new(a))
+            };
         assert!(tree(&root.join("launch")).is_empty());
         assert_eq!(
             plan.files.len(),
@@ -224,12 +224,15 @@ fn ts_launch_resume_specs_records_submit_and_files() {
         check(&*calls.lock(), &expected["calls"]);
         assert_eq!(session["codexActorMarker"] == true, expected["marker"]);
         assert_eq!(
-            adapter.submit_input(prompt),
+            adapter.submit_input(prompt, &session).unwrap().as_ref(),
             strval(expected, "submit").as_bytes()
         );
-        assert_eq!(adapter.submit_key(), strval(expected, "key").as_bytes());
-        adapter.cleanup_launch(&session).unwrap();
-        adapter.cleanup_launch(&session).unwrap();
+        assert_eq!(
+            adapter.submit_key().as_ref(),
+            strval(expected, "key").as_bytes()
+        );
+        adapter.cleanup_launch(&session).await.unwrap();
+        adapter.cleanup_launch(&session).await.unwrap();
         assert!(tree(&root.join("launch")).is_empty());
     }
 }

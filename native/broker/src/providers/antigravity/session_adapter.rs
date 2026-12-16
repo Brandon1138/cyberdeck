@@ -7,18 +7,6 @@ pub struct AntigravityProviderAdapter {
     pub source: Environment,
     pub workspace_trust: Arc<AntigravityWorkspaceTrust>,
 }
-impl super::super::ProviderSessionAdapter for AntigravityProviderAdapter {
-    const ID: &'static str = "antigravity";
-    fn build_launch_spec(&self, s: &Value, prompt: Option<&str>) -> Result<LaunchSpec> {
-        self.build_launch_spec(s, prompt)
-    }
-    fn build_resume_spec(&self, s: &Value) -> Result<LaunchSpec> {
-        self.build_resume_spec(s)
-    }
-    async fn prepare_launch(&self, s: &Value, _spec: &LaunchSpec) -> Result<()> {
-        self.prepare_launch(s).await
-    }
-}
 impl AntigravityProviderAdapter {
     pub fn build_launch_spec(&self, session: &Value, prompt: Option<&str>) -> Result<LaunchSpec> {
         if session["approvalMode"] == "auto" {

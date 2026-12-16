@@ -1,7 +1,6 @@
 use super::super::Result;
 use std::time::Duration;
 
-// P2-MERGE(rt-spine): adapt to the runtime terminal; snapshots are byte offsets.
 pub trait ProviderSessionTerminal: Send {
     fn snapshot(&self) -> &[u8];
     fn write(&mut self, bytes: &[u8]) -> Result<()>;

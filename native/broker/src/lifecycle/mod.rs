@@ -61,24 +61,21 @@ impl Startup {
         let evidence = crate::store::strigoi::StrigoiStore::new(root);
         let protection = evidence.startup_evidence(crate::methods::sessions::controller_id);
         let mut catalog = crate::store::SessionStore::new(root);
-        let retained = {
-            let retained = crate::methods::sessions::compact_catalog_on_startup(
-                &mut catalog,
-                &config["threadRetention"],
-                (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
-                &protection.protected_session_ids,
-                protection.skip_destructive_retention,
-            )
-            .map_err(std::io::Error::other)?;
-            crate::methods::sessions::recover_catalog_on_startup(&mut catalog, &retained)
-                .map_err(std::io::Error::other)?;
-            retained
-        };
+        let retained = crate::methods::sessions::compact_catalog_on_startup(
+            &mut catalog,
+            &config["threadRetention"],
+            (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+            &protection.protected_session_ids,
+            protection.skip_destructive_retention,
+        )
+        .map_err(std::io::Error::other)?;
         execution_id::open(root)?;
         runtime(RuntimeStep::Execution);
-        let mut methods = crate::methods::agents::with_startup_catalog(catalog, || {
-            MethodRegistry::for_state_mode(&paths, config["maxConcurrentWorkers"].as_u64(), true)
-        })?;
+        let mut methods = MethodRegistry::for_catalog(
+            &paths,
+            config["maxConcurrentWorkers"].as_u64(),
+            Some((catalog, retained.clone())),
+        )?;
         // main.ts treats the entire one-time seed as best effort. Resolution
         // asks git exactly as FleetProjectService.resolve does; completing the
         // migration with no resolver would consume it for TS as well.
@@ -151,6 +148,9 @@ impl Startup {
             feed.shutdown(reason.as_str())
                 .map_err(|e| std::io::Error::other(e.message))?;
         }
+        if let Some(core) = self.methods.sessions() {
+            core.shutdown_blocking()?;
+        }
         shutdown(&self.paths, self.lock.is_some(), reason, offline)
     }
 
@@ -164,6 +164,7 @@ impl Startup {
             lock,
         } = self;
         let feed = methods.feed.clone();
+        let sessions = methods.sessions();
         let mut server = bind(&paths.broker_socket_path, methods).await?;
         let result = async {
             started(&paths, lock.is_some(), feed.as_deref())?;
@@ -186,10 +187,24 @@ impl Startup {
                     .map_err(std::io::Error::other)?
                     .map_err(|e| std::io::Error::other(e.message))?;
             }
-            shutdown(&paths, lock.is_some(), reason, offline)
+            if let Some(core) = &sessions {
+                core.shutdown().await.map_err(std::io::Error::other)?;
+            }
+            crate::server::writers::spawn({
+                let paths = paths.clone();
+                let writable = lock.is_some();
+                move || shutdown(&paths, writable, reason, offline)
+            })
+            .await
+            .map_err(std::io::Error::other)?
         }
         .await;
         // The instruction journal has no persistent descriptor. Drop its owner before unlock.
+        if result.is_err()
+            && let Some(core) = sessions
+        {
+            let _ = core.shutdown().await;
+        }
         let close = server.close().await;
         // close() aborts connection tasks after its drain limit, but a blocking
         // writer that already started keeps running. Hold the lock until every
@@ -266,7 +281,11 @@ fn shutdown(
 }
 
 pub async fn run_broker(paths: AppPaths) -> Result<(), BrokerError> {
-    Startup::recover(paths)?.listen(BrokerServer::bind).await
+    tokio::task::spawn_blocking(move || Startup::recover(paths))
+        .await
+        .map_err(std::io::Error::other)??
+        .listen(BrokerServer::bind)
+        .await
 }
 
 pub async fn run_shadow(paths: AppPaths) -> Result<(), BrokerError> {

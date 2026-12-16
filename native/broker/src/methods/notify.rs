@@ -119,6 +119,12 @@ pub trait Runtime: Send + Sync {
     fn worker_truth(&self, _id: &str) -> Option<Value> {
         None
     }
+    fn turns_before_input(&self, _id: &str) -> u64 {
+        0
+    }
+    fn live_result(&self, _id: &str) -> Option<String> {
+        None
+    }
     fn wait_snapshot(&self, _id: &str, _turn: u64, _limit: usize) -> Option<Value> {
         None
     }
@@ -127,6 +133,12 @@ pub trait Runtime: Send + Sync {
     /// result or a coded refusal. None uses the recovered catalog boundary.
     fn recovered_only(&self) -> bool {
         false
+    }
+    fn recovered_session(&self, _id: &str) -> bool {
+        self.recovered_only()
+    }
+    fn preflight(&self, _record: &Value) -> Option<Value> {
+        None
     }
     fn submit(&self, _record: &Value, _source: &str) -> Option<MethodResult> {
         None

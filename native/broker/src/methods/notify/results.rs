@@ -12,6 +12,17 @@ fn bounded(s: &str, n: usize) -> String {
 use super::terminal::preview;
 
 impl Feed {
+    pub(crate) fn worker_results(
+        &self,
+        targets: &[(String, u64)],
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let sources = self.sources();
+        targets
+            .iter()
+            .map(|(id, turn)| self.result(&sources.model, id, *turn, limit))
+            .collect()
+    }
     pub(super) fn result(&self, model: &Agents, id: &str, turn: u64, limit: usize) -> MethodResult {
         let r = model.feed_session(id)?;
         if let Some(snapshot) = self.runtime.wait_snapshot(id, turn, limit) {
@@ -39,7 +50,15 @@ impl Feed {
             }
         } else if cancelled {
             "stopped"
-        } else if (receipt.is_some() || recovered) && turn <= done {
+        } else if (receipt.is_some() || recovered)
+            && turn <= done
+            && (turn > self.runtime.turns_before_input(id)
+                || self
+                    .delivered
+                    .lock()
+                    .get(id)
+                    .is_some_and(|seen| seen.contains(&turn)))
+        {
             "completed"
         } else {
             match text(&truth["state"]) {
@@ -74,7 +93,9 @@ impl Feed {
                 )
             }
         } else {
-            latest.map_or_else(|| preview(text(&r["latestPreview"])), str::to_owned)
+            self.runtime.live_result(id).unwrap_or_else(|| {
+                latest.map_or_else(|| preview(text(&r["latestPreview"])), str::to_owned)
+            })
         };
         let mut out = json!({"sessionId":id});
         extend(
@@ -114,7 +135,14 @@ impl Feed {
         }
         out["status"] = json!(status);
         if status == "completed" {
-            out["completedAt"] = json!(Agents::feed_time(self.shared.started));
+            out["completedAt"] = if !self.runtime.recovered_session(id) {
+                receipt
+                    .and_then(|r| r.get("occurredAt"))
+                    .cloned()
+                    .unwrap_or_else(|| json!(Agents::feed_time(self.shared.started)))
+            } else {
+                json!(Agents::feed_time(self.shared.started))
+            };
         } else if status == "stalled" {
             out["stalledForSeconds"] = out["truth"]["stalledForSeconds"].clone();
             out["stallReason"] = json!("no-observed-progress-while-turn-in-flight");
@@ -125,7 +153,7 @@ impl Feed {
         Ok(out)
     }
 
-    pub(super) fn deliver(&self, result: &mut Value, turn: u64, first: &str) {
+    pub(crate) fn deliver(&self, result: &mut Value, turn: u64, first: &str) {
         if result["status"] == "completed" {
             let mut delivered = self.delivered.lock();
             let turns = delivered

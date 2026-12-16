@@ -11,7 +11,6 @@ use tokio::{
 
 pub type Listener = Arc<dyn Fn(&str) + Send + Sync>;
 pub type Unsubscribe = Box<dyn FnOnce() + Send>;
-// P2-MERGE(rt-session): supply the resident session lookup and post-update subscription.
 // The listener only schedules work. Do not read the session store from a reactor thread.
 pub trait SessionLookupPort: Send + Sync {
     fn get(&self, session_id: &str) -> Result<Value>;

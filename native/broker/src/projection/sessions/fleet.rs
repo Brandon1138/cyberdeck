@@ -1,4 +1,4 @@
-use super::{Result, View as Sessions, number, rows, text};
+use super::{Result, SessionList as Sessions, number, rows, text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,6 +43,7 @@ impl FleetReply {
 
 pub(super) struct Fleet {
     generation: Option<crate::projection::shared::Generation>,
+    live: Option<(u64, i64)>,
     epoch: Uuid,
     revision: u64,
     current: Option<Published>,
@@ -54,6 +55,7 @@ impl Default for Fleet {
     fn default() -> Self {
         Self {
             generation: None,
+            live: None,
             epoch: Uuid::new_v4(),
             revision: 0,
             current: None,
@@ -74,16 +76,19 @@ impl Fleet {
     ) -> Result<FleetReply> {
         let matched = base.is_some() && base == retained.as_deref();
         let generation = crate::projection::shared::Generation {
-            catalog: model.generation,
+            catalog: model.0.generation,
             replay: model
+                .0
                 .shared
                 .generation(crate::projection::shared::Cache::Replay),
         };
-        let custody = model.custody()?;
+        let custody = model.0.custody()?;
+        let live = (!model.1.rows.is_empty()).then_some(model.1.revision);
         let now = clock();
         let validate = self.generation != Some(generation) || !matched || now >= self.validate_at;
         let renew = validate && self.lease_deadline.is_some_and(|t| now >= t);
         if self.generation != Some(generation)
+            || self.live != live
             || self.current.is_none()
             || renew
             || self
@@ -92,6 +97,7 @@ impl Fleet {
                 .is_some_and(|c| c.snapshot["projects"] != projects)
         {
             self.generation = Some(generation);
+            self.live = live;
             let views = custody.views(now);
             self.lease_deadline = custody.next_deadline(now);
             let snapshot = snapshot(model, views, projects);
@@ -186,7 +192,7 @@ fn delta(old: &Published, version: &str, snapshot: &Value) -> Option<Value> {
 }
 
 fn snapshot(model: &Sessions, views: Vec<Value>, projects: Value) -> Value {
-    let owners = model.ownership();
+    let owners = model.0.ownership();
     let owners: HashMap<_, _> = rows(&owners)
         .iter()
         .map(|o| (text(&o["sessionId"]), o))
@@ -197,8 +203,7 @@ fn snapshot(model: &Sessions, views: Vec<Value>, projects: Value) -> Value {
         .collect();
     let mut codex = false;
     let threads: Vec<_> = model
-        .catalog
-        .iter()
+        .rows()
         .map(|(id, s)| {
             codex |= s.record["provider"] == "codex";
             let compact: Value = s
@@ -215,14 +220,16 @@ fn snapshot(model: &Sessions, views: Vec<Value>, projects: Value) -> Value {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let mut thread = json!({"record":compact});
-            if let Some(view) = resident_view(&model.resident, id) {
+            if let Some(view) = resident_view(&model.0.resident, id) {
                 if view["canonical"] == true {
                     thread["record"]["name"] = format!("Strigoi #{}", view["incarnation"]).into();
                 }
                 thread["strigoi"] = view;
             }
             thread["workerTruth"] = s.truth.clone();
-            thread["runtimePresence"] = if s.record["exitCode"].is_null() {
+            thread["runtimePresence"] = if model.1.rows.contains_key(id) {
+                "present"
+            } else if s.record["exitCode"].is_null() {
                 "unknown"
             } else {
                 "absent"
@@ -361,7 +368,7 @@ mod tests {
         let mut retained = None;
         let mut poll = |at| {
             let base = retained.clone();
-            let view = sessions.view().unwrap();
+            let view = sessions.list_snapshot().unwrap();
             fleet
                 .read(&view, json!([]), base.as_deref(), &mut retained, || at)
                 .unwrap()

@@ -184,46 +184,13 @@ fn header(path: &Path) -> Option<Header> {
     }
     let mut claims = HashSet::new();
     for line in lines {
-        session_claims(line, &mut claims);
+        claims.extend(super::codex::native_session_identity::codex_session_claims(
+            line,
+        ));
     }
     Some(Header {
         native: p["id"].as_str()?.into(),
         cwd: p["cwd"].as_str()?.into(),
         claims,
     })
-}
-
-// P2-MERGE(rt-prov-b): share native-session-identity's developer-only parser.
-fn session_claims(line: &str, claims: &mut HashSet<String>) {
-    let Ok(frame) = jsjson::document(line) else {
-        return;
-    };
-    let p = &frame["payload"];
-    let mut scan = |text: &str| {
-        const PREFIX: &str = "[cyberdeck-native-session:";
-        for line in text.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
-            if let Some((prefix, tail)) = line.split_at_checked(PREFIX.len())
-                && prefix.eq_ignore_ascii_case(PREFIX)
-                && let Some(id) = tail.strip_suffix(']')
-                && id.len() == 36
-                && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-            {
-                claims.insert(id.into());
-            }
-        }
-    };
-    if frame["type"] == "turn_context" {
-        if let Some(text) = p["developer_instructions"].as_str() {
-            scan(text);
-        }
-    } else if frame["type"] == "response_item" && p["type"] == "message" && p["role"] == "developer"
-    {
-        for block in p["content"].as_array().into_iter().flatten() {
-            if block["type"] == "input_text"
-                && let Some(text) = block["text"].as_str()
-            {
-                scan(text);
-            }
-        }
-    }
 }

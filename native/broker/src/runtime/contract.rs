@@ -140,6 +140,20 @@ pub trait ProviderSessionAdapter: Send + Sync {
         initial_prompt: Option<&str>,
     ) -> Result<LaunchPlan>;
     fn build_resume_spec(&self, record: &SessionRecord) -> Result<LaunchPlan>;
+    /// Synchronous on a blocking worker. Codex preflight can update the actor
+    /// marker on the isolated draft as well as the final executable and argv.
+    fn build_draft(
+        &self,
+        record: &mut SessionRecord,
+        prompt: Option<&str>,
+        resume: bool,
+    ) -> Result<LaunchPlan> {
+        if resume {
+            self.build_resume_spec(record)
+        } else {
+            self.build_launch_spec(record, prompt)
+        }
+    }
     fn prepare_launch<'a>(&'a self, _record: &'a SessionRecord, _plan: &'a LaunchPlan) -> Task<'a> {
         Box::pin(async { Ok(()) })
     }

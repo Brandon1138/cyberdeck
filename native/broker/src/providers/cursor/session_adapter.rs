@@ -23,24 +23,6 @@ pub struct CursorProviderAdapter {
     pub timing: Timing,
     pub input_commit_delay: Option<Duration>,
 }
-impl super::super::ProviderSessionAdapter for CursorProviderAdapter {
-    const ID: &'static str = "cursor";
-    fn build_launch_spec(&self, s: &Value, prompt: Option<&str>) -> Result<LaunchSpec> {
-        self.build_launch_spec(s, prompt)
-    }
-    fn build_resume_spec(&self, s: &Value) -> Result<LaunchSpec> {
-        self.build_resume_spec(s)
-    }
-    async fn prepare_launch(&self, s: &Value, spec: &LaunchSpec) -> Result<()> {
-        self.prepare_launch(s, spec).await
-    }
-    async fn cleanup_launch(&self, s: &Value) -> Result<()> {
-        self.cleanup_launch(s).await
-    }
-    fn defer_initial_prompt(&self, s: &Value) -> bool {
-        self.defer_initial_prompt(s)
-    }
-}
 impl Default for CursorProviderAdapter {
     fn default() -> Self {
         Self {
