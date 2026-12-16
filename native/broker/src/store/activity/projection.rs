@@ -153,9 +153,49 @@ impl AgentActivityStore {
         let prefix = wire::stringify(
             &json!({"version":2,"audits":audits,"events":events,"handoffs":handoffs}),
         )?;
+        let complete = self.emit_rows(
+            &state.audits[audit_start..],
+            &state.events[event_start..],
+            &state.handoffs[handoff_start..],
+            |id| subjects.get(id).copied(),
+        )?;
+        if complete {
+            self.save_projection(prefix, generation)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// The live projection never checkpoints a prefix. Only replay has the
+    /// entire ordered authority snapshot needed to prove that watermark.
+    pub(crate) fn committed(&mut self, row: &Value, prior: &indexmap::IndexMap<String, Value>) {
+        let changed: HashMap<_, _> = rows(&row["subjects"])
+            .iter()
+            .map(|s| (text(&s["subjectId"]), s))
+            .collect();
+        if self
+            .emit_rows(
+                rows(&row["audits"]),
+                rows(&row["events"]),
+                rows(&row["handoffs"]),
+                |id| changed.get(id).copied().or_else(|| prior.get(id)),
+            )
+            .is_err()
+        {
+            let _ = self.note_gap(None);
+        }
+    }
+
+    fn emit_rows<'a>(
+        &mut self,
+        audits: &[Value],
+        events: &[Value],
+        handoffs: &[Value],
+        lookup: impl Fn(&str) -> Option<&'a Value>,
+    ) -> Result<bool> {
         let mut complete = true;
         let mut emit = |id: &str, key: &str, fields: Value, coord: Value| -> Result<bool> {
-            let subject = subjects.get(id).copied().unwrap_or(&Value::Null);
+            let subject = lookup(id).unwrap_or(&Value::Null);
             if subject["subjectKind"] == "orchestrator" {
                 return Ok(true);
             }
@@ -195,9 +235,9 @@ impl AgentActivityStore {
             }
             Ok(true)
         };
-        for a in &state.audits[audit_start..] {
+        for a in audits {
             let id = text(&a["subjectId"]);
-            let subject = subjects.get(id).copied().unwrap_or(&Value::Null);
+            let subject = lookup(id).unwrap_or(&Value::Null);
             if a["operation"] == "budget-observe"
                 && subject["budget"]["declaration"]["allocation"]["unit"] == "wall-clock-ms"
             {
@@ -215,7 +255,7 @@ impl AgentActivityStore {
                 json!({"auditId":audit,"operation":a["operation"],"actor":a["actor"]}),
             )?;
         }
-        for e in &state.events[event_start..] {
+        for e in events {
             let worker = text(&e["workerId"]);
             let report = text(&e["eventId"]);
             let key = format!("coordination:report:{worker}:{}:received", digest(report));
@@ -244,7 +284,7 @@ impl AgentActivityStore {
                 )?;
             }
         }
-        for h in &state.handoffs[handoff_start..] {
+        for h in handoffs {
             let handoff = text(&h["handoffId"]);
             for entry in rows(&h["manifest"]) {
                 let worker = text(&entry["workerId"]);
@@ -268,11 +308,7 @@ impl AgentActivityStore {
                 }
             }
         }
-        if complete {
-            self.save_projection(prefix, generation)
-        } else {
-            Ok(true)
-        }
+        Ok(complete)
     }
 }
 
@@ -307,5 +343,67 @@ impl AgentActivityStore {
             }
         }
         Ok(out)
+    }
+}
+
+impl AgentActivityStore {
+    /// activity-instruction-store.ts. A failed observer cannot reject a receipt.
+    pub(crate) fn instruction(&mut self, record: &Value, target: &str, worker: Option<&Value>) {
+        let id = text(&record["id"]);
+        let status = text(&record["status"]);
+        let updated = text(&record["updatedAt"]);
+        let run = record.get("workflowRunId").unwrap_or(&record["id"]);
+        let accepted = status == "accepted";
+        let kind = if status == "completed" {
+            "settled"
+        } else {
+            status
+        };
+        let mut frame = json!({
+            "schemaVersion":1, "sequence":0,
+            "eventId":if accepted { id.to_owned() } else { uuid::Uuid::new_v4().to_string() },
+            "sourceKey":format!("instruction:{id}:{status}:{updated}"),
+            "runId":run,"workerId":target,"sessionId":target,"instructionId":id,
+            "kind":format!("instruction.{kind}"),"operation":"instruction","provenance":"broker",
+            "coverage":if worker.is_some() {"complete-for-source"} else {"partial"},
+            "occurredAt":updated, "observedAt":timestamp(), "outcome":"observed"
+        });
+        if !accepted {
+            frame["parentEventId"] = id.into();
+        }
+        if let Some(cause) = record.get("causationId") {
+            frame["causationId"] = cause.clone();
+        }
+        if let Some(session) = worker {
+            if let Some(generation) = session.get("generation") {
+                frame["generation"] = generation.clone();
+            }
+            if let Some(execution) = session["execution"].get("executionId") {
+                frame["executionId"] = execution.clone();
+            }
+        }
+        let _ = self.capture_projection(frame);
+        let container = worker.is_some_and(|s| s["executor"] == "orbstack-container");
+        let gap = if accepted && !container {
+            "unwired"
+        } else if matches!(status, "completed" | "undelivered" | "cancelled")
+            && (!container
+                || record.get("expectedTurn").is_none()
+                || worker.is_none_or(|s| s.get("generation").is_none()))
+        {
+            "failed"
+        } else {
+            // RT-SEAM(rt-session): submit container turn receipts to TurnNativeCapture.
+            return;
+        };
+        {
+            let _ = self.capture_projection(json!({
+                "schemaVersion":1,"sequence":0,"eventId":uuid::Uuid::new_v4().to_string(),
+                "sourceKey":format!("native-capture-{gap}:{id}"),"runId":run,
+                "workerId":target,"sessionId":target,"instructionId":id,
+                "observedAt":timestamp(),"kind":"capture.gap","operation":"capture",
+                "provenance":"broker","coverage":"unavailable","outcome":"unknown","gap":"unsupported-source"
+            }));
+        }
     }
 }

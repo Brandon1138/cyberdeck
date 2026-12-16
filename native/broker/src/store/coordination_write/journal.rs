@@ -20,7 +20,10 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +42,7 @@ struct Current {
     ids: SeenIds,
     lines: usize,
     retained: u64,
+    startup_audits: Vec<Value>,
 }
 
 impl Current {
@@ -52,7 +56,22 @@ impl Current {
     }
 }
 
-struct Fold(PathBuf);
+impl State {
+    pub(crate) fn notification_subject(&self, id: &str) -> Value {
+        let Some(row) = self.subjects.get(id) else {
+            return Value::Null;
+        };
+        let mut subject = projected(row, &["subjectId", "origin"]);
+        subject["resources"] = projected(&row["resources"], &["sessionId"]);
+        subject["lease"] = projected(&row["lease"], &["controller"]);
+        subject
+    }
+}
+
+struct Fold {
+    path: PathBuf,
+    collect_audits: Arc<AtomicBool>,
+}
 impl JournalFold for Fold {
     type State = Arc<Mutex<Current>>;
 
@@ -66,7 +85,17 @@ impl JournalFold for Fold {
         if n <= current.lines {
             return Ok(());
         }
-        let row = Log::Coordination(&self.0).record(line, n, &mut current.ids)?;
+        let row = Log::Coordination(&self.path).record(line, n, &mut current.ids)?;
+        if self.collect_audits.load(Ordering::Relaxed) {
+            current
+                .startup_audits
+                .extend(store::list(&row, "audits").iter().map(|a| {
+                    projected(
+                        a,
+                        &["auditId", "subjectId", "operation", "actor", "occurredAt"],
+                    )
+                }));
+        }
         current.apply(Document(row))
     }
 }
@@ -74,12 +103,95 @@ impl JournalFold for Fold {
 struct Session {
     log: ValidatedJournal<Fold>,
     policy: checkpoint::Policy,
+    published: Option<(Option<lines::Version>, Arc<Mutex<Current>>)>,
 }
 
 #[derive(Default)]
-pub(crate) struct Writer(Mutex<Option<Session>>);
+pub(crate) struct Writer {
+    session: Mutex<Option<Session>>,
+    pub(crate) activity: Mutex<Option<store::AgentActivityStore>>,
+    pub(crate) feed: std::sync::OnceLock<std::sync::Weak<crate::methods::notify::Feed>>,
+}
+
+fn projected(row: &Value, fields: &[&str]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|&k| row.get(k).map(|v| (k.to_owned(), v.clone())))
+            .collect(),
+    )
+}
 
 impl Writer {
+    // The TS producer uses coordination.getSubject, not a second journal
+    // replay. Lend only routing data from the last successful selection.
+    // None requires ordinary replay. A validated missing id is Some(null).
+    pub(crate) fn notification_subject(&self, id: &str) -> Option<Value> {
+        let slot = self.session.lock();
+        let session = slot.as_ref()?;
+        let (stamp, state) = session.published.as_ref()?;
+        if lines::version(session.log.path()).ok()? != *stamp {
+            return None;
+        }
+        Some(state.lock().state.notification_subject(id))
+    }
+
+    // First selection does the checkpoint inside the load lock, retaining
+    // reduced audits only for this pass. Never reread history per mutation.
+    pub(crate) fn startup(&self, shared: &Shared) -> Result<store::WorkerCoordinationState, Error> {
+        let path = publication::path(shared);
+        let loading = Arc::new(AtomicBool::new(true));
+        *self.session.lock() = Some(Session {
+            log: ValidatedJournal::new(
+                &path,
+                Fold {
+                    path: path.clone(),
+                    collect_audits: loading.clone(),
+                },
+            ),
+            policy: checkpoint::Policy::default(),
+            published: None,
+        });
+        self.locked(&shared.ctx.state_dir, shared, |journal| {
+            loading.store(false, Ordering::Relaxed);
+            let current = &mut journal.current;
+            let mut events: Vec<_> = current
+                .state
+                .events
+                .values()
+                .map(|event| {
+                    projected(
+                        event,
+                        &[
+                            "workerId",
+                            "eventId",
+                            "ordinal",
+                            "submissionHash",
+                            "timestamp",
+                            "controllerLeaseVersion",
+                            "state",
+                            "resolvedAt",
+                            "resolvedBy",
+                        ],
+                    )
+                })
+                .collect();
+            events.sort_by_key(|e| store::number(e, "ordinal"));
+            Ok(store::WorkerCoordinationState {
+                subjects: current
+                    .state
+                    .subjects
+                    .values()
+                    .map(|s| projected(s, &["subjectId", "subjectKind", "resources", "budget"]))
+                    .collect(),
+                audits: std::mem::take(&mut current.startup_audits),
+                events,
+                handoffs: current.state.handoffs.values().cloned().collect(),
+                ..Default::default()
+            })
+        })
+    }
+
     pub(crate) fn locked<T>(
         &self,
         state_dir: &Path,
@@ -88,7 +200,7 @@ impl Writer {
     ) -> Result<T, Error> {
         debug_assert_eq!(state_dir, shared.ctx.state_dir);
         let path = publication::path(shared);
-        let mut slot = self.0.lock();
+        let mut slot = self.session.lock();
         let publication = shared.publication.get_or_init(Publication::default);
         let mut pending = publication.pending.lock();
         files::with_journal_exclusivity(&path, || {
@@ -98,9 +210,19 @@ impl Writer {
                 .take()
                 .filter(|s| s.log.path() == path)
                 .unwrap_or_else(|| Session {
-                    log: ValidatedJournal::new(&path, Fold(path.clone())),
+                    log: ValidatedJournal::new(
+                        &path,
+                        Fold {
+                            path: path.clone(),
+                            collect_audits: Default::default(),
+                        },
+                    ),
                     policy: checkpoint::Policy::default(),
+                    published: None,
                 });
+            // Fold::fold must regain exclusive access before validating or
+            // extending the cached selection. Never carry it past a failure.
+            session.published = None;
             let (mut current, mut snapshot) = session.log.read_snapshot(Arc::clone)?;
             let retained = current.lock().retained;
             if session.policy.consider(&path, retained)
@@ -134,6 +256,7 @@ impl Writer {
                 if !journal.maintenance {
                     let version = journal.version;
                     publication.publish_ownership(ownership, version);
+                    session.published = Some((version, current.clone()));
                 }
                 *slot = Some(session);
             }
@@ -229,6 +352,11 @@ impl Journal<'_> {
         self.shared.invalidate(Cache::Replay);
         self.ownership
             .update(&self.current.state, store::list(&row, "subjects"));
+        // Only the canonical append path reaches here, after the durability
+        // barrier. Project this delta against incoming and unchanged subjects.
+        if let Some(recorder) = self.shared.coordination.activity.lock().as_mut() {
+            recorder.committed(&row, &self.current.state.subjects);
+        }
         self.current.apply(row)?;
         self.failed = false;
         // A maintenance failure cannot undo the just-fsynced mutation.

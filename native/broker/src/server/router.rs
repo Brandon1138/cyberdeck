@@ -113,7 +113,7 @@ impl MethodRegistry {
                 &mut registry,
                 ctx.clone(),
             ));
-            crate::methods::sessions::register_loaded(&mut registry, sessions);
+            crate::methods::agents::register_sessions(&mut registry, sessions);
         } else {
             crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
         }

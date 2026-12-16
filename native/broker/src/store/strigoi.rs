@@ -81,7 +81,7 @@ impl Environment for System {}
 
 #[derive(Default)]
 struct Authority {
-    serial: ReentrantMutex<()>,
+    serial: Arc<ReentrantMutex<()>>,
     deleting: Mutex<HashSet<String>>,
     held: std::sync::atomic::AtomicBool,
     readers: std::sync::OnceLock<Arc<readers::Readers>>,
@@ -278,12 +278,16 @@ impl StrigoiStore {
     pub fn with_environment(path: &Path, env: Arc<dyn Environment>) -> Self {
         let root = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         let dir = root.join("orchestration/strigoi");
-        // P2-MERGE(p2-orch): use the same canonical authority around ordinary
-        // binding activation/reset and resident reads, CAS and deletion intent.
         let mut owners = OWNERS.lock();
         owners.retain(|_, v| v.strong_count() != 0);
-        let slot = owners.entry(canonical(&root)).or_default();
-        let owner = slot.upgrade().unwrap_or_default();
+        let key = canonical(&root);
+        let slot = owners.entry(key.clone()).or_default();
+        let owner = slot.upgrade().unwrap_or_else(|| {
+            Arc::new(Authority {
+                serial: super::OrchestratorStore::canonical_authority(key),
+                ..Default::default()
+            })
+        });
         *slot = Arc::downgrade(&owner);
         Self {
             env,
@@ -431,6 +435,8 @@ impl StrigoiStore {
             }
             let mut log = self.records.lock();
             let result = (|| -> Result<()> {
+                let gate = super::OrchestratorStore::snapshot_gate(&self.root)?;
+                let _hold = gate.lock();
                 if !tail.is_empty() {
                     let path = self
                         .dir

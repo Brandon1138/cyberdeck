@@ -262,21 +262,45 @@ impl OrchestratorStore {
     /// Shared by ordinary, resident and evidence transactions. Only run
     /// synchronous work on this blocking thread. Acquire admission first.
     pub fn with_binding_authority<T>(state: &Path, work: impl FnOnce() -> T) -> Result<T> {
-        let key = canonical(state)?;
-        let authority = {
-            let mut map = AUTHORITIES.lock();
-            map.retain(|_, slot| slot.strong_count() != 0);
-            let slot = map.entry(key).or_default();
-            slot.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(ReentrantMutex::new(()));
-                *slot = Arc::downgrade(&lock);
-                lock
-            })
-        };
+        let authority = Self::authority(state)?;
         let guard = authority.lock();
         let value = work();
         ReentrantMutexGuard::unlock_fair(guard);
         Ok(value)
+    }
+
+    pub(crate) fn authority(state: &Path) -> Result<Arc<ReentrantMutex<()>>> {
+        Ok(Self::canonical_authority(canonical(state)?))
+    }
+
+    pub(crate) fn canonical_authority(key: PathBuf) -> Arc<ReentrantMutex<()>> {
+        Self::gate(key, &AUTHORITIES)
+    }
+
+    fn gate(key: PathBuf, table: &Mutex<Authorities>) -> Arc<ReentrantMutex<()>> {
+        let mut map = table.lock();
+        map.retain(|_, slot| slot.strong_count() != 0);
+        let slot = map.entry(key).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(ReentrantMutex::new(()));
+            *slot = Arc::downgrade(&lock);
+            lock
+        })
+    }
+
+    // Projection readers enter with a registry cache mutex already held. They
+    // must not wait behind a writer that calls back into that same cache. Fence
+    // physical reads against both journals' write+sync sections independently
+    // of the longer reentrant mutation/observer transaction.
+    pub(crate) fn snapshot_gate(state: &Path) -> Result<Arc<ReentrantMutex<()>>> {
+        static SNAPSHOTS: LazyLock<Mutex<Authorities>> = LazyLock::new(Mutex::default);
+        Ok(Self::gate(canonical(state)?, &SNAPSHOTS))
+    }
+
+    fn read_snapshot<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let gate = Self::snapshot_gate(&self.state)?;
+        let _hold = gate.lock();
+        work(self)
     }
 
     pub fn with_authority<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> Result<T> {
@@ -308,7 +332,7 @@ impl OrchestratorStore {
                 ));
             }
             // No CAS token or tail rewrite in the ordinary TS journal.
-            store.append_ordinary(&row)
+            store.read_snapshot(|s| s.append_ordinary(&row))
         })?
     }
 
@@ -320,7 +344,7 @@ impl OrchestratorStore {
             "reset",
             &json!({"recordType":"reset","key":key,"resetAt":at}),
         )?;
-        self.with_authority(|s| s.append_ordinary(&row))?
+        self.with_authority(|s| s.read_snapshot(|s| s.append_ordinary(&row)))?
     }
 
     fn select_resident<T>(&mut self, select: impl FnOnce(&Resident) -> T) -> Result<T> {
@@ -368,13 +392,13 @@ impl OrchestratorStore {
         self.select_resident(|s| s.state.get("activeBinding").cloned())
     }
     pub fn resident_state(&mut self) -> Result<Value> {
-        self.with_authority(|s| s.select_resident(|r| r.state.clone()))?
+        self.read_snapshot(|s| s.select_resident(|r| r.state.clone()))
     }
     pub fn retention_pins(&mut self) -> Result<IndexSet<String>> {
-        self.with_authority(|s| s.select_resident(|r| r.pins.clone()))?
+        self.read_snapshot(|s| s.select_resident(|r| r.pins.clone()))
     }
     pub fn list(&mut self) -> Result<Vec<Value>> {
-        self.with_authority(Self::list_locked)?
+        self.read_snapshot(Self::list_locked)
     }
     fn list_locked(&mut self) -> Result<Vec<Value>> {
         let mut rows: Vec<_> = self.read_ordinary(|b| b.latest.values().cloned().collect())?;
@@ -416,7 +440,7 @@ impl OrchestratorStore {
         Ok(())
     }
     pub fn get(&mut self, key: &str) -> Result<Option<Value>> {
-        self.with_authority(|s| s.get_locked(key))?
+        self.read_snapshot(|s| s.get_locked(key))
     }
     fn get_locked(&mut self, key: &str) -> Result<Option<Value>> {
         if key == RESIDENT {
@@ -431,7 +455,7 @@ impl OrchestratorStore {
         }
     }
     pub fn find_by_session_id(&mut self, id: &str) -> Result<Option<Value>> {
-        self.with_authority(|s| s.find_locked(id))?
+        self.read_snapshot(|s| s.find_locked(id))
     }
     fn find_locked(&mut self, id: &str) -> Result<Option<Value>> {
         match self.read_ordinary(|b| b.find(id).cloned())? {

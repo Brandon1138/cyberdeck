@@ -61,7 +61,7 @@ impl Admission {
         *gates.active.entry(key.clone()).or_default() += 1;
         Ok(Permit { owner: self, key })
     }
-    pub(super) fn freeze(&self, who: &Value) {
+    pub(in crate::methods) fn freeze(&self, who: &Value) {
         let key = key(who);
         let mut gates = self.gates.lock();
         gates.closed.insert(key.clone());

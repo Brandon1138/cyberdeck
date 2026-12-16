@@ -34,6 +34,9 @@ const METHODS: [&str; 5] = [
 
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) -> Arc<ControlMethods> {
     let service = Arc::new(ControlMethods::new(registry.reads(ctx), Sources::default()));
+    if let Some(feed) = &registry.feed {
+        let _ = feed.control.set(Arc::downgrade(&service));
+    }
     for name in METHODS {
         let clients = registry.fleet_clients.clone();
         let service = service.clone();
@@ -84,15 +87,15 @@ impl ControlMethods {
         Agents::link_control(&shared, &jobs);
         Self {
             jobs,
-            workflows: Mutex::new(WorkflowStore::new(root, sources.clone())),
+            workflows: Mutex::new(
+                WorkflowStore::new(root, sources.clone())
+                    .with_evidence(crate::store::strigoi::StrigoiStore::for_writes(&shared)),
+            ),
             leases: Mutex::new(WorktreeLeaseManager::new(root, sources.clone())),
             shared,
             sources,
         }
     }
-    // P2-MERGE(p2-startup): call start under the startup lock before writable
-    // admission, retain the returned registration handle and call shutdown
-    // before stopping sessions. Shadow registration must not write on open.
     pub fn start(&self) -> Result<(), RpcError> {
         let mut live = self.jobs.lock();
         if live.is_some() {
@@ -134,8 +137,19 @@ impl ControlMethods {
             .map_err(rpc);
         }
         let actor = p["actorSessionId"].as_str();
-        // P2-MERGE(p2-strigoi): hold shared mutation permit for actor, if
-        // present, through the last capture. Operator cancellation bypasses it.
+        let feed = self
+            .shared
+            .coordination
+            .feed
+            .get()
+            .and_then(std::sync::Weak::upgrade);
+        let _permit = if let (Some(actor), Some(feed)) = (actor, feed.as_ref()) {
+            feed.mutation_permit(actor)?
+        } else {
+            None
+        };
+        let gate = crate::store::attention::authority(&self.shared.ctx.state_dir).map_err(rpc)?;
+        let _owner = gate.lock();
         let model = Agents::new(self.shared.clone());
         if let Some(id) = actor {
             model.workflow_admission(id)?;

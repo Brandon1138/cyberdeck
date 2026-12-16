@@ -53,11 +53,10 @@ fn observe_bindings(cx: &mut Context<'_>) -> MethodResult {
     Ok(Value::Null)
 }
 
-/// P2-MERGE(p2-orch): after the binding reset fsync and attention removal,
+/// After the binding reset fsync and attention removal,
 /// pass the old binding and registry Shared under canonical binding authority.
 /// Release the bindings store mutex first. An already replaced session cannot
 /// disconnect its successor. Preserve a previously recorded grace deadline.
-#[allow(dead_code)] // Called by the reset track after integration.
 pub(crate) fn binding_removed(shared: Arc<Shared>, binding: &Value) -> MethodResult {
     let c = controller(binding);
     let id = text(&binding["sessionId"]);
@@ -75,6 +74,27 @@ pub(crate) fn binding_removed(shared: Arc<Shared>, binding: &Value) -> MethodRes
     })
 }
 
+/// A peer can be activated before it is present in the session catalog.
+pub(crate) fn binding_session(
+    shared: Arc<Shared>,
+    binding: &Value,
+    session: Option<&Value>,
+) -> MethodResult {
+    let owner = controller(binding);
+    let id = text(&binding["sessionId"]);
+    Service::new(shared).run(session.cloned().map(Arc::new).into_iter().collect(), |cx| {
+        let bindings = cx.shared.bindings.lock().list().map_err(store_error)?;
+        if bindings
+            .iter()
+            .find(|b| controller(b)["controllerId"] == owner["controllerId"])
+            .is_some_and(|b| b["sessionId"] == id)
+        {
+            cx.observe_session(&owner, id, false, binding["kind"] == "resident")?;
+        }
+        Ok(Value::Null)
+    })
+}
+
 /// Explicit durable expiry. No background scan or expiry mutation on reads.
 pub fn expire_leases(state_dir: &Path, mutation: &str, reason: &str) -> MethodResult {
     Service::startup(state_dir).run(Vec::new(), |cx| cx.expire(mutation, reason))
@@ -82,8 +102,7 @@ pub fn expire_leases(state_dir: &Path, mutation: &str, reason: &str) -> MethodRe
 
 impl Context<'_> {
     pub(super) fn admit(&self, id: &str) -> Result<(), RpcError> {
-        // P2-MERGE(p2-strigoi): wrap this operation with the live admission
-        // permit (including STRIGOI_FROZEN) until publication completes.
+        // Recheck identity under authority after queueing with the live permit.
         let mut store = self.shared.bindings.lock();
         let binding = store.find_by_session_id(id).map_err(store_error)?;
         let state = match store.resident_state() {
@@ -207,7 +226,7 @@ impl Context<'_> {
 
     pub(super) fn expire(&mut self, mutation: &str, reason: &str) -> MethodResult {
         if let Some(receipt) = self.receipt(mutation, "expire")? {
-            return replay(&receipt);
+            return self.replay_ownership(&receipt);
         }
         let now = self.now();
         let m = Mutation {

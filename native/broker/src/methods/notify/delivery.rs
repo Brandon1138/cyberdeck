@@ -1,8 +1,5 @@
 //! Broker-owned queue writes. No provider, subprocess or PTY in this path.
-use super::{
-    instructions::{reached, target},
-    *,
-};
+use super::{instructions::reached, *};
 
 fn eligible(r: &Value) -> bool {
     matches!(text(&r["status"]), "accepted" | "queued")
@@ -56,21 +53,20 @@ impl Feed {
     }
 
     pub fn flush_instructions(&self, id: &str) -> Result<Vec<Value>> {
+        if self.defer(id) {
+            return Ok(vec![]);
+        }
         self.serialized(|| {
-            // P2-MERGE(p2-strigoi): reserve resident routing key before selecting
-            // unsettled records and delegate generation-specific attempts below.
-            let records = self.instruction_list(Some(id))?;
-            if records.iter().any(|r| {
-                target(r) == id && r.get("logicalRecipient").is_some() && r["status"] == "rendered"
-            }) {
+            let records = self.candidates(id)?;
+            if records
+                .iter()
+                .any(|r| r.get("logicalRecipient").is_some() && r["status"] == "rendered")
+            {
                 return Ok(vec![]);
             }
             let mut results = vec![];
             let mut blocker: Option<Value> = None;
-            for mut r in records
-                .into_iter()
-                .filter(|r| target(r) == id && eligible(r))
-            {
+            for mut r in records.into_iter().filter(eligible) {
                 if let Some(head) = &blocker {
                     let wake = r["submissionKind"] == "wake";
                     let hold = if head["status"] == "rendered" {
@@ -118,14 +114,9 @@ impl Feed {
     }
 
     pub(super) fn try_deliver(&self, mut r: Value) -> MethodResult {
-        let sources = self.sources();
-        let id = target(&r).to_owned();
-        let worker = match sources.model.feed_session(&id) {
-            Ok(row) => Some(row),
-            Err(e) if e.code == "SESSION_NOT_FOUND" => None,
-            Err(e) => return Err(e),
-        };
         if r["launch"] == true {
+            let sources = self.sources();
+            let worker = sources.model.feed_session(text(&r["targetSessionId"])).ok();
             let Some(w) =
                 worker.filter(|w| matches!(text(&w["executionState"]), "starting" | "active"))
             else {
@@ -154,23 +145,7 @@ impl Feed {
             );
             return self.persist(r, "queued");
         }
-        if r.get("logicalRecipient").is_some()
-            || r.get("submissionAttempt").is_some()
-            || !rows(&r["continuations"]).is_empty()
-        {
-            // P2-MERGE(p2-strigoi): prepare resident route and fence submissionAttempt
-            // before admission. Do not retry as an ordinary session on routing failure.
-            return Ok(r);
-        }
-        if worker.is_some_and(|w| {
-            w["executionState"] == "cancelled" && w["attentionState"] == "interrupted"
-        }) {
-            r["holdReason"] = json!("worker-interrupted");
-            r["holdDetail"] = json!(
-                "Broker recovery lost the process generation. Resume this same session to retry the retained instruction; no replacement or automatic restart is performed"
-            );
-            return self.persist(r, "queued");
-        }
+        let mut attempted = None;
         let source = if r["brokerOwned"] == true {
             "broker"
         } else if r.get("senderSessionId").is_some() && r["senderSessionId"] != r["actorSessionId"]
@@ -179,31 +154,30 @@ impl Feed {
         } else {
             "orchestrator"
         };
-        let at = self.now();
-        let mut attempt = r.clone();
-        attempt["deliveryAttemptAt"] = json!(at);
-        attempt["updatedAt"] = json!(self.now());
-        self.put(&attempt)?;
-        let Some(w) = worker else {
-            r["holdReason"] = json!("worker-terminal");
-            return self.persist(r, "undelivered");
-        };
-        if r["submissionKind"] == "wake"
-            && let Some((reason, obsolete)) = self.wake_hold(&r)?
-        {
-            r["holdReason"] = json!(reason);
-            return self.persist(r, if obsolete { "cancelled" } else { "queued" });
-        }
-        // P2-MERGE(p2-strigoi): wrap final admission in the resident gate.
-        // P2-MERGE(p2-replay): persist the engine's instruction-state observation
-        // (source, instructionId, holdReason, executionState) before the final receipt.
-        let delivery = self.runtime.submit(&r, source).unwrap_or_else(|| {
-            if matches!(text(&w["executionState"]), "active" | "starting") {
-                Ok(json!({"state":"queued","hold":"provider-starting","detail":"Provider runtime unavailable"}))
-            } else {
-                Ok(json!({"state":"undelivered","hold":"worker-terminal","detail":"The worker is terminal and cannot consume this instruction"}))
+        let delivery = (|| {
+            let (next, resident) = self.route(&mut r)?;
+            let id = text(&next["targetSessionId"]);
+            let sources = self.sources();
+            let worker = sources.model.feed_session(id);
+            if !resident {
+                if worker.as_ref().is_ok_and(|w| {
+                    w["executionState"] == "cancelled" && w["attentionState"] == "interrupted"
+                }) {
+                    return Ok(json!({"state":"queued","hold":"worker-interrupted",
+                        "detail":"Broker recovery lost the process generation. Resume this same session to retry the retained instruction; no replacement or automatic restart is performed"}));
+                }
+                let at = self.now();
+                let mut attempt = r.clone();
+                attempt["deliveryAttemptAt"] = json!(at);
+                self.persist(attempt, text(&r["status"]))?;
+                attempted = Some(at);
             }
-        });
+            let worker = worker?;
+            if self.runtime.recovered_only() {
+                return self.recovered_delivery(&next, worker, source);
+            }
+            self.submit_admitted(&mut r, &next, resident, source)
+        })();
         let result = match delivery {
             Ok(d) => d,
             Err(e) => {
@@ -218,6 +192,7 @@ impl Feed {
                         ("queued", code)
                     }
                     _ => {
+                        let Some(at) = attempted else { return Err(e) };
                         r["deliveryAttemptAt"] = json!(at);
                         r["holdDetail"] = json!(
                             "Delivery attempt failed with uncertain write outcome. Inspect the retained instruction ID and provider transcript before retrying; text will not be resent automatically"
@@ -230,6 +205,10 @@ impl Feed {
             }
         };
         let state = text(&result["state"]);
+        if let Some(reason) = result.get("wakeHold") {
+            r["holdReason"] = reason.clone();
+            return self.persist(r, state);
+        }
         remove(&mut r, &["holdDetail"]);
         match state {
             "queued" | "undelivered" => {
@@ -307,7 +286,7 @@ impl Feed {
 }
 
 impl Feed {
-    fn wake_hold(&self, row: &Value) -> Result<Option<(&'static str, bool)>> {
+    pub(super) fn wake_hold(&self, row: &Value) -> Result<Option<(&'static str, bool)>> {
         let wake = &row["wake"];
         let cid = text(&wake["controllerId"]);
         let epoch = wake["attentionEpoch"].as_str();

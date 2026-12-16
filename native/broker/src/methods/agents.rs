@@ -25,7 +25,6 @@ macro_rules! methods {
             register_reads(registry, model, true);
         }
 
-        // P2-MERGE(p2-startup): retain this same Arc for recovery and coordination callbacks.
         pub fn register_with_feed(
             registry: &mut MethodRegistry,
             ctx: Arc<ReadContext>,
@@ -90,3 +89,44 @@ methods! {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod parity;
+
+// Registration is synchronous and scoped to this blocking thread. Preserve
+// the exclusive catalog writer (including sync proofs and space backoff)
+// across startup without a global state-directory map or an extra open.
+// RT-SEAM(rt-session): accept the writer directly in the runtime registry
+// constructor when the shared router gains its runtime arguments.
+thread_local! {
+    static STARTUP_CATALOG: std::cell::Cell<Option<crate::store::SessionStore>> = const {std::cell::Cell::new(None)};
+}
+
+pub(crate) fn with_startup_catalog(
+    catalog: crate::store::SessionStore,
+    register: impl FnOnce() -> Result<MethodRegistry, crate::BrokerError>,
+) -> Result<MethodRegistry, crate::BrokerError> {
+    struct Restore(Option<crate::store::SessionStore>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STARTUP_CATALOG.set(self.0.take());
+        }
+    }
+    let _scope = Restore(STARTUP_CATALOG.replace(Some(catalog)));
+    let registry = register()?;
+    assert!(
+        STARTUP_CATALOG.take().is_none(),
+        "writable registry did not claim its catalog"
+    );
+    Ok(registry)
+}
+
+pub(crate) fn register_sessions(
+    registry: &mut MethodRegistry,
+    sessions: Arc<crate::projection::sessions::Sessions>,
+) {
+    match STARTUP_CATALOG.take() {
+        Some(catalog) => super::sessions::register_loaded_with_catalog(registry, sessions, catalog),
+        None => super::sessions::register_loaded(registry, sessions),
+    }
+}

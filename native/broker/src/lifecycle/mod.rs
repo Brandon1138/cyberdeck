@@ -13,7 +13,7 @@ use crate::{
     server::{BrokerServer, MethodRegistry, ShutdownReason},
     store::{
         AgentActivityStore, FleetPreferenceStore, OrchestratorNotificationStore,
-        ThreadTranscriptStore, WorkerCoordinationStore, execution_id,
+        ThreadTranscriptStore, execution_id,
     },
 };
 use files::{BrokerLock, journal};
@@ -36,7 +36,7 @@ fn offline(_: RuntimeStep) {}
 /// through server.close(), including failed bind and failed started-event paths.
 pub struct Startup {
     paths: AppPaths,
-    methods: MethodRegistry,
+    pub(crate) methods: MethodRegistry,
     lock: Option<Arc<BrokerLock>>,
 }
 
@@ -60,8 +60,8 @@ impl Startup {
         // Keep a strong owner through registration, including any startup hold.
         let evidence = crate::store::strigoi::StrigoiStore::new(root);
         let protection = evidence.startup_evidence(crate::methods::sessions::controller_id);
+        let mut catalog = crate::store::SessionStore::new(root);
         let retained = {
-            let mut catalog = crate::store::SessionStore::new(root);
             let retained = crate::methods::sessions::compact_catalog_on_startup(
                 &mut catalog,
                 &config["threadRetention"],
@@ -76,8 +76,9 @@ impl Startup {
         };
         execution_id::open(root)?;
         runtime(RuntimeStep::Execution);
-        let mut methods =
-            MethodRegistry::for_state_mode(&paths, config["maxConcurrentWorkers"].as_u64(), true)?;
+        let mut methods = crate::methods::agents::with_startup_catalog(catalog, || {
+            MethodRegistry::for_state_mode(&paths, config["maxConcurrentWorkers"].as_u64(), true)
+        })?;
         // main.ts treats the entire one-time seed as best effort. Resolution
         // asks git exactly as FleetProjectService.resolve does; completing the
         // migration with no resolver would consume it for TS as well.
@@ -85,61 +86,42 @@ impl Startup {
 
         // WorkerCoordinationRuntime.start first initializes the service. Replay
         // under .lock.sqlite, release, then project before migrating any worker.
-        // P2-MERGE(p2-coord): include maybeCheckpoint under the load lock.
-        let mut uri_gap = false;
-        let state = WorkerCoordinationStore::new(root).load_for_activity()?;
+        let ctx = Arc::new(ReadContext {
+            state_dir: root.clone(),
+        });
+        let recovered = methods.reads(ctx.clone());
+        let state = recovered
+            .coordination
+            .startup(&recovered)
+            .map_err(std::io::Error::other)?;
         if let Some(writer) = &mut recorder {
-            writer.reconcile_startup(&state, &mut uri_gap);
+            writer.reconcile(&state);
         }
         drop(state);
-        // Only migration sees the original retained records. Session liveness
-        // needs the recovered exit codes already available in the registry.
-        let sessions = retained;
-        // Migration and the liveness pass share the registry's writer session,
-        // so the journal is replayed (and a checkpoint considered) once.
-        let recovered = methods.reads(Arc::new(ReadContext {
-            state_dir: root.clone(),
-        }));
-        let migration =
-            crate::methods::leases::run_startup_migration_on(recovered.clone(), &sessions)
-                .map_err(|e| std::io::Error::other(e.message))?;
-        // A no-op migration has no new transactions to project. Replaying a
-        // failed snapshot twice would publish two unkeyed gaps for one load.
-        if migration["migrated"].as_u64().unwrap_or_default() > 0
-            && let Some(writer) = &mut recorder
-        {
-            let state = WorkerCoordinationStore::new(root).load_for_activity()?;
-            writer.reconcile_startup(&state, &mut uri_gap);
-        }
-        crate::methods::leases::lifecycle::observe_recovered(recovered)
-            .map_err(|e| std::io::Error::other(e.message))?;
-        // P2-MERGE(p2-orch): attach relevance, start orchestrator liveness with
-        // registry + coordination + credential custody before attention recovery.
-        // P2-MERGE(p2-notify): create attention from inbox, bindings and transcripts.
-        // P2-MERGE(p2-strigoi): compose production Strigoi before queue.start().
+        // Keep a single recorder through migration, liveness, feed recovery and RPCs.
+        activity::register(&mut methods, ctx, recorder, lock.clone());
+        let rpc = |e: crate::protocol::RpcError| std::io::Error::other(e.message);
+        crate::methods::leases::run_startup_migration_on(recovered.clone(), &retained)
+            .map_err(rpc)?;
+        crate::methods::leases::lifecycle::observe_recovered(recovered).map_err(rpc)?;
+        // The registry feed shares the inbox, transcripts, authority, relevance
+        // and resident admission barrier with all writers.
         // p2-notify (main.ts:367-375): recover launch receipts, start the feed
         // (producer catch-up, attention reconciliation, scheduling, notice.json),
         // then recover pending instructions.
-        // P2-MERGE(p2-jobs): worker budgets start between feed.start and pending recovery.
         if let Some(feed) = methods.feed.clone() {
-            let rpc = |e: crate::protocol::RpcError| std::io::Error::other(e.message);
+            feed.quiesce();
             feed.recover_launch_instructions().map_err(rpc)?;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 feed.start(handle).map_err(rpc)?;
             }
+            // RT-SEAM(rt-agents): start WorkerBudgetEnforcer here once live usage and worker control exist.
             feed.recover_pending_instructions().map_err(rpc)?;
         }
         runtime(RuntimeStep::AttachBindings);
-        // P2-MERGE(p2-jobs): start control plane recovery and reconciliation
-        // before opening admission and binding the socket.
-        activity::register(
-            &mut methods,
-            Arc::new(ReadContext {
-                state_dir: root.clone(),
-            }),
-            recorder,
-            lock.clone(),
-        );
+        if let Some(feed) = &methods.feed {
+            feed.start_control().map_err(rpc)?;
+        }
         Ok(Self {
             paths,
             methods,
@@ -158,9 +140,17 @@ impl Startup {
     }
 
     pub fn started(&self) -> Result<(), BrokerError> {
-        started(&self.paths, self.lock.is_some())
+        started(
+            &self.paths,
+            self.lock.is_some(),
+            self.methods.feed.as_deref(),
+        )
     }
     pub fn shutdown(&self, reason: ShutdownReason) -> Result<(), BrokerError> {
+        if let Some(feed) = &self.methods.feed {
+            feed.shutdown(reason.as_str())
+                .map_err(|e| std::io::Error::other(e.message))?;
+        }
         shutdown(&self.paths, self.lock.is_some(), reason, offline)
     }
 
@@ -176,7 +166,7 @@ impl Startup {
         let feed = methods.feed.clone();
         let mut server = bind(&paths.broker_socket_path, methods).await?;
         let result = async {
-            started(&paths, lock.is_some())?;
+            started(&paths, lock.is_some(), feed.as_deref())?;
             // Keep default signal behavior through listen, the started event
             // and Strigoi startup. Setup errors still go through server.close().
             let mut interrupt = signal(SignalKind::interrupt())?;
@@ -190,18 +180,22 @@ impl Startup {
                 })
                 .await?;
             // Feed timers stop before the stop event and lock release (main.ts order).
-            if let Some(feed) = &feed {
-                feed.stop().map_err(|e| std::io::Error::other(e.message))?;
+            if let Some(feed) = feed.clone() {
+                crate::server::writers::spawn(move || feed.shutdown(reason.as_str()))
+                    .await
+                    .map_err(std::io::Error::other)?
+                    .map_err(|e| std::io::Error::other(e.message))?;
             }
             shutdown(&paths, lock.is_some(), reason, offline)
         }
         .await;
-        // P2-MERGE(p2-notify): close instruction store on close before unlock.
+        // The instruction journal has no persistent descriptor. Drop its owner before unlock.
         let close = server.close().await;
         // close() aborts connection tasks after its drain limit, but a blocking
         // writer that already started keeps running. Hold the lock until every
         // tracked writer finishes so a replacement broker never shares the state.
         crate::server::writers::drained().await;
+        drop(feed);
         drop(lock);
         result?;
         Ok(close?)
@@ -233,14 +227,20 @@ fn seed_fleet_projects(
     store.complete_project_migration()
 }
 
-fn started(paths: &AppPaths, writable: bool) -> Result<(), BrokerError> {
+fn started(
+    paths: &AppPaths,
+    writable: bool,
+    feed: Option<&crate::methods::notify::Feed>,
+) -> Result<(), BrokerError> {
     if writable {
         journal(
             paths,
             "broker.started",
             json!({"socketPath":paths.broker_socket_path.to_string_lossy(),"pid":std::process::id()}),
         )?;
-        // P2-MERGE(p2-strigoi): start only after the started event succeeds.
+        if let Some(feed) = feed {
+            feed.start_resident();
+        }
     }
     Ok(())
 }
@@ -254,11 +254,9 @@ fn shutdown(
     if !writable {
         return Ok(());
     }
-    // P2-MERGE(p2-strigoi): dispose before closing job admission.
-    // P2-MERGE(p2-jobs): shutdown(reason) drains and persists in-flight jobs.
-    // P2-MERGE(p2-notify): close worker control, budgets, feed and queue.
+    // RT-SEAM(rt-agents): close worker control and budget subscriptions before stopAll.
     runtime(RuntimeStep::StopSessions);
-    // P2-MERGE(p2-orch): flush and dispose liveness after registry.stopAll.
+    // RT-SEAM(rt-agents): flush session-update liveness here once stopAll emits exits.
     runtime(RuntimeStep::FlushTelemetry);
     journal(
         paths,
