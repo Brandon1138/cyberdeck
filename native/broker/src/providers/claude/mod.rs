@@ -197,7 +197,7 @@ impl ClaudeProviderAdapter {
         })
     }
 
-    fn prepare_launch(
+    pub(crate) fn prepare_launch(
         &self,
         session: &mut Value,
         _spec: &mut ProviderLaunchSpec,

@@ -20,6 +20,34 @@ pub(super) fn allowed(key: &str) -> bool {
             | "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
     )
 }
+// The guest build needs the concrete native builders (spec, then clean, then
+// files), not the runtime contract's whole-plan entry point.
+enum Native {
+    Claude(ClaudeProviderAdapter),
+    Codex(CodexProviderAdapter),
+}
+impl Native {
+    fn build_spec(
+        &self,
+        guest: &mut Value,
+        mode: Launch<'_>,
+    ) -> crate::store::Result<providers::ProviderLaunchSpec> {
+        match self {
+            Self::Claude(a) => a.build_spec(guest, mode),
+            Self::Codex(a) => a.build_spec(guest, mode),
+        }
+    }
+    fn prepare_launch(
+        &self,
+        guest: &mut Value,
+        spec: &mut providers::ProviderLaunchSpec,
+    ) -> crate::store::Result<Vec<providers::LaunchFile>> {
+        match self {
+            Self::Claude(a) => a.prepare_launch(guest, spec),
+            Self::Codex(a) => a.prepare_launch(guest, spec),
+        }
+    }
+}
 pub struct ContainerProviderAdapter {
     pub host: Arc<dyn ProviderSessionAdapter>,
     pub root: PathBuf,
@@ -86,7 +114,7 @@ impl ContainerProviderAdapter {
             node_path: "node".into(),
             cli_path: "/opt/cyberdeck/mcp.mjs".into(),
         });
-        let adapter: Box<dyn providers::ProviderSessionAdapter> = match self.id() {
+        let adapter = match self.id() {
             "claude" => {
                 let mut a = ClaudeProviderAdapter::new(
                     Default::default(),
@@ -98,9 +126,9 @@ impl ContainerProviderAdapter {
                 a.launch_files = SessionLaunchFiles("/run/credentials/launch".into());
                 a.allowlist_path = Some(self.root.join("no-ambient-mcp.json"));
                 a.operator_config_path = Some(self.root.join("no-ambient-provider-config.json"));
-                Box::new(a)
+                Native::Claude(a)
             }
-            "codex" => Box::new(CodexProviderAdapter {
+            "codex" => Native::Codex(CodexProviderAdapter {
                 source: Default::default(),
                 home: "/home/worker".into(),
                 sessions_directory: Some(
