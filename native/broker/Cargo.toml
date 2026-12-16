@@ -42,8 +42,15 @@ rand.workspace = true
 smallvec.workspace = true
 indexmap.workspace = true
 clap.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
+tikv-jemalloc-ctl = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 proptest.workspace = true
 criterion.workspace = true
+
+[features]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+mimalloc = ["dep:mimalloc"]

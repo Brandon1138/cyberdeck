@@ -12,6 +12,10 @@ publish = false
 # because Codex worker sandboxes have no network. Tracks build with `--offline`.
 # Adding a dependency not listed here requires the orchestrator to fetch it first.
 [workspace.dependencies]
+# Allocator candidates for the perf-mem2 track (optional features on cyberdeck-broker).
+tikv-jemallocator = { version = "0.6", features = ["background_threads", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+mimalloc = { version = "0.1", default-features = false }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
