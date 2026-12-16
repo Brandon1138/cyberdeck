@@ -105,6 +105,14 @@ pub struct ValidatedJournal<F: JournalFold> {
     projector: F,
     cached: Option<Projection<F::State>>,
 }
+impl<T: Default> ValidatedJournal<FullReplay<T>> {
+    /// A full-file reader has neither incremental progress nor a repair
+    /// token. Its derived index can outlive the decoded projection.
+    pub(super) fn release_projection(&mut self) {
+        self.cached = None;
+    }
+}
+
 impl<F: JournalFold> ValidatedJournal<F> {
     pub fn new(path: impl Into<PathBuf>, projector: F) -> Self {
         Self {
@@ -220,6 +228,12 @@ impl<F: JournalFold> ValidatedJournal<F> {
         }
         Err(StoreError::Changed("Journal changed during validation"))
     }
+    /// Hand off the digest of the bytes actually scanned by a streaming
+    /// fold. Never reconstruct it from normalized rows or a second descriptor.
+    pub(super) fn validated_digest(&self) -> Option<Sha256> {
+        self.cached.as_ref()?.expected.clone()
+    }
+
     pub fn read_selected<T>(&mut self, select: impl FnOnce(&F::State) -> T) -> Result<T> {
         self.read_snapshot(select).map(|p| p.0)
     }

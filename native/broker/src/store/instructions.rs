@@ -62,13 +62,25 @@ fn validate(prior: Option<&Value>, row: &Value) -> Result<()> {
 }
 #[derive(Default)]
 struct Mailbox {
-    latest: IndexMap<String, Value>,
+    // Terminal instructions dominate long-lived mailboxes. Keep their validated
+    // JS wire representation and decode only the rows selected by the indexes.
+    latest: IndexMap<String, Box<str>>,
     targets: HashMap<String, BTreeSet<usize>>,
     unsettled: BTreeSet<usize>,
 }
 impl Mailbox {
-    fn select(&self, ids: &BTreeSet<usize>) -> Vec<Value> {
-        ids.iter().map(|&i| self.latest[i].clone()).collect()
+    fn select(&self, ids: &BTreeSet<usize>) -> Result<Vec<Value>> {
+        ids.iter()
+            .map(|&i| Ok(crate::jsjson::parse(&self.latest[i])?))
+            .collect()
+    }
+
+    fn get(&self, id: &str) -> Result<Option<Value>> {
+        self.latest
+            .get(id)
+            .map(|row| crate::jsjson::parse(row))
+            .transpose()
+            .map_err(Into::into)
     }
     fn apply(&mut self, mut raw: crate::jsjson::Document) -> Result<()> {
         if raw["status"] == "delivered" {
@@ -82,13 +94,13 @@ impl Mailbox {
             )
         })?;
         let id = string(&row, "id")?;
-        let prior = self.latest.get(id);
-        validate(prior, &row)?;
+        let prior = self.get(id)?;
+        validate(prior.as_ref(), &row)?;
         let order = self.latest.get_index_of(id).unwrap_or(self.latest.len());
         let original = string(&row, "targetSessionId")?;
         let effective = target(&row)?;
         if let Some(old) = prior {
-            let previous = target(old)?;
+            let previous = target(&old)?;
             if previous != original
                 && previous != effective
                 && let Some(ids) = self.targets.get_mut(previous)
@@ -113,7 +125,10 @@ impl Mailbox {
         } else {
             self.unsettled.insert(order);
         }
-        self.latest.insert(id.to_owned(), row);
+        self.latest.insert(
+            id.to_owned(),
+            crate::jsjson::stringify(&row)?.into_boxed_str(),
+        );
         Ok(())
     }
 }
@@ -184,19 +199,22 @@ impl InstructionStore {
     }
     pub fn list(&mut self, session: Option<&str>) -> Result<Vec<Value>> {
         self.select(|m| match session {
-            None => m.latest.values().cloned().collect(),
+            None => m
+                .latest
+                .values()
+                .map(|s| Ok(crate::jsjson::parse(s)?))
+                .collect(),
             Some(id) => m
                 .targets
                 .get(id)
-                .map(|ids| m.select(ids))
-                .unwrap_or_default(),
-        })
+                .map_or_else(|| Ok(Vec::new()), |ids| m.select(ids)),
+        })?
     }
     pub fn get(&mut self, id: &str) -> Result<Option<Value>> {
-        self.select(|m| m.latest.get(id).cloned())
+        self.select(|m| m.get(id))?
     }
     pub fn list_unsettled(&mut self) -> Result<Vec<Value>> {
-        self.select(|m| m.select(&m.unsettled))
+        self.select(|m| m.select(&m.unsettled))?
     }
 }
 

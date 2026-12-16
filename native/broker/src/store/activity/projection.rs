@@ -1,8 +1,10 @@
 //! Durable post-commit backfill, following activity-coordination-store.ts.
 //! Skip an authority prefix only after both the capture chain and the
 //! independent audit/report/handoff fingerprints have been verified.
+mod rows;
 use super::*;
 use crate::{jsjson::node_utf8, store::WorkerCoordinationState};
+use rows::{CoordinationSource, Rows};
 use time::{OffsetDateTime, macros::format_description};
 
 fn text(v: &Value) -> &str {
@@ -18,21 +20,6 @@ fn timestamp() -> String {
         ))
         .unwrap_or_default()
 }
-fn boundary(
-    rows: &[Value],
-    prior: &Value,
-    fields: impl Fn(&Value) -> Value,
-) -> Result<(usize, Value)> {
-    let mut hash = Sha256::new();
-    let mut skip = 0;
-    for (i, row) in rows.iter().enumerate() {
-        hash.update(wire::line(&fields(row))?);
-        if prior["count"] == i + 1 && prior["hash"] == checksum(&hash) {
-            skip = i + 1;
-        }
-    }
-    Ok((skip, json!({"count":rows.len(),"hash":checksum(&hash)})))
-}
 fn valid_prefix(p: &Value) -> bool {
     p["version"] == 2
         && ["audits", "events", "handoffs"].iter().all(|key| {
@@ -42,31 +29,23 @@ fn valid_prefix(p: &Value) -> bool {
 }
 
 impl AgentActivityStore {
-    pub fn reconcile(&mut self, state: &WorkerCoordinationState) {
-        self.reconcile_startup(state, &mut false);
+    pub fn reconcile(&mut self, source: &impl CoordinationSource) {
+        source.reconcile_into(self);
     }
 
-    // Migration 0001 adds registration audits, never reports. Its second
-    // snapshot must still capture those audits without counting the same
-    // malformed report a second time during one TS service initialization.
-    pub(crate) fn reconcile_startup(
+    fn reconcile_startup(
         &mut self,
         state: &WorkerCoordinationState,
-        uri_gap: &mut bool,
+        audits: Rows<'_>,
+        events: Rows<'_>,
     ) {
         if !self.writable {
             return;
         }
         for _ in 0..3 {
-            match self.project(state) {
+            match self.project(state, audits, events) {
                 Ok(true) => return,
                 Ok(false) => continue,
-                Err(StoreError::Invalid("URI malformed")) => {
-                    if !*uri_gap {
-                        *uri_gap = self.note_gap(None).is_ok();
-                    }
-                    return;
-                }
                 Err(_) => break,
             }
         }
@@ -94,7 +73,12 @@ impl AgentActivityStore {
         self.set_gap(false)?;
         Ok(true)
     }
-    fn project(&mut self, state: &WorkerCoordinationState) -> Result<bool> {
+    fn project(
+        &mut self,
+        state: &WorkerCoordinationState,
+        audit_rows: Rows<'_>,
+        event_rows: Rows<'_>,
+    ) -> Result<bool> {
         let restored = self.restore_projection()?;
         let generation = self.generation;
         let prior = crate::jsjson::document(text(&restored["prefix"]))
@@ -111,7 +95,7 @@ impl AgentActivityStore {
             let s = subject(v);
             json!([s["subjectKind"], s["resources"]["sessionId"]])
         };
-        let (audit_start, audits) = boundary(&state.audits, &prior["audits"], |a| {
+        let (audit_start, audits) = audit_rows.boundary(&prior["audits"], |a| {
             json!([
                 a["auditId"],
                 a["subjectId"],
@@ -122,7 +106,7 @@ impl AgentActivityStore {
                 subject(&a["subjectId"])["budget"]["declaration"]["allocation"]["unit"]
             ])
         })?;
-        let (event_start, events) = boundary(&state.events, &prior["events"], |e| {
+        let (event_start, events) = event_rows.boundary(&prior["events"], |e| {
             json!([
                 e["eventId"],
                 e["workerId"],
@@ -135,27 +119,28 @@ impl AgentActivityStore {
                 mapping(&e["workerId"])
             ])
         })?;
-        let (handoff_start, handoffs) = boundary(&state.handoffs, &prior["handoffs"], |h| {
-            json!([
-                h["handoffId"],
-                h["issuedBy"],
-                h["recipient"],
-                h["issuedAt"],
-                h["state"],
-                h["acknowledgedAt"],
-                h["consumedAt"],
-                rows(&h["manifest"])
-                    .iter()
-                    .map(|w| json!([w["workerId"], mapping(&w["workerId"])]))
-                    .collect::<Vec<_>>()
-            ])
-        })?;
+        let (handoff_start, handoffs) =
+            Rows::Slice(&state.handoffs).boundary(&prior["handoffs"], |h| {
+                json!([
+                    h["handoffId"],
+                    h["issuedBy"],
+                    h["recipient"],
+                    h["issuedAt"],
+                    h["state"],
+                    h["acknowledgedAt"],
+                    h["consumedAt"],
+                    rows(&h["manifest"])
+                        .iter()
+                        .map(|w| json!([w["workerId"], mapping(&w["workerId"])]))
+                        .collect::<Vec<_>>()
+                ])
+            })?;
         let prefix = wire::stringify(
             &json!({"version":2,"audits":audits,"events":events,"handoffs":handoffs}),
         )?;
         let complete = self.emit_rows(
-            &state.audits[audit_start..],
-            &state.events[event_start..],
+            (audit_rows, audit_start),
+            (event_rows, event_start),
             &state.handoffs[handoff_start..],
             |id| subjects.get(id).copied(),
         )?;
@@ -175,8 +160,8 @@ impl AgentActivityStore {
             .collect();
         if self
             .emit_rows(
-                rows(&row["audits"]),
-                rows(&row["events"]),
+                (Rows::Slice(rows(&row["audits"])), 0),
+                (Rows::Slice(rows(&row["events"])), 0),
                 rows(&row["handoffs"]),
                 |id| changed.get(id).copied().or_else(|| prior.get(id)),
             )
@@ -188,8 +173,8 @@ impl AgentActivityStore {
 
     fn emit_rows<'a>(
         &mut self,
-        audits: &[Value],
-        events: &[Value],
+        (audits, audit_start): (Rows<'_>, usize),
+        (events, event_start): (Rows<'_>, usize),
         handoffs: &[Value],
         lookup: impl Fn(&str) -> Option<&'a Value>,
     ) -> Result<bool> {
@@ -235,13 +220,13 @@ impl AgentActivityStore {
             }
             Ok(true)
         };
-        for a in audits {
+        audits.visit(audit_start, |a| {
             let id = text(&a["subjectId"]);
             let subject = lookup(id).unwrap_or(&Value::Null);
             if a["operation"] == "budget-observe"
                 && subject["budget"]["declaration"]["allocation"]["unit"] == "wall-clock-ms"
             {
-                continue;
+                return Ok(());
             }
             let audit = text(&a["auditId"]);
             let lifecycle = a["operation"] == "lifecycle";
@@ -254,8 +239,9 @@ impl AgentActivityStore {
             "payloadRef":format!("orchestration/worker-coordination-v1.jsonl#audit={audit}")}),
                 json!({"auditId":audit,"operation":a["operation"],"actor":a["actor"]}),
             )?;
-        }
-        for e in events {
+            Ok(())
+        })?;
+        events.visit(event_start, |e| {
             let worker = text(&e["workerId"]);
             let report = text(&e["eventId"]);
             let key = format!("coordination:report:{worker}:{}:received", digest(report));
@@ -283,7 +269,8 @@ impl AgentActivityStore {
                     coord,
                 )?;
             }
-        }
+            Ok(())
+        })?;
         for h in handoffs {
             let handoff = text(&h["handoffId"]);
             for entry in rows(&h["manifest"]) {
