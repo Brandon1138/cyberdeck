@@ -10,6 +10,8 @@ pub mod methods;
 pub mod paths;
 pub mod projection;
 pub mod protocol;
+#[path = "providers/ext.rs"]
+pub mod providers;
 pub mod server;
 pub mod store;
 
