@@ -142,11 +142,12 @@ impl MethodRegistry {
         if let Some((catalog, records)) = owner {
             crate::methods::sessions::core::register(
                 &mut registry,
-                sessions,
+                sessions.clone(),
                 catalog,
                 records,
                 ceiling,
             )?;
+            crate::methods::session_io::register(&mut registry, sessions);
         } else {
             crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
         }
