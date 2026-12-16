@@ -15,7 +15,7 @@ fn safe(r: &Value) -> bool {
         && r["submissionAttempt"]["outcome"] != "unknown"
 }
 
-fn effective(r: &Value) -> Value {
+pub(super) fn effective(r: &Value) -> Value {
     let mut next = r.clone();
     if let Some(last) = rows(&r["continuations"]).last() {
         next["actorSessionId"] = last["effectiveActorSessionId"].clone();
@@ -86,9 +86,10 @@ impl Feed {
             .retention_pins()
             .map_err(store_error)
     }
-    pub(super) fn candidates(&self, id: &str) -> Result<Vec<Value>> {
-        let resident =
-            id == "resident:strigoi" || (!self.ordinary_target(id)? && self.pins()?.contains(id));
+    pub(super) fn resident_target(&self, id: &str) -> Result<bool> {
+        Ok(id == "resident:strigoi" || (!self.ordinary_target(id)? && self.pins()?.contains(id)))
+    }
+    pub(super) fn candidates(&self, id: &str, resident: bool) -> Result<Vec<Value>> {
         let mut records = if resident {
             self.unsettled()?
         } else {

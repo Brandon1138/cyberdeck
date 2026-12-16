@@ -132,6 +132,7 @@ pub struct AgentActivityStore {
     retired_hash: Sha256,
     dropped: u64,
     staged: Vec<Value>,
+    instance: uuid::Uuid,
     generation: u64,
     uncertain: bool,
 }
@@ -245,6 +246,7 @@ impl AgentActivityStore {
             dropped: number(&manifest, "dropped"),
             staged: Vec::new(),
             manifest,
+            instance: uuid::Uuid::new_v4(),
             generation: 1,
             uncertain: false,
         };
@@ -485,6 +487,8 @@ impl Stage {
 }
 mod pins;
 mod projection;
+mod recorder;
+pub(crate) use recorder::ActivityRecorder;
 mod read;
 mod repair;
 mod write;

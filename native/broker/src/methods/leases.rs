@@ -61,15 +61,25 @@ pub(crate) fn register(
     let shared = registry.reads(Arc::new(ReadContext {
         state_dir: paths.app_state_directory.clone(),
     }));
-    let service = Arc::new(Service::new(shared));
+    install(registry, Arc::new(Service::new(shared)));
+}
+
+fn install(registry: &mut MethodRegistry, service: Arc<Service>) {
     for name in [LEASE, SUBMIT, HANDOFF, EVENTS] {
         let service = service.clone();
+        let clients = registry.fleet_clients.clone();
         registry.register(name, move |_, raw: Box<RawValue>| {
             let service = service.clone();
+            let clients = clients.clone();
             async move {
                 crate::server::writers::spawn(move || {
                     let p = Document(params::parse(name, &raw)?);
-                    service.request(name, p).map(Document)
+                    let reply = service.request(name, p)?;
+                    // Includes successful idempotent replays without journal effects.
+                    if name != EVENTS {
+                        clients.invalidate();
+                    }
+                    Ok(Document(reply))
                 })
                 .await
                 .map_err(internal)?

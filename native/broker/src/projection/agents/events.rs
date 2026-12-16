@@ -1,6 +1,6 @@
 use super::actors::{allows, controller};
 use super::*;
-use crate::projection::sessions::history::History;
+use crate::projection::sessions::history::{History, SUMMARIES};
 
 #[derive(Default)]
 struct Summary {
@@ -34,9 +34,7 @@ impl Events {
         let state = &history.state;
         let mut summary = HashMap::<String, Summary>::new();
         let mut head = 0;
-        let mut query = history.db.prepare(
-            "SELECT worker,max(ordinal),sum(active AND pinned) FROM events GROUP BY worker",
-        )?;
+        let mut query = history.db.prepare(SUMMARIES)?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let item = summary.entry(row.get(0)?).or_default();
@@ -130,9 +128,6 @@ impl Agents {
             .events(|history| Ok(cached(&self.events, || Events::load(self, history))))
             .map_err(store_error)?
     }
-    pub(crate) fn events(&self, p: &Value) -> MethodResult {
-        self.events_at(p, now)
-    }
     pub(in crate::projection::agents) fn events_at(
         &self,
         p: &Value,
@@ -146,6 +141,10 @@ impl Agents {
             )
         })?;
         self.catalog()?;
+        self.with_events(|data, history| self.page(p, &binding, data, history, clock()))
+    }
+
+    fn with_events<T>(&self, read: impl FnOnce(&Events, &History) -> Result<T>) -> Result<T> {
         // The fold is immutable while this callback runs. A commit may
         // invalidate it immediately, but the next reader cannot advance the
         // SQLite tables underneath this summary and its page. If the view
@@ -159,9 +158,97 @@ impl Agents {
                     &local
                 };
                 let data = cached(slot, || Events::load(self, history));
-                Ok(data.and_then(|data| self.page(p, &binding, data, history, clock())))
+                Ok(data.and_then(|data| read(data, history)))
             })
             .map_err(store_error)?
+    }
+
+    // Select the lease version, liveness horizon and worker reports from
+    // a single published fold. Never take a second snapshot after authority.
+    fn with_lease<T>(
+        &self,
+        binding: &Value,
+        id: &str,
+        read: impl FnOnce(u64, u64, &History) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let actor = text(&binding["sessionId"]);
+        let Some(current) = self.admitted(actor, false)? else {
+            return Ok(None);
+        };
+        let owner = controller(binding);
+        if controller(&current) != owner {
+            return Ok(None);
+        }
+        let catalog = self.catalog()?;
+        self.with_events(|data, history| {
+            let Some(s) = data.subjects.get(id) else {
+                return Ok(None);
+            };
+            let lease = &s["lease"];
+            let Some(version) = lease["version"].as_u64() else {
+                return Ok(None);
+            };
+            let cwd = catalog
+                .get(id)
+                .and_then(|r| r["cwd"].as_str())
+                .or_else(|| s["resources"]["worktreePath"].as_str());
+            if s["subjectKind"] != "worker"
+                || lease["controller"]["controllerId"] != owner
+                || !allows(&current, "thread.read", Some(id), cwd)
+                || data.state(s, now())["leaseState"] != "active"
+            {
+                return Ok(None);
+            }
+            read(version, data.summary.get(id).map_or(0, |s| s.last), history).map(Some)
+        })
+    }
+
+    pub(crate) fn feed_held(&self, binding: &Value, id: &str) -> Result<Option<u64>> {
+        self.with_lease(binding, id, |version, _, _| Ok(version))
+    }
+
+    pub(crate) fn feed_reports(
+        &self,
+        binding: &Value,
+        authority: &Value,
+        cursor: u64,
+        prior: u64,
+        visit: impl FnMut(&Value, bool),
+    ) -> Result<Option<(u64, bool)>> {
+        let id = text(&authority["sessionId"]);
+        self.with_lease(binding, id, |version, last, history| {
+            if authority["leaseVersion"] != version {
+                return Ok(None);
+            }
+            let last = last.max(prior);
+            let backlog = history
+                .attention(id, cursor, last, visit)
+                .map_err(store_error)?;
+            Ok(Some((last, backlog)))
+        })
+        .map(Option::flatten)
+    }
+
+    pub(crate) fn feed_interventions(&self, targets: &[Value]) -> Result<Vec<Value>> {
+        self.with_events(|data, history| {
+            let mut ids: HashMap<_, _> = targets
+                .iter()
+                .map(|t| {
+                    let id = text(&t["sessionId"]);
+                    (id, id)
+                })
+                .collect();
+            for subject in data.subjects.values() {
+                if subject["subjectKind"] == "worker"
+                    && let Some(worker) = ids.get_mut(text(&subject["resources"]["sessionId"]))
+                {
+                    *worker = text(&subject["subjectId"]);
+                }
+            }
+            history
+                .interventions(&ids.into_values().collect())
+                .map_err(store_error)
+        })
     }
 
     fn page(

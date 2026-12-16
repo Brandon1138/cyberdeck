@@ -151,6 +151,7 @@ pub mod worker_preferences;
 pub use bindings::OrchestratorStore;
 mod activity;
 mod activity_index;
+pub(crate) use activity::ActivityRecorder;
 pub use activity::AgentActivityStore;
 pub mod threads;
 pub mod transcript_lines;

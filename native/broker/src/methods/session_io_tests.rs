@@ -48,7 +48,7 @@ impl ProviderSessionAdapter for Echo {
     }
 }
 
-fn registry(path: &Path, live: bool) -> MethodRegistry {
+pub(crate) fn registry(path: &Path, live: bool) -> MethodRegistry {
     let paths = AppPaths {
         app_state_directory: path.to_owned(),
         broker_socket_path: path.join("unused"),
@@ -97,7 +97,7 @@ async fn wait(condition: impl Fn() -> bool) {
     .await
     .unwrap()
 }
-async fn start(root: &Path, reg: &MethodRegistry, c: &Connection) -> String {
+pub(crate) async fn start(root: &Path, reg: &MethodRegistry, c: &Connection) -> String {
     let row = call(
         reg,
         c,
@@ -127,10 +127,6 @@ fn normalized(mut v: Value, root: &Path) -> String {
                 }
             }
             Value::Object(values) => {
-                // The TS oracle drives the session handlers without the execution service; the
-                // writable composition now installs it (rt-wire), and the rt-wire and
-                // rt-session-core oracles byte-check its identity. Compare IO without it.
-                values.shift_remove("execution");
                 for (k, v) in values {
                     if matches!(k.as_str(), "pid" | "recoveryProcessGroup") && v.is_number() {
                         *v = 43210.into()

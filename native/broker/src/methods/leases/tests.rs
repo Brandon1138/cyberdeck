@@ -413,3 +413,65 @@ fn no_custody_is_published_for_an_invalid_handoff_envelope() {
     assert_eq!(service.shared.generation(Cache::Replay), 0);
     assert!(service.local.lock().credentials.is_empty());
 }
+
+mod renewals;
+
+#[tokio::test]
+async fn handoff_and_replay_invalidate_an_idle_second_connection_once_each() {
+    use crate::{
+        protocol::{ClientFrame, RequestFrame, ServerFrame},
+        server::Connection,
+    };
+    use tokio::time::{Duration, sleep, timeout};
+    let (dir, service, _) = setup();
+    let mut registry = MethodRegistry::broker(None, || 0);
+    crate::methods::sessions::register(
+        &mut registry,
+        Arc::new(ReadContext {
+            state_dir: dir.path().into(),
+        }),
+    );
+    install(&mut registry, Arc::new(service));
+    let (watch, mut pushes) = Connection::new();
+    let (writer, _replies) = Connection::new();
+    let frame = |name: &str, params: Value| {
+        ClientFrame::Request(RequestFrame {
+            id: 1,
+            method: name.into(),
+            params: RawValue::from_string(jsjson::stringify(&params).unwrap()).unwrap(),
+        })
+    };
+    let reply = registry
+        .dispatch(&watch, frame("fleet.subscribe", json!({})))
+        .await;
+    assert!(matches!(
+        reply,
+        ServerFrame::Response { outcome: Ok(_), .. }
+    ));
+    let mut committed = None;
+    for _ in 0..2 {
+        let reply = registry
+            .dispatch(&writer, frame(HANDOFF, first_handoff()))
+            .await;
+        let ServerFrame::Response {
+            outcome: Ok(result),
+            ..
+        } = reply
+        else {
+            panic!("expected successful handoff: {reply:?}");
+        };
+        assert_eq!(result["committed"], true);
+        let bytes = fs::read(dir.path().join(LOG)).unwrap();
+        if let Some(first) = committed.replace(bytes.clone()) {
+            assert_eq!(bytes, first, "replay repeated the handoff");
+        }
+        assert_eq!(
+            timeout(Duration::from_secs(3), pushes.recv())
+                .await
+                .unwrap(),
+            Some(ServerFrame::FleetInvalidated)
+        );
+        sleep(Duration::from_millis(130)).await;
+        assert!(pushes.try_recv().is_err());
+    }
+}

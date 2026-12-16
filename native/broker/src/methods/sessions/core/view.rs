@@ -150,18 +150,7 @@ impl SessionCore {
                     let _ = feed.flush_instructions(&id);
                 }
                 (SessionUpdate::InstructionState(update), _) => {
-                    if feed.instruction_state(&json!(update)).is_ok()
-                        && matches!(
-                            update.state.as_str(),
-                            "cancelled" | "completed" | "undelivered"
-                        )
-                        && let Ok(row) = self.get(&update.session_id)
-                        && row["executor"] == "orbstack-container"
-                        && let Ok(Some(instruction)) =
-                            store::InstructionStore::new(self.root()).get(&update.instruction_id)
-                    {
-                        self.capture_activity(|c| c.capture_instruction(&instruction, Some(&row)))
-                    }
+                    let _ = feed.instruction_state(&json!(update));
                 }
                 _ => (),
             }

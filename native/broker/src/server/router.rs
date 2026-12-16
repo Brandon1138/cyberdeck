@@ -125,7 +125,7 @@ impl MethodRegistry {
         ceiling: Option<u64>,
         owner: Option<(crate::store::SessionStore, Vec<serde_json::Value>)>,
         config: Option<serde_json::Value>,
-        recorder: Option<crate::store::AgentActivityStore>,
+        recorder: Option<crate::store::ActivityRecorder>,
     ) -> Result<Self, BrokerError> {
         let ctx = Arc::new(ReadContext {
             state_dir: paths.app_state_directory.clone(),
@@ -269,6 +269,11 @@ impl MethodRegistry {
                         format!("Unknown method {}", request.method),
                     )),
                 };
+                if request.method == "orchestrator.get"
+                    && matches!(outcome, Ok(serde_json::Value::Null))
+                {
+                    return ServerFrame::OmittedResult(request.id);
+                }
                 ServerFrame::Response {
                     id: request.id,
                     outcome,
@@ -470,6 +475,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_missing_orchestrator_omits_result() {
+        let mut registry = MethodRegistry::broker(None, || 0);
+        let (client, _rx) = Connection::new();
+        for (name, suffix) in [("orchestrator.get", ""), ("other", r#","result":null"#)] {
+            registry.register(name, |_, _| async { Ok(serde_json::Value::Null) });
+            let reply = registry.dispatch(&client, request(name)).await;
+            let expected = format!("{{\"type\":\"response\",\"id\":1,\"ok\":true{suffix}}}\n");
+            assert_eq!(encode_frame(&reply).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[tokio::test]
     async fn broker_queries_ignore_params_and_keep_worker_capacity_shape() {
         let registry = MethodRegistry::broker(None, || 3);
         let (context, _rx) = Connection::new();
@@ -484,39 +501,6 @@ mod tests {
         assert_eq!(
             encode_frame(&reply).unwrap(),
             b"{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"shuttingDown\":true}}\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn no_control_input_before_attach() {
-        let registry = MethodRegistry::broker(Some(64), || 0);
-        let (context, _rx) = Connection::new();
-        let id = Uuid::new_v4().to_string();
-        for frame in [
-            ClientFrame::Input {
-                session_id: id.clone(),
-                data: "QQ==".into(),
-            },
-            ClientFrame::Resize {
-                session_id: id.clone(),
-                cols: 80,
-                rows: 24,
-            },
-        ] {
-            assert_eq!(
-                registry.dispatch(&context, frame).await,
-                ServerFrame::ProtocolError(RpcError::invalid_frame("Watch clients are read-only"))
-            );
-        }
-        let detach = ClientFrame::Detach {
-            session_id: id.clone(),
-        };
-        assert_eq!(
-            registry.dispatch(&context, detach).await,
-            ServerFrame::ProtocolError(RpcError::new(
-                "SESSION_NOT_FOUND",
-                format!("Session {id} was not found")
-            ))
         );
     }
 }

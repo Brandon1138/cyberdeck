@@ -37,7 +37,7 @@ pub(crate) struct Shared {
     /// migration, liveness observation and lease methods share its validated
     /// replay and checkpoint policy instead of each re-parsing the journal.
     pub(crate) coordination: crate::store::coordination_write::Writer,
-    generations: [AtomicU64; 3],
+    generations: [AtomicU64; 4],
 }
 
 /// Phase 2 write seam. A method that durably changed a store calls
@@ -54,6 +54,8 @@ pub(crate) enum Cache {
     Catalog = 1,
     /// worker coordination journal replay (subjects, events, leases, receipts)
     Replay = 2,
+    /// Activity pages and pins do not change coordination authority.
+    Activity = 3,
 }
 
 pub(super) struct Catalog {
@@ -132,7 +134,7 @@ impl Shared {
             }
             // Retain validated progress privately. No caller can use the
             // previous fold again without verifying its prefix first.
-            Cache::Replay => self.bump(cache),
+            Cache::Replay | Cache::Activity => self.bump(cache),
         }
     }
 

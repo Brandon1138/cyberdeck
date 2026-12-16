@@ -75,25 +75,8 @@ impl Feed {
 
     fn interventions(&self, p: &Value) -> Result<Option<Value>> {
         let sources = self.sources();
-        let subjects = sources.model.feed_subjects()?;
-        let ids: HashSet<_> = rows(&p["targets"])
-            .iter()
-            .map(|t| {
-                subjects
-                    .values()
-                    .rev()
-                    .find(|s| {
-                        s["subjectKind"] == "worker"
-                            && s["resources"]["sessionId"] == t["sessionId"]
-                    })
-                    .map_or_else(|| text(&t["sessionId"]), |s| text(&s["subjectId"]))
-            })
-            .collect();
-        let mut events = sources.events()?.iter().filter(|e| {
-            ids.contains(text(&e["workerId"]))
-                && matches!(text(&e["kind"]), "EXCEPTION" | "DECISION_REQUEST")
-                && e["state"] == "active"
-        });
+        let matches = sources.model.feed_interventions(rows(&p["targets"]))?;
+        let mut events = matches.iter();
         let page: Vec<_> = events
             .by_ref()
             .take(16)
@@ -342,5 +325,30 @@ impl Feed {
         }
         output["wait"] = envelope;
         output
+    }
+}
+
+#[test]
+fn intervention_query_stops_after_seventeenth_match_in_stable_order() {
+    let root = tempfile::tempdir().unwrap();
+    let feed = Feed::open(root.path());
+    let history = crate::projection::sessions::history::History::new().unwrap();
+    for n in 0..18 {
+        let id = format!("event-{n}");
+        let worker = if n % 2 == 0 { "a" } else { "b" };
+        let body = if n == 17 {
+            "invalid".into()
+        } else {
+            jsjson::stringify(&json!({"eventId":id,"ordinal":n/2+1,"workerId":worker,"kind":"EXCEPTION","state":"active"})).unwrap()
+        };
+        history.db.execute("INSERT INTO events(id,ordinal,worker,active,pinned,kind,feed) VALUES(?,?,?,1,1,'EXCEPTION',?)", rusqlite::params![id,n/2+1,worker,body]).unwrap();
+    }
+    feed.shared.seed_replay(history);
+    let p = json!({"targets":[{"sessionId":"a"},{"sessionId":"b"}]});
+    let result = feed.interventions(&p).unwrap().unwrap();
+    assert_eq!(result["truncated"], true);
+    assert_eq!(rows(&result["events"]).len(), 16);
+    for (n, item) in rows(&result["events"]).iter().enumerate() {
+        assert_eq!(item["eventId"], format!("event-{n}"));
     }
 }

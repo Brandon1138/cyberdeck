@@ -50,6 +50,12 @@ const FEED_EVENT_FIELDS: [&str; 14] = [
     "state",
 ];
 
+// The fold maintains only counts per worker. Read the current maximum
+// through worker_order so replacing even the highest ordinal is exact.
+pub(crate) const SUMMARIES: &str =
+    "SELECT worker,(SELECT max(ordinal) FROM events WHERE worker=counts.worker),unresolved
+     FROM counts ORDER BY worker";
+
 pub(crate) struct History {
     pub state: WorkerCoordinationState,
     pub db: Connection,
@@ -85,6 +91,28 @@ impl History {
                 active INTEGER, pinned INTEGER, wave TEXT, kind TEXT, severity TEXT,
                 page TEXT, activity TEXT, feed TEXT);
             CREATE INDEX ordering ON events(ordinal);
+            CREATE INDEX worker_order ON events(worker,ordinal);
+            CREATE INDEX interventions ON events(worker,ordinal)
+                WHERE active=1 AND kind IN ('EXCEPTION','DECISION_REQUEST');
+            CREATE TABLE counts(worker TEXT PRIMARY KEY, total INTEGER, unresolved INTEGER) WITHOUT ROWID;
+            CREATE TRIGGER count_insert AFTER INSERT ON events BEGIN
+                INSERT INTO counts VALUES(new.worker,1,new.active AND new.pinned)
+                    ON CONFLICT(worker) DO UPDATE SET total=total+1,
+                    unresolved=unresolved+excluded.unresolved;
+            END;
+            CREATE TRIGGER count_update AFTER UPDATE ON events BEGIN
+                UPDATE counts SET total=total-1,unresolved=unresolved-(old.active AND old.pinned)
+                    WHERE worker=old.worker;
+                DELETE FROM counts WHERE worker=old.worker AND total=0;
+                INSERT INTO counts VALUES(new.worker,1,new.active AND new.pinned)
+                    ON CONFLICT(worker) DO UPDATE SET total=total+1,
+                    unresolved=unresolved+excluded.unresolved;
+            END;
+            CREATE TRIGGER count_delete AFTER DELETE ON events BEGIN
+                UPDATE counts SET total=total-1,unresolved=unresolved-(old.active AND old.pinned)
+                    WHERE worker=old.worker;
+                DELETE FROM counts WHERE worker=old.worker AND total=0;
+            END;
             CREATE TABLE pending(worker TEXT, correlation TEXT,
                 PRIMARY KEY(worker,correlation)) WITHOUT ROWID;
             BEGIN",
@@ -143,7 +171,10 @@ impl History {
                     "decisionGate",
                 ],
             );
-            retain(&mut s["lease"], &["controller", "state", "expiresAt"]);
+            retain(
+                &mut s["lease"],
+                &["controller", "state", "expiresAt", "version"],
+            );
             retain(&mut s["resources"], &["sessionId", "worktreePath"]);
             upsert(
                 &mut self.subjects,
@@ -308,13 +339,59 @@ impl History {
         self.events_from(0, visit)
     }
 
-    /// Latest events with the fields the notification feed captures.
-    pub fn feed_events(&self, visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
-        self.visit(
-            "SELECT feed FROM events ORDER BY ordinal,rowid LIMIT -1 OFFSET ?",
-            0,
-            visit,
-        )
+    /// TS advances by ordinal after each 50-row page. Ties within a
+    /// page follow first insertion (rowid), even after event replacement.
+    pub(crate) fn attention(
+        &self,
+        worker: &str,
+        mut cursor: u64,
+        last: u64,
+        mut visit: impl FnMut(&Value, bool),
+    ) -> Result<bool> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT ordinal,feed FROM events WHERE worker=? AND ordinal>? ORDER BY ordinal,rowid LIMIT 50"
+        )?;
+        for page in 0..20 {
+            if cursor >= last {
+                return Ok(false);
+            }
+            let mut rows = statement.query(params![worker, cursor])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                cursor = row.get(0)?;
+                let event = jsjson::document(&row.get::<_, String>(1)?)?;
+                visit(&event, page == 0);
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(cursor < last)
+    }
+
+    pub(crate) fn interventions(
+        &self,
+        workers: &std::collections::HashSet<&str>,
+    ) -> Result<Vec<Value>> {
+        if workers.is_empty() {
+            return Ok(vec![]);
+        }
+        let slots = std::iter::repeat_n("?", workers.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut query = self.db.prepare(&format!(
+            "SELECT feed FROM events WHERE rowid IN (
+             SELECT rowid FROM events WHERE worker IN ({slots}) AND active=1
+             AND kind IN ('EXCEPTION','DECISION_REQUEST') ORDER BY ordinal,rowid LIMIT 17)
+             ORDER BY ordinal,rowid"
+        ))?;
+        let mut rows = query.query(rusqlite::params_from_iter(workers.iter()))?;
+        let mut page = Vec::new();
+        while let Some(row) = rows.next()? {
+            page.push(jsjson::parse(&row.get::<_, String>(0)?)?);
+        }
+        Ok(page)
     }
 }
 

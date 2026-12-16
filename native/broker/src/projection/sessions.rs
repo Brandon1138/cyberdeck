@@ -77,7 +77,7 @@ pub struct Sessions {
     live: Mutex<Option<Arc<LiveRows>>>,
     preferences: Mutex<FleetPreferenceStore>,
     fleet: Mutex<Fleet>,
-    activity: Mutex<Option<(Generation, Activity)>>,
+    activity: Mutex<Option<((Generation, u64), Activity)>>,
     pub(crate) fleet_readers: tokio::sync::Semaphore,
     updates: tokio::sync::watch::Sender<u64>,
 }
@@ -281,12 +281,16 @@ impl Sessions {
 
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
         let mut cache = self.activity.lock();
+        let revision = self.shared.generation(Cache::Activity);
         let view = self.view()?;
         let mut generation = Generation {
             catalog: view.generation,
             replay: self.shared.generation(Cache::Replay),
         };
-        if cache.as_ref().is_none_or(|(g, _)| *g != generation) {
+        if cache
+            .as_ref()
+            .is_none_or(|(g, _)| *g != (generation, revision))
+        {
             // Keep the last published cursor map even if this refresh fails.
             let prior = cache.as_ref().map(|(_, activity)| activity);
             let reader = self.shared.with_replay(|history, replay| {
@@ -294,7 +298,7 @@ impl Sessions {
                 coordination::migrate(&view, &mut history.state)?;
                 Activity::open(&view, history, prior)
             })?;
-            *cache = Some((generation, reader));
+            *cache = Some(((generation, revision), reader));
         }
         cache.as_mut().expect("initialized above").1.read(query)
     }
