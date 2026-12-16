@@ -8,7 +8,10 @@ import { BrokerServer } from "../../../../../src/broker/server.js";
 import { SessionRegistry } from "../../../../../src/broker/session-registry.js";
 import { WorkerCoordinationService } from "../../../../../src/broker/worker-coordination.js";
 import { BrokerRuntimeConfigSchema } from "../../../../../src/config.js";
-import type { SessionRuntimeExitListener, SessionRuntimeOutputListener } from "../../../../../src/domain/session-runtime.js";
+import { WorkerExecutionService } from "../../../../../src/orchestration/worker-execution-service.js";
+import { WorkerExecutionStore } from "../../../../../src/persistence/worker-execution-store.js";
+import { HostExecutor } from "../../../../../src/runtime/execution/host-executor.js";
+import type { SessionRuntime, SessionRuntimeExitListener, SessionRuntimeOutputListener } from "../../../../../src/domain/session-runtime.js";
 import type { SessionRecord } from "../../../../../src/domain/session.js";
 import { WorkerBudgetDeclarationSchema } from "../../../../../src/domain/worker-budget.js";
 import { LocalWorkerControlService } from "../../../../../src/orchestration/local-worker-control-service.js";
@@ -41,18 +44,20 @@ try {
   let exit!: SessionRuntimeExitListener;
   let replay = Buffer.from("Fixture ready\r\n");
   const launch = () => ({ executable: "/bin/sh", args: [script], cwd: root, env: {} });
+  const factory = (): SessionRuntime => ({
+      pid: 43210, recoveryProcessGroup: 43210, snapshot: () => replay,
+      write(data) { replay = Buffer.concat([replay, data]); output(data); },
+      resize() {}, kill() {}, onOutput(f) { output = f; return () => {}; },
+      onExit(f) { exit = f; return () => {}; },
+  });
+  const executions = new WorkerExecutionService(await WorkerExecutionStore.open(root), { host: new HostExecutor(factory) });
   const registry = new SessionRegistry({
     config: BrokerRuntimeConfigSchema.parse({}), store: new SessionStore(root),
     transcripts: new ThreadTranscriptStore(root), journal: new Journal(root),
     workerTurnObservation: new WorkerTurnObservationAdapter(),
     adapters: { codex: { id: "codex", buildLaunchSpec: launch, buildResumeSpec: launch,
       submitInput: CodexProviderAdapter.prototype.submitInput } },
-    sessionRuntimeFactory: () => ({
-      pid: 43210, recoveryProcessGroup: 43210, snapshot: () => replay,
-      write(data) { replay = Buffer.concat([replay, data]); output(data); },
-      resize() {}, kill() {}, onOutput(f) { output = f; return () => {}; },
-      onExit(f) { exit = f; return () => {}; },
-    }),
+    executions, sessionRuntimeFactory: factory,
   });
   await registry.ready();
   const store = new WorkerCoordinationStore(root, { idFactory, now });

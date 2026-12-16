@@ -32,13 +32,6 @@ use subscriptions::Client;
 pub(crate) use subscriptions::Clients;
 use tokio::sync::OnceCell;
 
-/// Recorder open failed. Reuse the shadow projection on this registry's stores.
-pub(super) fn register_activity_fallback(registry: &mut MethodRegistry, stores: Arc<Shared>) {
-    install(registry, stores, OnceCell::new(), None, |method| {
-        super::activity::READ_METHODS.contains(&method)
-    });
-}
-
 #[cfg(test)]
 fn register_loaded(registry: &mut MethodRegistry, sessions: Arc<Sessions>) {
     let catalog = SessionStore::new(&sessions.shared.ctx.state_dir);

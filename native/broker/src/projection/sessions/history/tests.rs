@@ -235,3 +235,39 @@ fn rejected_suffix_uses_absolute_diagnostics_even_for_discarded_fields() {
         assert_eq!(err.to_string(), expected.to_string());
     }
 }
+
+#[test]
+fn report_summary_follows_reassignment_resolution_and_reordering() {
+    let history = History::new().unwrap();
+    let update = |id: &str, worker: &str, ordinal: u64, active: bool| {
+        history.db.execute(
+            "INSERT INTO events(id,worker,ordinal,active,pinned) VALUES(?,?,?,?,1)
+             ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,ordinal=excluded.ordinal,active=excluded.active",
+            params![id,worker,ordinal,active]).unwrap();
+        let actual: Vec<(String, u64, u64)> = history
+            .db
+            .prepare(SUMMARIES)
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let expected: Vec<(String, u64, u64)> = history
+            .db
+            .prepare(
+                "SELECT worker,max(ordinal),sum(active AND pinned) FROM events GROUP BY worker",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+    };
+    update("one", "b", 9, true);
+    update("two", "b", 4, false);
+    update("one", "b", 3, false);
+    update("two", "a", 9, true);
+    update("one", "a", 9, true);
+    update("two", "a", 10, false);
+}

@@ -19,8 +19,8 @@ impl AgentActivityStore {
 
     // A successful append (including retirement) advances sequence. A
     // rebuild advances generation even if the final sequence is unchanged.
-    pub(crate) fn page_revision(&self) -> Option<(u64, u64)> {
-        (!self.uncertain).then_some((self.generation, self.sequence))
+    pub(crate) fn page_revision(&self) -> Option<(uuid::Uuid, u64, u64)> {
+        (!self.uncertain).then_some((self.instance, self.generation, self.sequence))
     }
 
     pub fn health(&self) -> Result<Value> {

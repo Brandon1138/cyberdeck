@@ -255,3 +255,35 @@ async fn socket_notify_two_clients_share_the_committed_cursor() {
     feed.stop().unwrap();
     assert_eq!(Inbox::load(&root).unwrap().pending_count(CID), 0);
 }
+
+#[tokio::test]
+async fn attention_persists_exact_lease_across_restart_and_detects_reacquisition() {
+    let root = tempfile::tempdir().unwrap();
+    state(root.path());
+    let path = root
+        .path()
+        .join("orchestration/worker-coordination-v1.jsonl");
+    let mut row = jsjson::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    let fixture = jsjson::document(include_str!("oracles/p2-notify/expected.json")).unwrap();
+    let params = jsjson::stringify(&fixture["steps"][5]["params"]).unwrap();
+    let arm = || {
+        Arc::new(Feed::open(root.path())).dispatch(
+            "agent.attention.arm",
+            RawValue::from_string(params.clone()).unwrap(),
+        )
+    };
+    row["subjects"][0]["lease"]["version"] = json!(7);
+    row["subjects"][0]["lease"]["expiresAt"] = json!("2099-01-01T00:00:00.000Z");
+    let write = |v: &Value| fs::write(&path, jsjson::stringify(v).unwrap() + "\n").unwrap();
+    write(&row);
+    let first = arm().await.unwrap();
+    assert_eq!(first["authorities"][0]["leaseVersion"], 7);
+    let restarted = arm().await.unwrap();
+    assert_eq!(restarted["epoch"], first["epoch"]);
+    assert_eq!(restarted["authorities"], first["authorities"]);
+    assert_eq!(restarted["gaps"], json!([]));
+    row["subjects"][0]["lease"]["version"] = json!(8);
+    write(&row);
+    let lost = arm().await.unwrap();
+    assert_eq!(lost["gaps"][0]["reason"], "supervision-lost");
+}

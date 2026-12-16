@@ -435,3 +435,5 @@ fn announcement_fifo_evicts_the_oldest_without_refreshing_replays() {
 }
 
 mod routing;
+
+mod stores;

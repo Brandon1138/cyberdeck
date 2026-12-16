@@ -391,6 +391,9 @@ impl SessionCore {
     }
     pub async fn shutdown(&self) -> Result<()> {
         self.closing.store(true, Ordering::Release);
+        if let Some(feed) = self.feed() {
+            feed.drain_flushes().await;
+        }
         let _owned = self.operations.write().await;
         if let Some(service) = self.nvim.get() {
             service.stop();

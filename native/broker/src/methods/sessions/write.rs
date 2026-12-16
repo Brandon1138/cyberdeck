@@ -110,7 +110,11 @@ impl Writers {
             return Ok(json!({"status":"none"}));
         };
         if let Some(core) = self.live() {
-            return Ok(core.resolve_reattach_target(&id));
+            let target = core.resolve_reattach_target(&id);
+            if target["status"] == "stale" {
+                store.clear(identity, &id).map_err(store_error)?;
+            }
+            return Ok(target);
         }
         if let Some(record) = model.sessions.record_arc(&id).map_err(store_error)? {
             let active = record["executionState"] == "active";

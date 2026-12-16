@@ -319,3 +319,65 @@ async fn provisional_launch_anchor_is_only_visible_after_restart() {
         "absent"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_flush_returns_rendered_without_synthetic_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let reg = registry(root);
+    let row = rpc_call(&reg, "session.start", &request(root))
+        .await
+        .unwrap();
+    let id = text(&row["id"]);
+    let core = reg.sessions().unwrap();
+    fixture_ready(core.registry(), id).await;
+    assert!(core.registry().ready_for_instruction(id).await.unwrap());
+    let iid = Uuid::new_v4().to_string();
+    let input = json!({"id":iid,"actorSessionId":id,"targetSessionId":id,"message":"first flush",
+        "messageId":Uuid::new_v4().to_string(),"status":"accepted","brokerOwned":true,"hop":0,"createdAt":now(),"updatedAt":now()});
+    // Seed the durable queue without the automatic enqueue flush.
+    let mut store = store::InstructionStore::new(root);
+    store
+        .put(
+            &input,
+            &store::strigoi::StrigoiStore::for_writes(&core.sessions.shared),
+        )
+        .unwrap();
+    let reply = rpc_call(&reg, "agent.instruction.flush", &json!({"sessionId":id}))
+        .await
+        .unwrap();
+    let saved = store.get(&iid).unwrap().unwrap();
+    let journal = fs::read_to_string(root.join("orchestration/instructions.jsonl")).unwrap();
+    core.shutdown().await.unwrap();
+    assert_eq!(reply[0]["status"], "rendered", "{reply}");
+    assert_eq!(reply[0], saved);
+    assert_eq!(reply[0]["expectedTurn"], 2);
+    assert!(!journal.contains("completion-reconcile-pending"));
+    assert_eq!(journal.matches("\"status\":\"rendered\"").count(), 1);
+}
+
+#[tokio::test]
+async fn live_writer_conditionally_clears_stale_target_before_second_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path());
+    let core = reg.sessions().unwrap();
+    let model = core.model();
+    let store = store::FleetDetachStore::new(dir.path());
+    let id = Uuid::new_v4().to_string();
+    for key in ["operator", "other"] {
+        store.record(key, &id).unwrap();
+    }
+    let resolve = || {
+        core.writers
+            .dispatch(
+                &model,
+                "fleet.reattach",
+                &json!({"detachIdentity":"operator"}),
+            )
+            .unwrap()
+    };
+    assert_eq!(resolve(), json!({"status":"stale"}));
+    assert_eq!(resolve(), json!({"status":"none"}));
+    assert_eq!(store.latest_session_id("other").unwrap(), Some(id));
+    core.shutdown().await.unwrap();
+}

@@ -12,6 +12,21 @@ pub trait AgentActivityPort {
     fn read(&mut self, run: &str, after: u64, limit: usize) -> Result<Vec<Value>>;
 }
 
+impl AgentActivityPort for crate::store::ActivityRecorder {
+    fn append(&mut self, input: Value) -> Result<()> {
+        match self {
+            Self::Available(store) => store.append(input),
+            Self::Disabled { .. } => self.capture_projection(input).map(drop),
+        }
+    }
+    fn read(&mut self, run: &str, after: u64, limit: usize) -> Result<Vec<Value>> {
+        match self {
+            Self::Available(store) => store.read(run, after, limit),
+            Self::Disabled { .. } => Ok(Vec::new()),
+        }
+    }
+}
+
 impl AgentActivityPort for AgentActivityStore {
     fn append(&mut self, input: Value) -> Result<()> {
         // capture_projection's duplicate shortcut only checks a non-coordination

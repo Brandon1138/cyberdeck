@@ -130,3 +130,147 @@ fn terminal_recovery_observes_instruction_before_final_receipt() {
         "executionState":"exited","source":"orchestrator","instructionId":row["id"]})
     );
 }
+
+fn seeded_delivery(runtime: Arc<dyn Runtime>) -> (tempfile::TempDir, Arc<Feed>, String) {
+    let dir = resident_fixture();
+    let fixture = jsjson::document(include_str!(
+        "../../../../tests/oracles/p2-close/routing.json"
+    ))
+    .unwrap();
+    let rendered = rows(&fixture["cases"])
+        .iter()
+        .find(|r| r["mode"] == "rendered")
+        .unwrap();
+    let row = jsjson::document(text(&rendered["log"]).lines().next().unwrap()).unwrap();
+    let feed = Arc::new(Feed::with_ports(
+        dir.path(),
+        Arc::new(Clock(text(&fixture["at"]).into())),
+        runtime,
+    ));
+    assert!(
+        feed.shared
+            .coordination
+            .feed
+            .set(Arc::downgrade(&feed))
+            .is_ok()
+    );
+    feed.serialized(|| feed.put(&row)).unwrap();
+    (dir, feed, text(&rendered["log"]).to_owned())
+}
+
+#[tokio::test]
+async fn freeze_during_preparation_prevents_render_without_an_attempt_fence() {
+    struct Paused {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    struct RuntimePort(Arc<Paused>);
+    impl Runtime for RuntimePort {
+        fn prepare_delivery(&self, _: &str) -> Option<Preparation> {
+            let pause = self.0.clone();
+            Some(Box::pin(async move {
+                pause.started.notify_one();
+                pause.resume.notified().await;
+                Box::new(|_: &Value, _: &str| -> Result<Render> {
+                    panic!("lost authority during reconciliation")
+                }) as Prepared
+            }))
+        }
+    }
+    let pause = Arc::new(Paused {
+        started: Default::default(),
+        resume: Default::default(),
+    });
+    let (_dir, feed, _) = seeded_delivery(Arc::new(RuntimePort(pause.clone())));
+    let rpc = tokio::spawn(feed.clone().flush_rpc(RESIDENT.into()));
+    tokio::time::timeout(Duration::from_secs(5), pause.started.notified())
+        .await
+        .unwrap();
+    let other = feed.clone();
+    let freeze = tokio::task::spawn_blocking(move || {
+        other
+            .admission
+            .freeze(&json!({"sessionId":RESIDENT,"incarnation":1,"generation":3}));
+        other
+            .serialized(|| other.instruction_list(Some(RESIDENT)))
+            .unwrap()
+    });
+    let pending = tokio::time::timeout(Duration::from_secs(5), freeze)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending[0]["status"], "accepted");
+    assert!(pending[0].get("submissionAttempt").is_none());
+    pause.resume.notify_one();
+    let reply = rpc.await.unwrap().unwrap();
+    assert_eq!(reply[0]["holdReason"], "STRIGOI_FROZEN");
+    assert!(reply[0].get("submissionAttempt").is_none());
+    feed.drain_flushes().await;
+}
+
+#[tokio::test]
+async fn flush_and_shutdown_wait_for_unlocked_settlement_without_a_second_attempt() {
+    struct Deferred {
+        started: Arc<tokio::sync::Notify>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl Runtime for Deferred {
+        fn prepare_delivery(&self, _: &str) -> Option<Preparation> {
+            let started = self.started.clone();
+            let release = self.release.lock().take().expect("single preparation");
+            Some(Box::pin(async move {
+                Box::new(move |row: &Value, _: &str| {
+                    let at = row["createdAt"].clone();
+                    Ok(Render::Written(Box::new(move || {
+                        started.notify_one();
+                        release.recv_timeout(Duration::from_secs(10)).unwrap();
+                        Ok(json!({"state":"rendered","at":at,"expectedTurn":1}))
+                    })))
+                }) as Prepared
+            }))
+        }
+    }
+
+    let (release, wait) = std::sync::mpsc::channel();
+    let port = Arc::new(Deferred {
+        started: Default::default(),
+        release: Mutex::new(Some(wait)),
+    });
+    let (dir, feed, golden) = seeded_delivery(port.clone());
+    let rpc = tokio::spawn(feed.clone().flush_rpc(RESIDENT.into()));
+    tokio::time::timeout(Duration::from_secs(5), port.started.notified())
+        .await
+        .unwrap();
+    // Both the mutation permit and binding authority must already be free.
+    let other = feed.clone();
+    let probe = tokio::task::spawn_blocking(move || {
+        other
+            .admission
+            .freeze(&json!({"sessionId":RESIDENT,"incarnation":1,"generation":3}));
+        assert!(other.flush_instructions(RESIDENT).unwrap().is_empty());
+        other
+            .serialized(|| other.instruction_list(Some(RESIDENT)))
+            .unwrap()
+    });
+    let pending = tokio::time::timeout(Duration::from_secs(5), probe)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending[0]["status"], "accepted");
+    assert_eq!(pending[0]["submissionAttempt"]["outcome"], "unknown");
+    assert!(!rpc.is_finished());
+    let drain = feed.drain_flushes();
+    tokio::pin!(drain);
+    assert!(futures::poll!(&mut drain).is_pending());
+    release.send(()).unwrap();
+    let reply = rpc.await.unwrap().unwrap();
+    drain.await;
+    assert_eq!(
+        reply[0],
+        jsjson::parse(golden.lines().last().unwrap()).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("orchestration/instructions.jsonl")).unwrap(),
+        golden
+    );
+}
