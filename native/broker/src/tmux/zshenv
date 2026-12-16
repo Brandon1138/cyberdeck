@@ -1,0 +1,13 @@
+
+ZDOTDIR="${CYBERDECK_SHELL_ZDOTDIR:-$HOME}"
+if [[ -n "$CYBERDECK_SHELL_CWD" ]]; then
+  function cyberdeck_record_shell_cwd() {
+    printf '%s' "$PWD" >| "$CYBERDECK_SHELL_CWD"
+  }
+  autoload -Uz add-zsh-hook 2>/dev/null && {
+    add-zsh-hook zshexit cyberdeck_record_shell_cwd
+    add-zsh-hook chpwd cyberdeck_record_shell_cwd
+  } || true
+fi
+[[ -r "$ZDOTDIR/.zshenv" ]] && source "$ZDOTDIR/.zshenv"
+return 0
