@@ -139,6 +139,20 @@ fn install(
                     if writers.is_some() {
                         sessions.enable_writes();
                     }
+                    if matches!(method, "thread.list" | "session.list") {
+                        // The generation-pinned catalog is already in TS Map
+                        // order. Skip Client/watch allocation, but retain the
+                        // writer guard for ledger hydration after invalidation.
+                        let sessions = sessions.clone();
+                        return blocking(move || {
+                            sessions
+                                .list()
+                                .map(crate::jsjson::Document)
+                                .map_err(store_error)
+                        })
+                        .await
+                        .map(crate::jsjson::Document::into_value);
+                    }
                     let model = if matches!(
                         method,
                         "fleet.snapshot" | "fleet.subscribe" | "fleet.unsubscribe"
@@ -163,6 +177,23 @@ fn install(
                 }
             },
         );
+    }
+    for method in [
+        "execution.health",
+        "telemetry.health",
+        "session.launchRecord",
+        "thread.list",
+        "session.list",
+    ] {
+        if include(method) {
+            let stores = stores.clone();
+            super::health::cache_read(registry, method, move || {
+                Some([
+                    stores.generation(Cache::Config),
+                    stores.generation(Cache::Catalog),
+                ])
+            });
+        }
     }
 }
 

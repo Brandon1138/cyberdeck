@@ -165,9 +165,7 @@ impl AgentActivityStore {
             - 30 * 86_400_000;
         let cap = self.cap as i64 - incoming as i64 - reserve as i64;
         let sealed = list(&self.manifest, "sealed");
-        let bytes = self.active_bytes
-            + number(&self.manifest, "retiredBytes")
-            + sealed.iter().map(|s| number(s, "bytes")).sum::<u64>();
+        let bytes = self.journal_bytes();
         let mut plan = Plan {
             through: number(&self.manifest, "through"),
             remove: 0,
@@ -224,7 +222,8 @@ impl AgentActivityStore {
                     self.dropped = number(&self.manifest, "dropped");
                 }
                 self.append_line(line)?;
-                self.index.commit()?;
+                self.index_bytes = self.index.commit()?;
+                self.retained = self.retained - plan.remove + 1;
                 self.uncertain = false;
                 if let Some(proof) = record {
                     self.chain.update(Some(&proof));
@@ -282,7 +281,7 @@ impl AgentActivityStore {
             if let Some(gap) = record {
                 self.index.remember(&gap)?;
                 check(
-                    self.index.bytes()? + number(&self.health()?, "journalBytes") + 64 <= self.cap,
+                    self.index.bytes()? + self.journal_bytes() + 64 <= self.cap,
                     "ACTIVITY_PINNED_CAPACITY",
                 )?;
             }
@@ -293,7 +292,7 @@ impl AgentActivityStore {
                 false,
                 record.as_ref().map(|r| r.as_slice()),
             )?;
-            self.index.commit()?;
+            self.index_bytes = self.index.commit()?;
             self.dropped = number(&self.manifest, "dropped");
             self.uncertain = false;
             Ok(())

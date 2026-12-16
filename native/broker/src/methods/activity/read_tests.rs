@@ -314,3 +314,44 @@ async fn writable_activity_matches_b2_goldens() {
         assert_eq!(actual, expected, "{name}");
     }
 }
+
+#[test]
+fn empty_poll_checks_revision_params_and_fresh_health() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = AgentActivityStore::open_writable(home.path()).unwrap();
+    let fixture = jsjson::parse(include_str!(
+        "../../../tests/oracles/perf-reads/activity.json"
+    ))
+    .unwrap();
+    let run = fixture["runId"].as_str().unwrap();
+    let raw = RawValue::from_string(jsjson::stringify(&json!({"runId":run})).unwrap()).unwrap();
+    let mut last = None;
+    let method = "activity.read";
+    let mut poll = |s: &mut AgentActivityStore, name, params: &RawValue, mode| {
+        poll_page(s, &mut last, name, params, mode)
+            .transpose()
+            .unwrap()
+    };
+    assert!(poll(&mut store, method, &raw, Access::Inline).is_none());
+    let first = poll(&mut store, method, &raw, Access::Blocking).unwrap();
+    assert_eq!(first["events"], json!([]));
+    let hit = poll(&mut store, method, &raw, Access::Inline).unwrap();
+    assert_eq!(
+        jsjson::stringify(&first).unwrap(),
+        jsjson::stringify(&hit).unwrap()
+    );
+    assert!(poll(&mut store, "activity.readSession", &raw, Access::Inline).is_none());
+    assert!(poll(&mut store, method, RawValue::NULL, Access::Inline).is_none());
+    store.pin(run, true).unwrap();
+    let pinned = poll(&mut store, method, &raw, Access::Inline).unwrap();
+    assert_eq!(pinned["health"]["pinned"], 1);
+    assert!(
+        store
+            .capture_projection(fixture["steps"][6][1].clone())
+            .unwrap()
+    );
+    assert!(poll(&mut store, method, &raw, Access::Inline).is_none());
+    let page = poll(&mut store, method, &raw, Access::Blocking).unwrap();
+    assert_eq!(page["events"][0]["runId"], run);
+    assert!(poll(&mut store, method, &raw, Access::Inline).is_none());
+}
