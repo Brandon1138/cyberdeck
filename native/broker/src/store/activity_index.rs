@@ -62,8 +62,12 @@ impl ActivityDiskIndex {
           BEGIN;")?;
         Ok(Self(db))
     }
-    pub fn commit(&self) -> Result<()> {
-        Ok(self.0.execute_batch("COMMIT")?)
+    // Include freelist pages even after retirement. Read the size before
+    // COMMIT so a failed probe can still roll back the transaction.
+    pub fn commit(&self) -> Result<u64> {
+        let bytes = self.bytes()?;
+        self.0.execute_batch("COMMIT")?;
+        Ok(bytes)
     }
     /// Commit the open-time rebuild and return to the steady-state cache.
     pub fn commit_rebuild(&self) -> Result<()> {
@@ -77,6 +81,7 @@ impl ActivityDiskIndex {
             .query_row("PRAGMA page_count", [], |r| r.get::<_, u64>(0))?
             * 1024)
     }
+    #[cfg(test)]
     pub fn count(&self) -> Result<u64> {
         Ok(self
             .0

@@ -16,6 +16,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, value::RawValue};
 use std::sync::Arc;
 
+mod reads;
+
 mod params {
     use super::*;
     pub(super) fn parse(method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
@@ -34,6 +36,7 @@ const METHODS: [&str; 5] = [
 
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) -> Arc<ControlMethods> {
     let service = Arc::new(ControlMethods::new(registry.reads(ctx), Sources::default()));
+    reads::install(registry, &service);
     for name in METHODS {
         let clients = registry.fleet_clients.clone();
         let service = service.clone();
@@ -69,7 +72,7 @@ fn rpc(e: StoreError) -> RpcError {
 
 pub struct ControlMethods {
     shared: Arc<Shared>,
-    workflows: Mutex<WorkflowStore>,
+    workflows: Mutex<reads::Workflows>,
     jobs: Arc<Mutex<Option<(JobControlPlane, Value)>>>,
     leases: Mutex<WorktreeLeaseManager>,
     sources: Sources,
@@ -84,7 +87,10 @@ impl ControlMethods {
         Agents::link_control(&shared, &jobs);
         Self {
             jobs,
-            workflows: Mutex::new(WorkflowStore::new(root, sources.clone())),
+            workflows: Mutex::new(reads::Workflows::new(WorkflowStore::new(
+                root,
+                sources.clone(),
+            ))),
             leases: Mutex::new(WorktreeLeaseManager::new(root, sources.clone())),
             shared,
             sources,
@@ -140,8 +146,9 @@ impl ControlMethods {
         if let Some(id) = actor {
             model.workflow_admission(id)?;
         }
-        let store = self.workflows.lock();
-        if name == "agent.workflow.create" {
+        let mut workflows = self.workflows.lock();
+        let store = &workflows.store;
+        let result = if name == "agent.workflow.create" {
             // Like WorkflowService.create, take a fresh binding inside the
             // admitted operation. A grant may change during admission.
             let binding = self
@@ -179,7 +186,11 @@ impl ControlMethods {
                     reason,
                 )
                 .map_err(rpc)
-        }
+        };
+        // Hold the writer lock through fsync. A close error can still leave
+        // a complete row, so discard the old projection on either outcome.
+        workflows.invalidate();
+        result
     }
 }
 

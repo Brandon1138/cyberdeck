@@ -228,11 +228,16 @@ impl JobControlPlane {
         }
         Ok(())
     }
+    pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = &Value> {
+        self.jobs.values()
+    }
+    pub(crate) fn project(entry: &Value) -> Value {
+        let mut out = json!({});
+        copy_fields(&mut out, entry, &["record", "usage", "reportBack"]);
+        out
+    }
     pub fn snapshot(&self, id: &str) -> Option<Value> {
-        let entry = self.jobs.get(id)?;
-        let mut out = json!({"record":entry["record"]});
-        copy_fields(&mut out, entry, &["usage", "reportBack"]);
-        Some(out)
+        self.jobs.get(id).map(Self::project)
     }
     pub fn snapshots(&self) -> IndexMap<String, Value> {
         self.jobs

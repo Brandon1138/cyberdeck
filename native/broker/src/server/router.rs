@@ -167,6 +167,18 @@ impl MethodRegistry {
         );
     }
 
+    /// Decorate an installed read without changing the shadow or standalone
+    /// method families. A cold read still uses the original blocking handler.
+    pub(crate) fn wrap_read(
+        &mut self,
+        name: &'static str,
+        wrap: impl FnOnce(Arc<dyn Method>) -> Box<dyn Method>,
+    ) {
+        if let Some(handler) = self.methods.remove(name) {
+            self.methods.insert(name, wrap(handler.into()));
+        }
+    }
+
     pub(super) fn contains(&self, name: &str) -> bool {
         self.methods.contains_key(name)
     }

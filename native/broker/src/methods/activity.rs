@@ -154,7 +154,6 @@ const PIN: &str = "activity.pin";
 
 fn read(store: &mut AgentActivityStore, method: &str, params: &RawValue) -> MethodResult {
     let events = match method {
-        "activity.health" => return store.health().map_err(error),
         "activity.read" => {
             let p = Schema::Activity.parse(params)?;
             store.read(&p.id, p.after, p.limit)
@@ -166,6 +165,10 @@ fn read(store: &mut AgentActivityStore, method: &str, params: &RawValue) -> Meth
         _ => unreachable!("only activity reads are registered here"),
     }
     .map_err(error)?;
+    page(store, events)
+}
+
+fn page(store: &AgentActivityStore, events: Vec<Value>) -> MethodResult {
     // As in activity-methods.ts, sample health after the page (which may recover).
     let mut page = json!({});
     page["events"] = Value::Array(events);
@@ -173,8 +176,57 @@ fn read(store: &mut AgentActivityStore, method: &str, params: &RawValue) -> Meth
     Ok(page)
 }
 
+// Only remember a validated empty lookup. Populated pages must always
+// verify the journal frames. Even a hit samples fresh pin and gap counters.
+struct EmptyPoll {
+    method: &'static str,
+    params: Box<RawValue>,
+    revision: (u64, u64),
+}
+
+#[derive(PartialEq)]
+enum Access {
+    Inline,
+    Blocking,
+}
+
+fn poll_page(
+    store: &mut AgentActivityStore,
+    last: &mut Option<EmptyPoll>,
+    method: &'static str,
+    params: &RawValue,
+    access: Access,
+) -> Option<MethodResult> {
+    if method == "activity.health" {
+        return Some(store.health().map_err(error));
+    }
+    if let Some(hit) = last
+        && hit.method == method
+        && hit.params.get() == params.get()
+        && Some(hit.revision) == store.page_revision()
+    {
+        return Some(page(store, vec![]));
+    }
+    if access == Access::Inline {
+        return None;
+    }
+    let result = read(store, method, params);
+    if params.get().len() <= 512
+        && let Ok(value) = &result
+        && value["events"].as_array().is_some_and(Vec::is_empty)
+        && let Some(revision) = store.page_revision()
+    {
+        *last = Some(EmptyPoll {
+            method,
+            params: params.to_owned(),
+            revision,
+        });
+    }
+    Some(result)
+}
+
 type Reply = oneshot::Sender<MethodResult>;
-type Writer = Box<dyn FnMut(&'static str, &RawValue) -> MethodResult + Send>;
+type Writer = Box<dyn FnMut(&'static str, &RawValue, Access) -> Option<MethodResult> + Send>;
 
 // Exactly one owner is either parked here or draining the FIFO. Enqueue
 // synchronously during dispatch, before scheduling any blocking work.
@@ -207,7 +259,7 @@ impl Drop for ReplyTurn {
 
 impl ActivityQueue {
     fn new(
-        writer: impl FnMut(&'static str, &RawValue) -> MethodResult + Send + 'static,
+        writer: impl FnMut(&'static str, &RawValue, Access) -> Option<MethodResult> + Send + 'static,
     ) -> Arc<parking_lot::Mutex<Self>> {
         Arc::new(parking_lot::Mutex::new(Self {
             idle: Some(Box::new(writer)),
@@ -231,22 +283,32 @@ impl ActivityQueue {
             connection,
             done,
         };
-        state.pending.push_back((method, params, reply));
-        if let Some(mut writer) = state.idle.take() {
-            let queue = queue.clone();
-            tokio::task::spawn_blocking(move || {
-                loop {
-                    let mut state = queue.lock();
-                    let Some((method, params, reply)) = state.pending.pop_front() else {
-                        state.idle = Some(writer);
-                        return;
-                    };
-                    drop(state);
-                    // Send before starting the next operation. A disconnected
-                    // client cannot cancel admitted writes or stall the queue.
-                    let _ = reply.send(writer(method, &params));
-                }
-            });
+        // Never jump ahead of a queued page, recovery or pin.
+        if method != PIN
+            && let Some(writer) = state.idle.as_mut()
+            && let Some(answer) = writer(method, &params, Access::Inline)
+        {
+            let _ = reply.send(answer);
+        } else {
+            state.pending.push_back((method, params, reply));
+            if let Some(mut writer) = state.idle.take() {
+                let queue = queue.clone();
+                tokio::task::spawn_blocking(move || {
+                    loop {
+                        let mut state = queue.lock();
+                        let Some((method, params, reply)) = state.pending.pop_front() else {
+                            state.idle = Some(writer);
+                            return;
+                        };
+                        drop(state);
+                        // Send before starting the next operation. A disconnected
+                        // client cannot cancel admitted writes or stall the queue.
+                        let answer = writer(method, &params, Access::Blocking)
+                            .expect("blocking writer completes every request");
+                        let _ = reply.send(answer);
+                    }
+                });
+            }
         }
         async move {
             let _turn = turn;
@@ -290,19 +352,20 @@ fn activity_queue(
     mut store: Option<AgentActivityStore>,
     lock: Arc<impl Send + Sync + 'static>,
 ) -> Arc<parking_lot::Mutex<ActivityQueue>> {
-    ActivityQueue::new(move |method, params| {
+    let mut empty = None;
+    ActivityQueue::new(move |method, params, access| {
         // Keep broker exclusion through the final fsync even on disconnect.
         let _guard = &lock;
         if method != PIN {
-            return read(
+            return poll_page(
                 store.as_mut().expect("registered with recorder"),
+                &mut empty,
                 method,
                 params,
+                access,
             );
         }
-        let result = pin(store.as_mut(), params)?;
-        shared.invalidate(Cache::Replay);
-        Ok(result)
+        Some(pin(store.as_mut(), params).inspect(|_| shared.invalidate(Cache::Replay)))
     })
 }
 
@@ -361,14 +424,14 @@ mod tests {
         let (entered, waiting) = oneshot::channel();
         let mut first = Some(entered);
         let (release, barrier) = std::sync::mpsc::channel();
-        let queue = ActivityQueue::new(move |_, raw| {
+        let queue = ActivityQueue::new(move |_, raw, _| {
             if let Some(entered) = first.take() {
                 entered.send(()).unwrap();
                 barrier
                     .recv_timeout(std::time::Duration::from_secs(30))
                     .unwrap();
             }
-            pin(Some(&mut store), raw)
+            Some(pin(Some(&mut store), raw))
         });
         let mut replies = FuturesUnordered::new();
         let enqueue = |i| {
@@ -401,3 +464,6 @@ mod tests {
 
 #[cfg(test)]
 mod read_tests;
+
+#[cfg(test)]
+mod latency;
