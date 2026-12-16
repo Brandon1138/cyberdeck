@@ -127,6 +127,10 @@ fn normalized(mut v: Value, root: &Path) -> String {
                 }
             }
             Value::Object(values) => {
+                // The TS oracle drives the session handlers without the execution service; the
+                // writable composition now installs it (rt-wire), and the rt-wire and
+                // rt-session-core oracles byte-check its identity. Compare IO without it.
+                values.shift_remove("execution");
                 for (k, v) in values {
                     if matches!(k.as_str(), "pid" | "recoveryProcessGroup") && v.is_number() {
                         *v = 43210.into()

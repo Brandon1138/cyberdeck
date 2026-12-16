@@ -123,7 +123,11 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                             rejected.push(registry.dispatch(&context, ClientFrame::Request(request)).await);
                         }
                         Ok(frame @ ClientFrame::Request(_)) => batch.push_back((frame, budget)),
-                        Ok(frame) => write(&mut stream, registry.dispatch(&context, frame).await).await?,
+                        Ok(frame) => {
+                            if let Some(reply) = registry.control(&context, frame).await {
+                                write(&mut stream, reply).await?
+                            }
+                        }
                     }
                 }
                 for error in rejected {

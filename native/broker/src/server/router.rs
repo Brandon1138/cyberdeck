@@ -61,6 +61,8 @@ where
 pub struct MethodRegistry {
     reads: Option<Arc<Shared>>,
     pub(crate) session_core: Option<Arc<crate::methods::sessions::core::SessionCore>>,
+    /// Writable mode only: owner of raw input/resize/detach frames for live attachments.
+    session_io: Option<Arc<crate::methods::session_io::SessionIo>>,
 
     pub(super) job_order: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub(crate) fleet_clients: crate::methods::sessions::Clients,
@@ -147,7 +149,10 @@ impl MethodRegistry {
                 records,
                 ceiling,
             )?;
-            crate::methods::session_io::register(&mut registry, sessions);
+            registry.session_io = Some(crate::methods::session_io::register(
+                &mut registry,
+                sessions,
+            ));
         } else {
             crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
         }
@@ -184,6 +189,7 @@ impl MethodRegistry {
             methods: HashMap::new(),
             reads: None,
             session_core: None,
+            session_io: None,
             job_order: Default::default(),
             fleet_clients: Default::default(),
             feed: None,
@@ -225,6 +231,18 @@ impl MethodRegistry {
 
     pub(super) fn contains(&self, name: &str) -> bool {
         self.methods.contains_key(name)
+    }
+
+    /// Raw (uncorrelated) frames. Writable brokers route them to the live attachment owner,
+    /// which answers only on refusal; shadow keeps the read-only protocol errors.
+    pub async fn control(&self, context: &Connection, frame: ClientFrame) -> Option<ServerFrame> {
+        match (&self.session_io, &frame) {
+            (
+                Some(io),
+                ClientFrame::Input { .. } | ClientFrame::Resize { .. } | ClientFrame::Detach { .. },
+            ) => io.control_frame(context, frame).await,
+            _ => Some(self.dispatch(context, frame).await),
+        }
     }
 
     pub async fn dispatch(&self, context: &Connection, frame: ClientFrame) -> ServerFrame {
