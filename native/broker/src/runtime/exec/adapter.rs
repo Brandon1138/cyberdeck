@@ -218,6 +218,25 @@ impl ProviderSessionAdapter for ContainerProviderAdapter {
     fn id(&self) -> &str {
         self.host.id()
     }
+    fn build_draft(
+        &self,
+        record: &mut Value,
+        prompt: Option<&str>,
+        resume: bool,
+    ) -> Result<LaunchPlan> {
+        if record["executor"] == CONTAINER {
+            self.guest_plan(
+                record,
+                if resume {
+                    Launch::Resume
+                } else {
+                    Launch::Start(prompt)
+                },
+            )
+        } else {
+            self.host.build_draft(record, prompt, resume)
+        }
+    }
     fn build_launch_spec(&self, r: &Value, prompt: Option<&str>) -> Result<LaunchPlan> {
         if r["executor"] == CONTAINER {
             self.guest_plan(r, Launch::Start(prompt))

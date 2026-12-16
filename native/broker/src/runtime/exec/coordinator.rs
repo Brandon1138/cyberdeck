@@ -26,6 +26,7 @@ pub struct ExecutionCoordinator {
     admission: Mutex<Admission>,
     settled: Notify,
     observers: Arc<Mutex<IndexMap<String, (Uuid, Subscription)>>>,
+    exit_writers: Arc<tokio::sync::RwLock<()>>,
 }
 fn phase(row: &Value, name: &str) -> Value {
     let mut next = row.clone();
@@ -61,6 +62,7 @@ impl ExecutionCoordinator {
             admission: Default::default(),
             settled: Notify::new(),
             observers: Default::default(),
+            exit_writers: Default::default(),
         }
     }
     fn claim(&self, id: &str, signal: Option<CancellationToken>) -> Result<Permit<'_>> {
@@ -219,6 +221,13 @@ impl ExecutionCoordinator {
         }
         result
     }
+    /// After SessionCore stops every process, no new callback may start a
+    /// journal append. Await any admitted inspection, append and activity.
+    pub(super) async fn drain_exits(&self) {
+        let retired = std::mem::take(&mut *self.observers.lock());
+        drop(retired);
+        drop(self.exit_writers.write().await);
+    }
     fn observe(&self, id: String, r: Value, b: Backend, h: &RuntimeHandle) {
         let key = id.clone();
         let token = Uuid::new_v4();
@@ -227,6 +236,7 @@ impl ExecutionCoordinator {
         // backend and recursively unsubscribe while the stream is locked.
         let backend = Arc::downgrade(&b);
         let weak = Arc::downgrade(&self.observers);
+        let exits = self.exit_writers.clone();
         let store = self.store.clone();
         let mut observers = self.observers.lock();
         let (_, sub) = h.subscribe(Arc::new(move |event| {
@@ -234,6 +244,9 @@ impl ExecutionCoordinator {
                 return;
             }
             let Some(map) = weak.upgrade() else { return };
+            let Ok(ticket) = exits.clone().try_read_owned() else {
+                return;
+            };
             {
                 let mut m = map.lock();
                 if m.get(&key).is_none_or(|(t, _)| *t != token) {
@@ -244,6 +257,7 @@ impl ExecutionCoordinator {
             let Some(b) = backend.upgrade() else { return };
             let (store, r, id) = (store.clone(), r.clone(), key.clone());
             tokio::spawn(async move {
+                let _ticket = ticket;
                 if let Ok(state) = b.inspect(r.clone()).await
                     && state["state"] == "stopped"
                     && let Some(current) = store.get(&id)

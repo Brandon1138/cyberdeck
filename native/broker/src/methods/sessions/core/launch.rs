@@ -81,6 +81,14 @@ impl LaunchHooks for Hooks<'_> {
     fn acquire(&self) -> Task<'_, Box<dyn Send>> {
         self.inner.acquire()
     }
+    fn reserved_host(
+        &self,
+        spec: &ProviderLaunchSpec,
+        limit: usize,
+    ) -> Option<Task<'_, RuntimeHandle>> {
+        self.reservation?;
+        self.inner.reserved_host(spec, limit)
+    }
     fn creation_failed(&self) {
         self.phase.store(FAILED, Ordering::Release);
         self.inner.creation_failed()

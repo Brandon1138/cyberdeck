@@ -29,15 +29,7 @@ pub use observation::*;
 pub use preview::*;
 pub use source::{native_source_lines, open_contained_source};
 
-// P2-MERGE(store): expose native_telemetry and its two functions pub(crate).
-// Compile the original implementation until its private visibility is widened.
-use crate::store::coordination_write as wire;
-#[expect(
-    clippy::duplicate_mod,
-    reason = "reuse private phase-1 parsers until the store owner exposes them"
-)]
-#[path = "../../store/native_telemetry.rs"]
-mod native_telemetry;
+use crate::store::{coordination_write as wire, observation as native_telemetry};
 
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()

@@ -162,7 +162,7 @@ pub async fn probe_legacy_codex_retirement(
         ),
         output("/usr/sbin/lsof", &args, 1024 * 1024)
     )?;
-    // P2-MERGE(rt-prov-b): provide codexDaemonHasNoLoadedThreads for this exact canonical socket.
+    // Probe the same canonical socket attested by lsof and recheck it below.
     if !matches_daemon(&daemon, &canonical, &socket, &ps, &sockets)
         || !probe.daemon_empty(&socket).await?
     {

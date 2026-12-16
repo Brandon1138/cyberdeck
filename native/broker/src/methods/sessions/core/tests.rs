@@ -355,6 +355,8 @@ fn retained(root: &Path) -> Value {
             .as_str(),
     )
     .unwrap();
+    // This synthetic pre-executor catalog has no matching execution journal.
+    remove(&mut record, "execution");
     record["pid"] = i32::MAX.into();
     record["recoveryProcessGroup"] = i32::MAX.into();
     record

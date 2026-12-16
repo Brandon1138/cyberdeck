@@ -111,8 +111,7 @@ impl ClaudeJobDispatchAdapter {
             interpret: Arc::new(unverified_result),
         }
     }
-    // P2-MERGE(rt-jobs): subscribe once, enqueue reports to the serialized
-    // JobControlPlane::report path. No listener runs with state locked.
+    // No listener runs with state locked.
     pub fn on_report(&self, listener: Arc<Listener>) -> usize {
         let mut state = self.state.lock();
         if let Some((id, _)) = state

@@ -1,6 +1,14 @@
+mod activation;
+mod evidence;
+mod manager;
 use super::*;
 use crate::{methods::notify::Feed, store::InstructionStore};
+use crate::{
+    methods::sessions::core::SessionCore,
+    runtime::contract::{RegistryError, SessionLifecyclePort, SessionLookupPort, SessionUpdate},
+};
 use parking_lot::Mutex;
+use std::sync::Weak;
 
 pub use crate::runtime::contract::{LaunchOutcome, LaunchReservation};
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,8 +18,7 @@ pub enum Boundary {
     Modal,
 }
 
-/// RT-SEAM(rt-session-core): implement on the broker-owned registry + orchestrator
-/// manager. Blocking-worker port. No request parameter can supply launch ownership.
+/// Blocking-worker port. No request parameter can supply launch ownership.
 pub trait SessionStarter: Send + Sync {
     fn get(&self, id: &str) -> Result<Option<Value>>;
     fn launch_outcome(&self, reservation: &LaunchReservation, generation: u64) -> LaunchOutcome;
@@ -62,8 +69,7 @@ impl Runtime for Broker {
 }
 
 impl Control {
-    /// RT-SEAM(rt-session-core): call on an ordinary operator stop. The
-    /// registry's own stopResidentProcess must bypass the hook.
+    /// Only operator stops change desired state. Lifecycle stops bypass this hook.
     pub fn before_stop(self: &Arc<Self>, id: &str) -> Result<()> {
         let s = match self.read() {
             Err(err) if err.code == "STRIGOI_CORRUPT_STATE" => return Ok(()),
@@ -234,5 +240,201 @@ impl Control {
             .get(text(&row["id"]))
             .map_err(store_error)?
             .ok_or_else(|| internal("Missing instruction"))
+    }
+}
+
+struct Live {
+    core: Arc<SessionCore>,
+    shared: Arc<Shared>,
+    manager: manager::Resident,
+    subscription: Mutex<Weak<()>>,
+}
+
+fn rpc(e: RegistryError) -> RpcError {
+    RpcError::new(e.code, e.message)
+}
+
+impl Control {
+    pub(crate) fn live(core: Arc<SessionCore>, shared: Arc<Shared>) -> Arc<dyn Runtime> {
+        Arc::new(Live {
+            core,
+            shared,
+            manager: Default::default(),
+            subscription: Default::default(),
+        })
+    }
+
+    pub(crate) fn startup_environment(root: &Path) -> Arc<dyn Environment> {
+        Arc::new(evidence::Native::new(root, None))
+    }
+}
+
+impl Runtime for Live {
+    fn sessions(&self) -> Option<&dyn SessionStarter> {
+        Some(self)
+    }
+    fn environment(&self) -> Arc<dyn Environment> {
+        Arc::new(evidence::Native::new(
+            &self.shared.ctx.state_dir,
+            Some((&self.core, &self.shared)),
+        ))
+    }
+    fn owns(&self, id: &str) -> bool {
+        self.core.registry().owns_process(id).unwrap_or(false)
+    }
+    fn validate_selection(&self, selection: &Value) -> Result<()> {
+        self.manager.validate(selection)
+    }
+    fn legacy_probe(&self, _: &Value, record: &Value) -> MethodResult {
+        probe_legacy_retirement(record)
+    }
+}
+
+impl Live {
+    fn checked(&self, who: &Value) -> MethodResult {
+        self.get(text(&who["sessionId"]))?
+            .filter(|r| r["generation"] == who["generation"])
+            .ok_or_else(|| code("STRIGOI_STALE_INCARNATION"))
+    }
+
+    fn control(&self) -> Result<Arc<Control>> {
+        self.shared
+            .coordination
+            .feed
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|feed| feed.resident.get()?.upgrade())
+            .ok_or_else(|| code("STRIGOI_REGISTRY_UNAVAILABLE"))
+    }
+}
+
+impl SessionStarter for Live {
+    fn get(&self, id: &str) -> Result<Option<Value>> {
+        match self.core.get(id) {
+            Ok(r) => Ok(Some(r)),
+            Err(e) if e.code == "SESSION_NOT_FOUND" => Ok(None),
+            Err(e) => Err(rpc(e)),
+        }
+    }
+
+    fn launch_outcome(&self, r: &LaunchReservation, generation: u64) -> LaunchOutcome {
+        self.core.launch_outcome(r, generation)
+    }
+
+    fn modal_open(&self, who: &Value) -> Result<bool> {
+        self.checked(who)?;
+        let truth = self
+            .core
+            .worker_truth(text(&who["sessionId"]))
+            .map_err(rpc)?;
+        Ok(truth["modalOpen"] == true)
+    }
+
+    fn retired(&self, who: &Value) -> Result<bool> {
+        futures::executor::block_on(
+            self.core
+                .resident_retirement(text(&who["sessionId"]), num(&who["generation"])),
+        )
+        .map_err(rpc)
+    }
+
+    fn boundary(&self, who: &Value) -> Result<Boundary> {
+        let id = text(&who["sessionId"]);
+        let busy = || {
+            self.get(id).map(|row| {
+                row.is_none_or(|r| {
+                    r["generation"] != who["generation"] || r["attachmentState"] == "controlled"
+                })
+            })
+        };
+        if busy()? {
+            return Ok(Boundary::Busy);
+        }
+        let ready = futures::executor::block_on(self.core.registry().ready_for_instruction(id))
+            .map_err(rpc)?;
+        if busy()? {
+            return Ok(Boundary::Busy);
+        }
+        let truth = self.core.worker_truth(id).map_err(rpc)?;
+        Ok(if truth["modalOpen"] == true {
+            Boundary::Modal
+        } else if ready && truth["state"] == "idle" {
+            Boundary::Safe
+        } else {
+            Boundary::Busy
+        })
+    }
+
+    fn prepare_resident(&self, selection: &Value) -> MethodResult {
+        self.manager.prepare(selection, &self.shared.ctx.state_dir)
+    }
+
+    fn start(
+        &self,
+        request: Value,
+        reservation: LaunchReservation,
+        record: &dyn Fn(u64) -> Result<()>,
+        activate: &Activation<'_>,
+    ) -> Result<()> {
+        activation::start(&self.core, request, reservation, record, activate)
+    }
+
+    fn stop(&self, who: &Value) -> Result<()> {
+        self.checked(who)?;
+        futures::executor::block_on(self.core.stop_resident(text(&who["sessionId"]))).map_err(rpc)
+    }
+
+    fn observe(&self, binding: &Value, session: &Value) -> Result<()> {
+        let control = self.control()?;
+        control.feed()?.binding_changed(binding, false)?;
+        crate::methods::leases::lifecycle::binding_session(
+            self.shared.clone(),
+            binding,
+            Some(session),
+        )
+        .map(drop)
+    }
+
+    fn submit(
+        &self,
+        who: &Value,
+        id: &str,
+        prompt: String,
+        activate: &Activation<'_>,
+    ) -> Result<bool> {
+        self.checked(who)?;
+        activation::submit(self, who, id, prompt, activate)
+    }
+
+    fn recover_workers(
+        &self,
+        _: &Value,
+        workers: &[Value],
+        validate: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        validate()?;
+        if workers.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(code("STRIGOI_WORKER_RECOVERY_UNAVAILABLE"))
+        }
+    }
+
+    fn subscribe(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) -> Box<dyn FnOnce() + Send> {
+        // SessionUpdateBus snapshots listeners under its lock, then releases
+        // it. The listener only schedules a tracked, coalescing lifecycle pass.
+        let guard = self
+            .core
+            .registry()
+            .bus
+            .subscribe(move |event| match event {
+                SessionUpdate::Session(id)
+                | SessionUpdate::DeliveryBoundary(id)
+                | SessionUpdate::ControllerReleased(id) => wake(id),
+                SessionUpdate::InstructionState(update) => wake(&update.session_id),
+            });
+        let owner = Arc::new(());
+        *self.subscription.lock() = Arc::downgrade(&owner);
+        Box::new(move || drop((owner, guard)))
     }
 }

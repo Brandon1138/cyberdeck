@@ -16,7 +16,17 @@ use parking_lot::Mutex;
 use serde_json::{Value, value::RawValue};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod composition;
+#[path = "jobs_dispatch.rs"]
+mod dispatch;
+mod execution;
 mod reads;
+#[cfg(test)]
+#[path = "jobs_tests.rs"]
+pub(crate) mod wave_tests;
+#[path = "workflow.rs"]
+mod workflow;
 
 mod params {
     use super::*;
@@ -26,7 +36,12 @@ mod params {
             .map_err(|issues| crate::methods::invalid(&issues))
     }
 }
-const METHODS: [&str; 5] = [
+const METHODS: [&str; 10] = [
+    "job.submit",
+    "job.delegate",
+    "job.cancel",
+    "agent.workflow.send",
+    "agent.instruction.flush",
     "agent.workflow.create",
     "agent.workflow.cancel",
     "workflow.cancel",
@@ -76,8 +91,14 @@ fn rpc(e: StoreError) -> RpcError {
 pub struct ControlMethods {
     shared: Arc<Shared>,
     workflows: Mutex<reads::Workflows>,
+    sends: Mutex<workflow::Index>,
     jobs: Arc<Mutex<Option<(JobControlPlane, Value)>>>,
-    leases: Mutex<WorktreeLeaseManager>,
+    leases: Arc<Mutex<WorktreeLeaseManager>>,
+    reports: Arc<dispatch::Reports>,
+    #[cfg(test)]
+    job_spawn: std::sync::OnceLock<Arc<crate::providers::claude::dispatch::Spawn>>,
+    execution: std::sync::OnceLock<Arc<crate::runtime::exec::BrokerExecutionRuntime>>,
+    preferences: Mutex<Preferences>,
     sources: Sources,
 }
 impl ControlMethods {
@@ -89,12 +110,18 @@ impl ControlMethods {
         let jobs = Arc::new(Mutex::new(None));
         Agents::link_control(&shared, &jobs);
         Self {
+            reports: dispatch::Reports::new(&jobs),
+            #[cfg(test)]
+            job_spawn: Default::default(),
+            execution: Default::default(),
+            preferences: Mutex::default(),
             jobs,
+            sends: Mutex::default(),
             workflows: Mutex::new(reads::Workflows::new(
                 WorkflowStore::new(root, sources.clone())
                     .with_evidence(crate::store::strigoi::StrigoiStore::for_writes(&shared)),
             )),
-            leases: Mutex::new(WorktreeLeaseManager::new(root, sources.clone())),
+            leases: Arc::new(Mutex::new(WorktreeLeaseManager::new(root, sources.clone()))),
             shared,
             sources,
         }
@@ -112,6 +139,9 @@ impl ControlMethods {
         let report = plane
             .reconcile(&mut self.leases.lock(), &artifacts, &Default::default())
             .map_err(rpc)?;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.install(&mut plane, handle)?;
+        }
         plane.scheduler.set_open(true);
         *live = Some((plane, report));
         Ok(())
@@ -120,6 +150,7 @@ impl ControlMethods {
         if let Some((plane, _)) = self.jobs.lock().as_mut() {
             plane.shutdown(reason)
         }
+        self.reports.shutdown();
     }
     pub fn call(&self, name: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
         if !METHODS.contains(&name) {
@@ -128,12 +159,47 @@ impl ControlMethods {
                 format!("Unknown method {name}"),
             ));
         }
-        let p = params::parse(name, raw)?;
+        let mut p = params::parse(name, raw)?;
+        if matches!(name, "agent.workflow.send" | "agent.instruction.flush") {
+            let feed = self
+                .shared
+                .coordination
+                .feed
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| {
+                    RpcError::new("METHOD_NOT_FOUND", "Instruction queue is unavailable")
+                })?;
+            if name == "agent.instruction.flush" {
+                return feed
+                    .flush_instructions(p["sessionId"].as_str().expect("validated session"))
+                    .map(Value::Array);
+            }
+            return self.send(&p, &feed);
+        }
         if name.starts_with("job.") {
             self.start()?;
             let mut live = self.jobs.lock();
             let (plane, _) = live.as_mut().expect("started");
+            if matches!(name, "job.submit" | "job.delegate") {
+                if !plane.has_adapters() {
+                    self.install(
+                        plane,
+                        tokio::runtime::Handle::try_current()
+                            .map_err(|e| RpcError::new("INTERNAL_ERROR", e.to_string()))?,
+                    )?;
+                }
+                if p.get("parentJobId").is_none() && p["request"].get("workerMode").is_none() {
+                    let enabled = self.preferences.lock().read(&self.shared.ctx.state_dir)?;
+                    p["request"]["workerMode"] = if enabled { "caveman" } else { "normal" }.into();
+                }
+            }
             return match name {
+                "job.submit" => plane.submit(&p),
+                "job.delegate" => plane.delegate(&p),
+                "job.cancel" => {
+                    plane.cancel(p["jobId"].as_str().expect("job id"), p["reason"].as_str())
+                }
                 "job.report" => plane.report(&p["report"]),
                 _ => plane.acknowledge(p["jobId"].as_str().expect("validated job id")),
             }
@@ -201,8 +267,62 @@ impl ControlMethods {
         // Hold the writer lock through fsync. A close error can still leave
         // a complete row, so discard the old projection on either outcome.
         workflows.invalidate();
+        self.sends.lock().clear();
         result
     }
+}
+
+#[derive(Default)]
+struct Preferences(Option<([i128; 5], bool)>);
+impl Preferences {
+    fn read(&mut self, root: &std::path::Path) -> Result<bool, RpcError> {
+        use std::os::unix::fs::MetadataExt;
+        let store = crate::store::worker_preferences::WorkerPreferenceStore::new(root);
+        let stamp = || {
+            std::fs::metadata(&store.path).ok().map(|m| {
+                [
+                    m.dev() as i128,
+                    m.ino() as i128,
+                    m.size() as i128,
+                    m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+                    m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
+                ]
+            })
+        };
+        let before = stamp();
+        if let Some((key, value)) = self.0
+            && Some(key) == before
+        {
+            return Ok(value);
+        }
+        let value = store.get().map_err(rpc)?;
+        self.0 = before
+            .filter(|key| Some(*key) == stamp())
+            .map(|key| (key, value));
+        Ok(value)
+    }
+}
+
+/// Use the binding service started by the session owner.
+pub fn register_runtime(
+    registry: &mut MethodRegistry,
+    ctx: Arc<ReadContext>,
+    bindings: Option<Arc<crate::nvim::NvimBindingService>>,
+) {
+    super::fleet_projects::register(registry, &ctx.state_dir);
+    registry.register("nvim.bind", move |_, params: Box<RawValue>| {
+        let bindings = bindings.clone();
+        async move {
+            let service = bindings.ok_or_else(|| {
+                RpcError::new("METHOD_NOT_FOUND", "nvim binding registry is not available")
+            })?;
+            let p = params::parse("nvim.bind", &params)?;
+            service
+                .bind(&p)
+                .await
+                .map_err(|e| RpcError::new(e.code.unwrap_or("INTERNAL_ERROR"), e.message))
+        }
+    });
 }
 
 #[cfg(test)]

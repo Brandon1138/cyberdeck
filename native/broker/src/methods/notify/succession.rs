@@ -139,8 +139,7 @@ impl Feed {
         Ok(authorities)
     }
 
-    // RT-SEAM(rt-jobs): the live succession driver calls this after worker
-    // adoption and before transition completion, never on a packet alone.
+    // Resume only after worker adoption and before transition completion.
     pub fn resume_for_successor(
         &self,
         previous: &str,

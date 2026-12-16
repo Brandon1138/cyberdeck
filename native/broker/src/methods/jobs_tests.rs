@@ -240,7 +240,6 @@ async fn writable_registry_routes_and_refreshes_the_hot_projection() {
         );
         let e = rpc_call(&registry, method, json!({})).await.unwrap_err();
         match method {
-            "nvim.bind" => assert_eq!(e.message, "nvim binding registry is not available"),
             "strigoi.legacyRetirementInspect" => {
                 assert_eq!(e.code, "STRIGOI_LEGACY_TARGET_REQUIRED")
             }

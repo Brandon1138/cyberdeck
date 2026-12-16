@@ -122,31 +122,10 @@ impl Drop for Reports {
 
 struct Guarded {
     provider: Box<dyn Adapter>,
-    policy: Arc<Value>,
     reports: Arc<Reports>,
 }
 impl Adapter for Guarded {
     fn dispatch(&self, request: &Value) -> Result<(), String> {
-        let r = &request["request"];
-        let executor = r["executor"]
-            .as_str()
-            .or(self.policy["defaultExecutor"].as_str())
-            .unwrap_or("host");
-        let profile = if executor == "host" {
-            self.policy["hostProfile"]
-                .as_str()
-                .unwrap_or("host-compatible")
-        } else {
-            self.policy["containerProfile"]
-                .as_str()
-                .unwrap_or("ordinary")
-        };
-        if r.get("executionProfile").is_some_and(|p| p != profile) {
-            return Err("EXECUTION_PROFILE_REFUSED".into());
-        }
-        if executor != "host" {
-            return Err("JOB_EXECUTOR_UNSUPPORTED".into());
-        }
         let id = request["jobId"].as_str().expect("job id");
         {
             // Reserve before spawning so a fast exit can never outrun its slot.
@@ -217,7 +196,7 @@ impl ControlMethods {
     ) -> Result<(), RpcError> {
         let reports = &self.reports;
         let config = self.shared.config().map_err(rpc)?;
-        let policy = Arc::new(config["workerExecution"].clone());
+        let policy = &config["workerExecution"];
         let options = app_server::Options {
             sources: self.sources.clone(),
             lease_manager: Some(self.leases.clone()),
@@ -238,6 +217,10 @@ impl ControlMethods {
             },
         );
         claude.sources = self.sources.clone();
+        #[cfg(test)]
+        if let Some(spawn) = self.job_spawn.get() {
+            claude.spawn = spawn.clone();
+        }
         let cursor = CursorJobDispatchAdapter::new(Default::default()).map_err(internal)?;
         let agy = AntigravityJobDispatchAdapter::new(Default::default()).map_err(internal)?;
         let listener = reports.listen();
@@ -254,10 +237,12 @@ impl ControlMethods {
         let mut register = |id: &str, provider: Box<dyn Adapter>| {
             plane.register_adapter(
                 id,
-                Box::new(Guarded {
-                    provider,
+                Box::new(crate::runtime::exec::JobExecutionPolicy {
+                    adapter: Box::new(Guarded {
+                        provider,
+                        reports: reports.clone(),
+                    }),
                     policy: policy.clone(),
-                    reports: reports.clone(),
                 }),
             )
         };
@@ -302,7 +287,6 @@ mod tests {
             );
             service.start().unwrap();
             let fake = Guarded {
-                policy: Arc::new(json!({})),
                 provider: Box::new(Immediate(service.reports.listen())),
                 reports: service.reports.clone(),
             };

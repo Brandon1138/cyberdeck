@@ -2,7 +2,6 @@
 //! Each submodule exposes `register(&mut MethodRegistry, Arc<ReadContext>)`.
 pub mod activity;
 pub mod agents;
-#[path = "jobs.rs"]
 pub mod control;
 pub mod fleet_projects;
 pub(crate) mod health;

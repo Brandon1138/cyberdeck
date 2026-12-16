@@ -75,7 +75,7 @@ impl BrokerExecutionRuntime {
         reply["records"] = Value::Array(rows.iter().map(|r| (**r).clone()).collect());
         reply
     }
-    /// RT-SEAM(rt-session-core): call once after registration of writable
+    /// Call once after registration of writable
     /// session reads. Shadow and the no-runtime startup path retain their handlers.
     pub fn install_health(self: &Arc<Self>, registry: &mut MethodRegistry) {
         let shared = registry.reads(Arc::new(ReadContext {

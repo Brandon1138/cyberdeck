@@ -211,9 +211,8 @@ impl AppServerJobDispatchAdapter {
     }
 }
 
-// P2-MERGE(rt-jobs): register on the control plane's blocking worker with shared leases,
-// artifacts, injected launch policy and an on_report callback queued back to JobControlPlane.
-// The callback must never synchronously re-enter the locked plane.
+// Dispatch runs on the control plane's blocking worker. Reports must never
+// synchronously re-enter the locked plane.
 impl jobs::Adapter for AppServerJobDispatchAdapter {
     fn dispatch(&self, request: &Value) -> std::result::Result<(), String> {
         self.runtime
