@@ -1,14 +1,44 @@
 use super::{Result, View as Sessions, number, rows, text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const VALIDATE_MS: i64 = 2_000;
 
 struct Published {
     version: String,
-    snapshot: Value,
-    delta: Option<Value>,
+    snapshot: Arc<Value>,
+    delta: Option<Arc<Value>>,
+}
+
+// Keep publication and clock selection under the Fleet lock. Readers waiting
+// to send a reply share its large immutable body, never its connection state.
+pub(crate) struct FleetReply {
+    body: Body,
+    validate_in_ms: i64,
+}
+
+enum Body {
+    Unchanged(String),
+    Delta(Arc<Value>),
+    Full(String, Arc<Value>),
+}
+
+impl FleetReply {
+    pub(crate) fn into_value(self) -> Value {
+        let mut reply = match self.body {
+            Body::Unchanged(version) => json!({"kind":"unchanged","version":version}),
+            Body::Delta(delta) => Arc::unwrap_or_clone(delta),
+            Body::Full(version, snapshot) => {
+                let mut out = json!({"kind":"full","version":version});
+                out["snapshot"] = Arc::unwrap_or_clone(snapshot);
+                out
+            }
+        };
+        reply["validateInMs"] = self.validate_in_ms.into();
+        reply
+    }
 }
 
 pub(super) struct Fleet {
@@ -41,7 +71,7 @@ impl Fleet {
         base: Option<&str>,
         retained: &mut Option<String>,
         clock: impl Fn() -> i64,
-    ) -> Result<Value> {
+    ) -> Result<FleetReply> {
         let matched = base.is_some() && base == retained.as_deref();
         let generation = crate::projection::shared::Generation {
             catalog: model.generation,
@@ -65,7 +95,11 @@ impl Fleet {
             let views = custody.views(now);
             self.lease_deadline = custody.next_deadline(now);
             let snapshot = snapshot(model, views, projects);
-            if self.current.as_ref().is_none_or(|c| c.snapshot != snapshot) {
+            if self
+                .current
+                .as_ref()
+                .is_none_or(|c| *c.snapshot != snapshot)
+            {
                 self.revision += 1;
                 let version = format!("{}:{}", self.epoch, self.revision);
                 let delta = self
@@ -74,8 +108,8 @@ impl Fleet {
                     .and_then(|old| delta(old, &version, &snapshot));
                 self.current = Some(Published {
                     version,
-                    snapshot,
-                    delta,
+                    snapshot: Arc::new(snapshot),
+                    delta: delta.map(Arc::new),
                 });
             }
         }
@@ -83,19 +117,22 @@ impl Fleet {
             self.validate_at = now + VALIDATE_MS;
         }
         let current = self.current.as_ref().expect("published on first read");
-        let mut reply = if matched && base == Some(&current.version) {
-            json!({"kind":"unchanged","version":current.version})
+        let body = if matched && base == Some(&current.version) {
+            Body::Unchanged(current.version.clone())
         } else if matched
             && let Some(delta) = &current.delta
             && delta["baseVersion"].as_str() == base
         {
-            delta.clone()
+            Body::Delta(delta.clone())
         } else {
-            json!({"kind":"full","version":current.version,"snapshot":current.snapshot})
+            Body::Full(current.version.clone(), current.snapshot.clone())
         };
-        reply["validateInMs"] = (self.validate_at - clock()).max(0).into();
+        let validate_in_ms = (self.validate_at - clock()).max(0);
         *retained = Some(current.version.clone());
-        Ok(reply)
+        Ok(FleetReply {
+            body,
+            validate_in_ms,
+        })
     }
 }
 
@@ -329,14 +366,26 @@ mod tests {
                 .read(&view, json!([]), base.as_deref(), &mut retained, || at)
                 .unwrap()
         };
-        assert_eq!(poll(0)["kind"], "full");
+        // A slow reader may render after multiple subsequent publications.
+        // Neither the selected version nor its delta or deadline may drift.
+        let full = poll(0);
+        let local = sessions.local_reply(42).unwrap();
         sessions.shared.committed_record(&key(3), None);
         let removed = poll(2001);
         for n in [1, 0] {
             sessions.shared.committed_record(&key(n), None);
             insert(&key(n));
         }
-        let reordered = poll(4002);
+        let reordered = poll(4002).into_value();
+        let removed = removed.into_value();
+        let full = full.into_value();
+        assert_eq!(full["kind"], "full");
+        assert_eq!(full["version"], removed["baseVersion"]);
+        assert_eq!(full["snapshot"]["threads"].as_array().unwrap().len(), 4);
+        assert_eq!(full["validateInMs"], VALIDATE_MS);
+        let workers = local();
+        assert_eq!(workers["cursor"], 42);
+        assert_eq!(workers["workers"].as_array().unwrap().len(), 4);
         let bytes = jsjson::stringify(&json!([removed, reordered]))
             .unwrap()
             .replace(&epoch, "<epoch>");
@@ -348,7 +397,9 @@ mod tests {
         let threads = json!([{"record":{"id":"a"}},{"record":{"id":"b"}}]);
         let old = Published {
             version: "base".into(),
-            snapshot: json!({"threads":threads, "projects":[], "nativeAgentNotice":"old"}),
+            snapshot: Arc::new(
+                json!({"threads":threads, "projects":[], "nativeAgentNotice":"old"}),
+            ),
             delta: None,
         };
         let update = |s: Value| delta(&old, "next", &s);

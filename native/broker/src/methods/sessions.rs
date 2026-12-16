@@ -165,6 +165,28 @@ fn install(
                             ..Model::new(sessions.clone())
                         }
                     };
+                    // Node projects these replies synchronously. Keep only a
+                    // snapshot handle queued, then materialize in the same poll
+                    // as encoding, before write_all can suspend. I/O, locks and
+                    // validation stay on the blocking worker.
+                    match method {
+                        "session.list" | "thread.list" => {
+                            let snapshot = blocking(move || {
+                                model.sessions.list_snapshot().map_err(store_error)
+                            })
+                            .await?;
+                            return Ok(snapshot.into_value());
+                        }
+                        "fleet.snapshot" => {
+                            let render = blocking(move || fleet_reply(&model, &params)).await?;
+                            return Ok(render());
+                        }
+                        "local.worker.v1.snapshot" => {
+                            let render = blocking(move || local_reply(&model, &params)).await?;
+                            return Ok(render());
+                        }
+                        _ => {}
+                    }
                     // A cancelled connection may abandon this blocking task.
                     // Keep the result guarded until the join actually succeeds.
                     blocking(move || {
@@ -334,6 +356,12 @@ fn fleet_snapshot<RawValue: RequestParams + ?Sized>(
     model: &Model,
     params: &RawValue,
 ) -> MethodResult {
+    Ok(fleet_reply(model, params)?())
+}
+fn fleet_reply<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> Result<impl FnOnce() -> Value + use<RawValue>, RpcError> {
     let p = Schema::Fleet.parse(params)?;
     let _reader = model
         .sessions
@@ -344,14 +372,18 @@ fn fleet_snapshot<RawValue: RequestParams + ?Sized>(
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let mut reply = model
+    let reply = model
         .sessions
-        .fleet_snapshot(p.version.as_deref(), &mut model.client.retained.lock())
+        .fleet_reply(p.version.as_deref(), &mut model.client.retained.lock())
         .map_err(store_error)?;
-    if p.timing {
-        reply["timing"] = json!({"handlerStartedAtMs":epoch.as_secs_f64()*1000.0,"projectionMs":started.elapsed().as_secs_f64()*1000.0});
-    }
-    Ok(reply)
+    let timing = p.timing.then(|| json!({"handlerStartedAtMs":epoch.as_secs_f64()*1000.0,"projectionMs":started.elapsed().as_secs_f64()*1000.0}));
+    Ok(move || {
+        let mut reply = reply.into_value();
+        if let Some(timing) = timing {
+            reply["timing"] = timing;
+        }
+        reply
+    })
 }
 fn fleet_subscribe(model: &Model, _: &(impl RequestParams + ?Sized)) -> MethodResult {
     model.client.fleet(true);
@@ -415,10 +447,16 @@ fn local_snapshot<RawValue: RequestParams + ?Sized>(
     model: &Model,
     params: &RawValue,
 ) -> MethodResult {
+    Ok(local_reply(model, params)?())
+}
+fn local_reply<RawValue: RequestParams + ?Sized>(
+    model: &Model,
+    params: &RawValue,
+) -> Result<impl FnOnce() -> Value + use<RawValue>, RpcError> {
     Schema::Local.parse(params)?;
     model
         .sessions
-        .local_snapshot(model.sessions.cursor())
+        .local_reply(model.sessions.cursor())
         .map_err(store_error)
 }
 fn local_subscribe<RawValue: RequestParams + ?Sized>(

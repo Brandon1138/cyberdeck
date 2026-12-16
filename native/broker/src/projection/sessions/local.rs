@@ -1,4 +1,4 @@
-use super::{Result, Sessions, millis, number, text, timestamp};
+use super::{Coordination, Sessions, millis, number, text};
 use serde_json::{Value, json};
 
 fn truncate(value: &str, max: usize) -> String {
@@ -26,10 +26,13 @@ fn model(r: &Value) -> Value {
     }
 }
 
-pub(super) fn snapshot(sessions: &Sessions, cursor: u64) -> Result<Value> {
-    let custody = sessions.custody()?;
-    let generated = Value::String(timestamp());
-    let mut workers = Vec::new();
+pub(super) fn snapshot(
+    sessions: &Sessions,
+    custody: &Coordination,
+    cursor: u64,
+    generated: Value,
+) -> Value {
+    let mut workers = Vec::with_capacity(sessions.catalog.len());
     for (id, session) in &sessions.catalog {
         let r = &session.record;
         if r["kind"] == "orchestrator" {
@@ -77,7 +80,7 @@ pub(super) fn snapshot(sessions: &Sessions, cursor: u64) -> Result<Value> {
     }
     let mut result = json!({"schemaVersion":1,"cursor":cursor,"generatedAt":generated});
     result["workers"] = Value::Array(workers);
-    Ok(result)
+    result
 }
 
 fn freshness(v: &Value, now: &Value) -> &'static str {

@@ -18,6 +18,7 @@ use crate::store::{FleetDetachStore, FleetPreferenceStore, FleetPreferences, Res
 use activity::Activity;
 use coordination::Coordination;
 use fleet::Fleet;
+pub(crate) use fleet::FleetReply;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -94,6 +95,23 @@ struct View {
     started_at: String,
 }
 
+/// One immutable catalog generation. Cloning the Arc lets an unpolled
+/// connection wait without a private copy of every launch payload.
+pub(crate) struct SessionList(Arc<View>);
+
+impl SessionList {
+    /// CPU only. Resolve the generation and do all store I/O in list_snapshot.
+    pub(crate) fn into_value(self) -> Value {
+        Value::Array(
+            self.0
+                .catalog
+                .values()
+                .map(|s| s.record.as_ref().clone())
+                .collect(),
+        )
+    }
+}
+
 impl Sessions {
     pub fn open(ctx: Arc<ReadContext>) -> Result<Self> {
         Self::from_shared(Shared::new(ctx))
@@ -141,7 +159,11 @@ impl Sessions {
     }
 
     pub fn list(&self) -> Result<Value> {
-        Ok(self.view()?.list())
+        self.list_snapshot().map(SessionList::into_value)
+    }
+
+    pub(crate) fn list_snapshot(&self) -> Result<SessionList> {
+        self.view().map(SessionList)
     }
 
     pub fn record_arc(&self, id: &str) -> Result<Option<Arc<Value>>> {
@@ -184,6 +206,15 @@ impl Sessions {
         version: Option<&str>,
         retained: &mut Option<String>,
     ) -> Result<Value> {
+        self.fleet_reply(version, retained)
+            .map(FleetReply::into_value)
+    }
+
+    pub(crate) fn fleet_reply(
+        &self,
+        version: Option<&str>,
+        retained: &mut Option<String>,
+    ) -> Result<FleetReply> {
         let mut fleet = self.fleet.lock();
         let view = self.view()?;
         let projects = self.preferences(|p| json!(p.list_projects()))?;
@@ -191,7 +222,11 @@ impl Sessions {
     }
 
     pub fn local_snapshot(&self, cursor: u64) -> Result<Value> {
-        self.view()?.local_snapshot(cursor)
+        Ok(self.local_reply(cursor)?())
+    }
+
+    pub(crate) fn local_reply(&self, cursor: u64) -> Result<impl FnOnce() -> Value + use<>> {
+        self.view()?.local_reply(cursor)
     }
 
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
@@ -224,15 +259,6 @@ impl Sessions {
 }
 
 impl View {
-    fn list(&self) -> Value {
-        Value::Array(
-            self.catalog
-                .values()
-                .map(|s| s.record.as_ref().clone())
-                .collect(),
-        )
-    }
-
     fn record(&self, id: &str) -> Option<&Value> {
         self.catalog.get(id).map(|s| s.record.as_ref())
     }
@@ -338,8 +364,13 @@ mod view {
             }))
         }
 
-        pub(super) fn local_snapshot(&self, cursor: u64) -> Result<Value> {
-            local::snapshot(self, cursor)
+        pub(super) fn local_reply(
+            self: Arc<Self>,
+            cursor: u64,
+        ) -> Result<impl FnOnce() -> Value + use<>> {
+            let custody = self.custody()?;
+            let generated = Value::String(timestamp());
+            Ok(move || local::snapshot(&self, &custody, cursor, generated))
         }
 
         pub(super) fn execution_health(&self) -> Result<Value> {

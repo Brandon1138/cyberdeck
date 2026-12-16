@@ -3,7 +3,7 @@ mod jsonl;
 mod validate;
 mod value;
 
-pub use jsonl::{JsonlDecoder, encode_frame};
+pub use jsonl::{JsonlDecoder, WireFrame, encode_frame};
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Value, value::RawValue};
