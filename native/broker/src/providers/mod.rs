@@ -15,6 +15,11 @@ mod resume;
 mod tests;
 pub mod worker;
 
+// rt-prov-b subtrees (codex/, cursor/, antigravity/) and their shared helpers.
+#[path = "ext.rs"]
+mod ext;
+pub use ext::*;
+
 pub use crate::store::Result;
 use crate::{jsjson, store::StoreError};
 pub use environment::Environment;
