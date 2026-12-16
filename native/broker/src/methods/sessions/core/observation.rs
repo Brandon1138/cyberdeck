@@ -13,6 +13,7 @@ struct Source {
     #[cfg(test)]
     scanned: u64,
     host: Option<Host>,
+    claude: ClaudeBindingStatus,
     container: Option<ContainerNativeSource>,
 }
 type Stamp = (u64, u64, i64, i64);
@@ -363,6 +364,9 @@ impl SessionCore {
         }
         Ok(match self.observe_host(&mut source, &request, &at) {
             Ok(v) => {
+                if input.provider == "claude" {
+                    source.claude.bound();
+                }
                 if let Some(messages) = messages
                     && let Some(host) = &source.host
                 {
@@ -372,8 +376,11 @@ impl SessionCore {
             }
             Err(e) => {
                 source.host = None;
-                let failure = native_failure(&e);
-                let status = (input.provider == "claude").then_some(failure.status);
+                let (failure, status) = if input.provider == "claude" {
+                    (source.claude.failure(&e), source.claude.get())
+                } else {
+                    (native_failure(&e), None)
+                };
                 unpack(
                     unavailable_host(&request, &ledger, claimed, failure, status, &at),
                     None,

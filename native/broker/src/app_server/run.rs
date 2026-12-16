@@ -13,7 +13,7 @@ async fn wait(deadline: Option<Instant>) {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> store::Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(work)
+    crate::server::writers::spawn(work)
         .await
         .map_err(Error::process)?
         .map_err(|e| Error::new(e.code(), e.to_string()))
@@ -93,24 +93,33 @@ impl Inner {
         self: Arc<Self>,
         request: Value,
         accepted: oneshot::Sender<Result<Value>>,
+        mut rx: watch::Receiver<Option<Option<String>>>,
     ) {
         let id = request["jobId"].as_str().expect("validated job id");
         let mut lease = match Lease::acquire(&self.options, &request).await {
             Ok(grant) => grant,
             Err(e) => {
+                self.registry.lock().running.remove(id);
                 let _ = accepted.send(Err(e));
                 return;
             }
         };
         let inner = self.clone();
         let launch = request.clone();
-        let spawn = tokio::task::spawn_blocking(move || inner.spawn(&launch))
-            .await
-            .map_err(Error::process)
-            .and_then(|v| v);
+        let pending = rx.clone();
+        let spawn = tokio::task::spawn_blocking(move || {
+            if pending.borrow().is_some() {
+                return Err(Error::plain("Job cancelled before spawn"));
+            }
+            inner.spawn(&launch)
+        })
+        .await
+        .map_err(Error::process)
+        .and_then(|v| v);
         let mut process = match spawn {
             Ok(p) => p,
             Err(e) => {
+                self.registry.lock().running.remove(id);
                 let mut error = e;
                 if let Some(lease) = lease
                     && let Err(e) = lease.release().await
@@ -121,17 +130,28 @@ impl Inner {
                 return;
             }
         };
-        let (cancel, mut rx) = watch::channel(None);
-        self.registry.lock().running.insert(id.into(), cancel);
         let mut job = Job::new(&self, &request, accepted);
         let outcome = supervise(&mut job, process.as_mut(), &mut rx, &mut lease).await;
+        // Cancellation and terminal selection linearize under the same lock.
+        // Cleanup may take arbitrarily longer than the provider's final frame.
+        let cancelled = self
+            .registry
+            .lock()
+            .running
+            .remove(id)
+            .and_then(|tx| tx.borrow().clone());
+        let outcome = if cancelled.is_some() {
+            job.cancelled = cancelled;
+            Ok(job.cancellation())
+        } else {
+            outcome
+        };
         process.close().await;
         let release = if let Some(lease) = lease {
             lease.release().await
         } else {
             Ok(())
         };
-        self.registry.lock().running.remove(id);
         if let Some(tx) = job.accepted.take() {
             let error = release
                 .err()
@@ -204,6 +224,9 @@ async fn supervise(
             _=wait(job.cancellation_deadline)=>return Ok(job.cancellation()),
             _=cancel.changed()=>{
                 job.cancelled=cancel.borrow_and_update().clone();
+                if job.accepted.is_some() {
+                    return Ok(job.cancellation());
+                }
                 job.deadline=None;
                 job.interrupt(process);
                 job.cancellation_deadline.get_or_insert_with(||Instant::now()+Duration::from_secs(1));

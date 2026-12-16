@@ -13,142 +13,25 @@ use crate::{
     },
     store::{self, artifacts::ArtifactStore, jobs::Adapter},
 };
-use parking_lot::Condvar;
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::Weak,
-    time::{Duration, Instant},
-};
 use tokio::runtime::Handle;
-type Plane = Mutex<Option<(JobControlPlane, Value)>>;
 type Listener = Arc<dyn Fn(&Value) + Send + Sync>;
-type Unsubscribe = Box<dyn FnOnce() + Send>;
+#[path = "control/driver.rs"]
+mod driver;
+pub(super) use driver::{Pump, Reports};
 
-#[derive(Default)]
-struct Pending {
-    reserved: HashSet<String>,
-    queue: VecDeque<Value>,
-    running: bool,
-    closed: bool,
-}
-pub(super) struct Reports {
-    live: Weak<Plane>,
-    state: Mutex<Pending>,
-    drained: Condvar,
-    subscriptions: Mutex<Vec<Unsubscribe>>,
-}
-impl Reports {
-    pub(super) fn new(live: &Arc<Plane>) -> Arc<Self> {
-        Arc::new(Self {
-            live: Arc::downgrade(live),
-            state: Mutex::default(),
-            drained: Condvar::new(),
-            subscriptions: Mutex::default(),
-        })
-    }
-    fn listen(self: &Arc<Self>) -> Listener {
-        let weak = Arc::downgrade(self);
-        let runtime = Handle::current();
-        Arc::new(move |report| {
-            if let Some(reports) = weak.upgrade() {
-                // A provider may finish on a native observer thread.
-                let _guard = runtime.enter();
-                reports.publish(report)
-            }
-        })
-    }
-    fn publish(self: Arc<Self>, report: &Value) {
-        let Some(id) = report["jobId"].as_str() else {
-            return;
-        };
-        let spawn = {
-            let mut s = self.state.lock();
-            if s.closed || !s.reserved.remove(id) {
-                return;
-            }
-            s.queue.push_back(report.clone());
-            !std::mem::replace(&mut s.running, true)
-        };
-        if spawn {
-            crate::server::writers::spawn(move || self.pump());
-        }
-    }
-    fn pump(&self) {
-        loop {
-            let report = {
-                let mut s = self.state.lock();
-                let Some(report) = s.queue.pop_front() else {
-                    s.running = false;
-                    self.drained.notify_all();
-                    return;
-                };
-                report
-            };
-            if let Some(live) = self.live.upgrade()
-                && let Some((plane, _)) = live.lock().as_mut()
-                && let Err(e) = plane.report(&report)
-            {
-                tracing::error!(code=%e.code(),"job report persistence failed")
-            }
-        }
-    }
-    pub(super) fn shutdown(&self) {
-        // No plane lock here. Reports racing cancellation still have to settle.
-        let mut s = self.state.lock();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while s.running || !s.reserved.is_empty() {
-            if self.drained.wait_until(&mut s, deadline).timed_out() {
-                tracing::warn!(
-                    pending = s.reserved.len(),
-                    "provider cancellation drain deadline"
-                );
-                break;
-            }
-        }
-        s.closed = true;
-        drop(s);
-        for unsubscribe in self.subscriptions.lock().drain(..) {
-            unsubscribe()
-        }
-    }
-}
-impl Drop for Reports {
-    fn drop(&mut self) {
-        for unsubscribe in self.subscriptions.get_mut().drain(..) {
-            unsubscribe()
-        }
-    }
-}
-
-struct Guarded {
-    provider: Box<dyn Adapter>,
-    reports: Arc<Reports>,
-}
-impl Adapter for Guarded {
-    fn dispatch(&self, request: &Value) -> Result<(), String> {
-        let id = request["jobId"].as_str().expect("job id");
-        {
-            // Reserve before spawning so a fast exit can never outrun its slot.
-            let mut s = self.reports.state.lock();
-            if s.closed || s.reserved.len() + s.queue.len() >= 1024 {
-                return Err("Job report queue at capacity".into());
-            }
-            if !s.reserved.insert(id.into()) {
-                return Err(format!("Job {id} was already dispatched"));
-            }
-        }
-        let result = self.provider.dispatch(request);
-        if result.is_err() {
-            self.reports.state.lock().reserved.remove(id);
-        }
-        result
-    }
-    fn cancel(&self, p: &Value) -> store::Result<Value> {
-        self.provider.cancel(p)
-    }
-}
-struct Headless<P: DispatchProvider>(JobDispatchAdapter<P>, Handle);
+struct Headless<P: DispatchProvider>(Arc<JobDispatchAdapter<P>>, Handle);
 impl<P: DispatchProvider> Adapter for Headless<P> {
+    fn begin(&self, request: &Value) -> store::jobs::Handshake {
+        let adapter = self.0.clone();
+        let request = request.clone();
+        Box::pin(async move {
+            adapter
+                .dispatch(&request)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+    }
     fn dispatch(&self, r: &Value) -> Result<(), String> {
         self.1
             .block_on(self.0.dispatch(r))
@@ -238,10 +121,7 @@ impl ControlMethods {
             plane.register_adapter(
                 id,
                 Box::new(crate::runtime::exec::JobExecutionPolicy {
-                    adapter: Box::new(Guarded {
-                        provider,
-                        reports: reports.clone(),
-                    }),
+                    adapter: provider,
                     policy: policy.clone(),
                 }),
             )
@@ -250,9 +130,9 @@ impl ControlMethods {
         register("claude", Box::new(claude));
         register(
             cursor.provider(),
-            Box::new(Headless(cursor, handle.clone())),
+            Box::new(Headless(Arc::new(cursor), handle.clone())),
         );
-        register(agy.provider(), Box::new(Headless(agy, handle)));
+        register(agy.provider(), Box::new(Headless(Arc::new(agy), handle)));
         Ok(())
     }
 }
@@ -280,28 +160,29 @@ mod tests {
     async fn synchronous_report_during_dispatch_settles_after_dispatched() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_owned();
+        let service = Arc::new(ControlMethods::for_state(
+            Arc::new(ReadContext { state_dir: root }),
+            Sources::default(),
+        ));
+        let copy = service.clone();
         crate::server::writers::spawn(move || {
-            let service = ControlMethods::for_state(
-                Arc::new(ReadContext { state_dir: root }),
-                Sources::default(),
-            );
-            service.start().unwrap();
-            let fake = Guarded {
-                provider: Box::new(Immediate(service.reports.listen())),
-                reports: service.reports.clone(),
-            };
-            service
-                .jobs
+            copy.start().unwrap();
+            let fake = Immediate(copy.reports.listen());
+            copy.jobs
                 .lock()
                 .as_mut()
                 .unwrap()
                 .0
                 .register_adapter("codex", Box::new(fake));
-            let f = jsjson::parse(include_str!("../../tests/oracles/rt-jobs/jobs.json")).unwrap();
-            let accepted = service
-                .call("job.submit", &f["calls"][0]["params"])
-                .unwrap();
-            assert_eq!(accepted["job"]["lifecycle"]["status"], "dispatched");
+        })
+        .await
+        .unwrap();
+        let f = jsjson::parse(include_str!("../../tests/oracles/rt-jobs/jobs.json")).unwrap();
+        let params =
+            RawValue::from_string(jsjson::stringify(&f["calls"][0]["params"]).unwrap()).unwrap();
+        let accepted = service.clone().job_rpc("job.submit", params).await.unwrap();
+        assert_eq!(accepted["job"]["lifecycle"]["status"], "dispatched");
+        crate::server::writers::spawn(move || {
             service.reports.shutdown();
             let live = service.jobs.lock();
             let entry = live.as_ref().unwrap().0.entries().next().unwrap();
@@ -315,3 +196,7 @@ mod tests {
         .unwrap()
     }
 }
+
+#[cfg(test)]
+#[path = "control/races.rs"]
+mod races;

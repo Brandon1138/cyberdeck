@@ -283,3 +283,31 @@ fn command_failure(cause: CommandFailure) -> String {
         .join(" ");
     format!(": {}", jsjson::utf16_slice(&detail, 0, Some(2000)))
 }
+
+#[tokio::test]
+async fn remote_timeout_preserves_partial_streams_and_clips_detail() {
+    use super::commands::{CommandRequest, CommandRunner, HostCommandRunner};
+    let handle = tokio::runtime::Handle::current();
+    let failure = tokio::task::spawn_blocking(move || {
+        HostCommandRunner(handle).run(CommandRequest {
+            executable: "/bin/sh",
+            args: &["-c", "printf 'fallback'; printf '  provider\\n  diagnostic  %02050d' 0 >&2; exec /bin/sleep 5"],
+            cwd: "/",
+            env: Some(&Default::default()),
+            timeout_ms: 250,
+            max_buffer: 4096,
+        }).unwrap_err()
+    }).await.unwrap();
+    assert_eq!(failure.stdout, "fallback");
+    assert!(failure.stderr.starts_with("  provider\n  diagnostic"));
+    let detail = command_failure(failure.clone());
+    assert!(detail.starts_with(": provider diagnostic 0"));
+    assert_eq!(detail.len(), 2002);
+    assert_eq!(
+        command_failure(CommandFailure {
+            stderr: String::new(),
+            ..failure
+        }),
+        ": fallback"
+    );
+}

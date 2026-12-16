@@ -1,12 +1,29 @@
 //! Internal admission and adapter boundary. Phase 3 owns submit/delegate/cancel RPCs.
 use super::*;
 
+pub(crate) struct Dispatch {
+    pub id: String,
+    adapter: Arc<dyn Adapter>,
+    request: Value,
+}
+impl Dispatch {
+    pub fn begin(&self) -> Handshake {
+        self.adapter.begin(&self.request)
+    }
+    pub fn writes_state(&self) -> bool {
+        self.request["request"]["provider"] == "codex"
+    }
+}
+
 impl JobControlPlane {
+    pub(crate) fn defer_dispatch(&mut self) {
+        self.deferred = true;
+    }
     pub(crate) fn has_adapters(&self) -> bool {
         !self.adapters.is_empty()
     }
     pub fn register_adapter(&mut self, provider: &str, adapter: Box<dyn Adapter>) {
-        self.adapters.insert(provider.into(), adapter);
+        self.adapters.insert(provider.into(), adapter.into());
     }
     pub fn submit(&mut self, input: &Value) -> Result<Value> {
         self.create(schema::params("job.submit", input).map_err(invalid)?, false)
@@ -111,6 +128,21 @@ impl JobControlPlane {
         Ok(json!({"job":self.jobs[&id]["record"],"deduplicated":false}))
     }
     pub fn pump(&mut self) -> Result<()> {
+        // Standalone store users supply synchronous adapters. Writable RPCs
+        // drive the same reservation and publication steps asynchronously.
+        if !self.deferred {
+            while let Some(dispatch) = self.reserve()? {
+                let outcome = dispatch.adapter.dispatch(&dispatch.request);
+                self.finish_dispatch(&dispatch.id, outcome)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve(&mut self) -> Result<Option<Dispatch>> {
+        if self.dispatching.is_some() {
+            return Ok(None);
+        }
         while let Some(reservation) = self.scheduler.admit_next() {
             let id = string(&reservation, "jobId")?;
             let Some(entry) = self
@@ -122,31 +154,61 @@ impl JobControlPlane {
                 continue;
             };
             let provider = string(&reservation, "provider")?;
+            let Some(adapter) = self.adapters.get(provider).cloned() else {
+                self.reject(id, format!("No adapter registered for provider {provider}"))?;
+                continue;
+            };
             let record = &entry["record"];
-            let dispatched = self
-                .adapters
-                .get(provider)
-                .ok_or_else(|| format!("No adapter registered for provider {provider}"))
-                .and_then(|adapter| {
-                    let request = json!({
-                        "schemaVersion":1, "jobId":id, "correlationId":record["correlationId"],
-                        "request":record["request"]
-                    });
-                    adapter.dispatch(&request)
-                });
-            if let Err(message) = dispatched {
-                self.settle(id,&json!({"outcome":"failed","error":{"code":"DISPATCH_REJECTED","message":message},"artifacts":[]}),None)?;
-            } else {
-                let mut next = entry.clone();
-                let now = self.sources.now();
-                next["record"]["lifecycle"] = json!({"status":"dispatched","dispatchedAt":now});
-                next["record"]["updatedAt"] = now.into();
-                self.persist(id, next)?;
-                self.emit("job.dispatched", json!({"jobId":id,"provider":provider}))?;
-            }
+            let request = json!({"schemaVersion":1, "jobId":id, "correlationId":record["correlationId"],
+                "request":record["request"]});
+            self.dispatching = Some(id.to_owned());
+            return Ok(Some(Dispatch {
+                id: id.into(),
+                adapter,
+                request,
+            }));
         }
-        Ok(())
+        Ok(None)
     }
+
+    fn reject(&mut self, id: &str, message: String) -> Result<()> {
+        self.settle(id,&json!({"outcome":"failed","error":{"code":"DISPATCH_REJECTED","message":message},"artifacts":[]}),None)
+    }
+
+    pub(crate) fn finish_dispatch(
+        &mut self,
+        id: &str,
+        outcome: std::result::Result<(), String>,
+    ) -> Result<()> {
+        if self.dispatching.as_deref() != Some(id) {
+            return Err(StoreError::Invalid("Unexpected job dispatch reservation"));
+        }
+        self.dispatching = None;
+        let cancel = std::mem::take(&mut self.cancel_on_accept);
+        let entry = &self.jobs[id];
+        let record = &entry["record"];
+        let provider = string(&record["request"], "provider")?.to_owned();
+        if record["lifecycle"]["status"] != "queued" {
+            // Cancellation won before the provider installed its handle.
+            if outcome.is_ok() && cancel {
+                let mut request =
+                    json!({"schemaVersion":1,"jobId":id,"correlationId":record["correlationId"]});
+                copy_fields(&mut request, &record["lifecycle"]["result"], &["reason"]);
+                self.adapters[&provider].cancel(&request)?;
+            }
+            return Ok(());
+        }
+        if let Err(message) = outcome {
+            return self.reject(id, message);
+        }
+        let mut next = entry.clone();
+        let now = self.sources.now();
+        next["record"]["lifecycle"] = json!({"status":"dispatched","dispatchedAt":now});
+        next["record"]["updatedAt"] = now.into();
+        self.persist(id, next)?;
+        self.emit("job.dispatched", json!({"jobId":id,"provider":provider}))
+    }
+
     pub fn cancel(&mut self, id: &str, reason: Option<&str>) -> Result<Value> {
         let entry = self
             .jobs
@@ -165,13 +227,19 @@ impl JobControlPlane {
             result["reason"] = reason.into()
         }
         let mut reply = json!({"accepted":true,"jobId":id});
-        if !matches!(status, "queued" | "interrupted")
+        let starting = self.dispatching.as_deref() == Some(id);
+        if (starting || !matches!(status, "queued" | "interrupted"))
             && let Some(adapter) = self.adapters.get(string(&record["request"], "provider")?)
         {
             let mut request =
                 json!({"schemaVersion":1,"jobId":id,"correlationId":record["correlationId"]});
             copy_fields(&mut request, &result, &["reason"]);
-            reply = schema::cancellation(&adapter.cancel(&request)?)?;
+            let provider = schema::cancellation(&adapter.cancel(&request)?)?;
+            if starting && provider["code"] == "JOB_NOT_FOUND" {
+                self.cancel_on_accept = true;
+            } else {
+                reply = provider;
+            }
         }
         if reply["accepted"] == true {
             self.settle(id, &result, None)?;

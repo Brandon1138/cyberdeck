@@ -8,6 +8,7 @@ use crate::{
     store::{jobs::Sources, lines::Version, transcript_lines::*},
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
@@ -74,7 +75,8 @@ impl ContainerNativeSource {
             _ => ContainerObservation::new(source, capture.is_some()),
         };
         if projection.version != Some(version) {
-            let end = scan(&file, projection.end, version.size, |offset, raw| {
+            scan(&file, projection.end, version.size, |offset, raw| {
+                projection.prefix.update(raw);
                 let line = String::from_utf8_lossy(&raw[..raw.len() - 1]);
                 projection.end = offset + raw.len() as u64;
                 projection.has_sink &= capture.is_some();
@@ -88,26 +90,32 @@ impl ContainerNativeSource {
                 after == version || after.size > version.size,
                 "ACTIVITY_SOURCE_TRUNCATED",
             )?;
-            projection.samples = samples(&file, end)?;
             projection.version = Some(version);
         }
         Ok(self.cache.insert(projection))
     }
 }
 
-fn samples(file: &File, end: u64) -> Result<Vec<u8>> {
-    let n = end.min(256) as usize;
-    let mut bytes = vec![0; 2 * n];
-    file.read_exact_at(&mut bytes[..n], 0)?;
-    file.read_exact_at(&mut bytes[n..], end - n as u64)?;
-    Ok(bytes)
+// A growing inode can also have arbitrary edits before the old EOF.
+// Verify exactly the LF-committed bytes before parsing or capturing the tail.
+fn prefix_matches(file: &File, end: u64, prefix: &Sha256) -> Result<bool> {
+    let mut hash = Sha256::new();
+    let mut chunk = vec![0; super::source::CHUNK];
+    let mut at = 0;
+    while at < end {
+        let n = (end - at).min(chunk.len() as u64) as usize;
+        file.read_exact_at(&mut chunk[..n], at)?;
+        hash.update(&chunk[..n]);
+        at += n as u64;
+    }
+    Ok(hash.finalize() == prefix.clone().finalize())
 }
 
 pub struct ContainerObservation {
     pub source: ResolvedSource,
     version: Option<Version>,
     has_sink: bool,
-    samples: Vec<u8>,
+    prefix: Sha256,
     start: u64,
     end: u64,
     started_at: Option<String>,
@@ -132,7 +140,7 @@ impl ContainerObservation {
             source,
             has_sink,
             version: None,
-            samples: vec![],
+            prefix: Sha256::new(),
             start: 0,
             end: 0,
             started_at: None,
@@ -160,7 +168,7 @@ impl ContainerObservation {
             || (old.dev == v.dev
                 && old.ino == v.ino
                 && v.size > old.size
-                && samples(file, self.end)? == self.samples))
+                && prefix_matches(file, self.end, &self.prefix)?))
     }
 
     fn interval(&self) -> Value {

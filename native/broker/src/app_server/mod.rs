@@ -181,11 +181,19 @@ impl AppServerJobDispatchAdapter {
             ));
         }
         let id = request["jobId"].as_str().expect("validated job id");
-        if !self.inner.registry.lock().seen.insert(id.into()) {
-            return Err(Error::plain(format!("Job {id} was already dispatched")));
+        let (cancel, receiver) = watch::channel(None);
+        {
+            let mut registry = self.inner.registry.lock();
+            if !registry.seen.insert(id.into()) {
+                return Err(Error::plain(format!("Job {id} was already dispatched")));
+            }
+            // Even lease acquisition and process creation can race a cancel.
+            registry.running.insert(id.into(), cancel);
         }
         let (tx, rx) = oneshot::channel();
-        self.runtime.spawn(self.inner.clone().run(request, tx));
+        let supervisor = self.inner.clone().run(request, tx, receiver);
+        self.runtime
+            .spawn(crate::server::writers::track(supervisor));
         rx.await
             .map_err(|_| Error::plain("App Server transport closed"))?
     }
@@ -211,9 +219,19 @@ impl AppServerJobDispatchAdapter {
     }
 }
 
-// Dispatch runs on the control plane's blocking worker. Reports must never
-// synchronously re-enter the locked plane.
 impl jobs::Adapter for AppServerJobDispatchAdapter {
+    fn begin(&self, request: &Value) -> jobs::Handshake {
+        let adapter = self.clone();
+        let input = request.clone();
+        Box::pin(async move {
+            adapter
+                .dispatch(&input)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+    }
+    // Compatibility for the standalone synchronous store API only.
     fn dispatch(&self, request: &Value) -> std::result::Result<(), String> {
         self.runtime
             .block_on(self.dispatch(request))

@@ -4,7 +4,7 @@ use super::*;
 use crate::store::{self, JsonlOffsetReader};
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
+#[cfg_attr(not(test), derive(Default))]
 pub(super) struct Resident {
     catalog: Mutex<Option<(Instant, Value)>>,
     preferences: Mutex<(JsonlOffsetReader, Policy)>,
@@ -194,4 +194,27 @@ fn resident_policy_matches_typescript() {
             .message,
         "codex:test does not support high effort"
     );
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_CATALOG: std::cell::Cell<Option<Value>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl Control {
+    pub(crate) fn fixture_catalog(output: &str) {
+        let models = crate::providers::models::parse_codex_model_catalog(output);
+        NEXT_CATALOG.set(Some(json!({"models":models})));
+    }
+}
+
+#[cfg(test)]
+impl Default for Resident {
+    fn default() -> Self {
+        Self {
+            catalog: Mutex::new(NEXT_CATALOG.take().map(|listing| (Instant::now(), listing))),
+            preferences: Default::default(),
+        }
+    }
 }

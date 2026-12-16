@@ -421,3 +421,34 @@ fn trusted_host_reads_share_existing_turn_and_telemetry_projection() {
         )
     );
 }
+
+#[test]
+fn growing_transcript_revalidates_interior_identity_before_continuity() {
+    use std::os::unix::fs::FileExt;
+    let mut f = Fixture::new(CLAUDE);
+    let pad = bytes(&json!({"pad":"x".repeat(400)})) + "\n";
+    let identity = bytes(&json!({"sessionId":f.session["id"]})) + "\n";
+    f.append(&pad);
+    f.append(&identity);
+    f.append(&pad);
+    let mut calls = Vec::new();
+    let mut sink = |_: &str, _: &str, message: Value| {
+        calls.push(message);
+        Ok(())
+    };
+    f.source.refresh(&f.session, Some(&mut sink)).unwrap();
+    let offset = pad.len() + identity.find(text(&f.session["id"])).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&f.path)
+        .unwrap()
+        .write_all_at(INSTRUCTION.as_bytes(), offset as u64)
+        .unwrap();
+    f.step(0);
+    let warm = f.source.refresh(&f.session, Some(&mut sink)).err();
+    let mut cold = ContainerNativeSource::new(f.tmp.path().join("containers"));
+    let err = cold.refresh(&f.session, Some(&mut sink)).err().unwrap();
+    assert_eq!(err.code(), "NATIVE_BINDING_CONFLICT");
+    assert_eq!(warm.as_ref().map(StoreError::code), Some(err.code()));
+    assert!(calls.is_empty(), "rejected tail reached continuity");
+}

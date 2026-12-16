@@ -1,0 +1,39 @@
+{
+  "missing": {
+    "status": "missing",
+    "reason": "NATIVE_SOURCE_MISSING",
+    "allowed": true,
+    "data": [
+      {
+        "nativeSourceStatus": "missing",
+        "nativeSourceReason": "NATIVE_SOURCE_MISSING"
+      }
+    ]
+  },
+  "afterBound": {
+    "status": "missing",
+    "reason": "NATIVE_SOURCE_MISSING",
+    "allowed": true,
+    "data": [
+      {
+        "claudeTranscriptStatus": "bound",
+        "nativeSourceStatus": "missing",
+        "nativeSourceReason": "NATIVE_SOURCE_MISSING"
+      }
+    ]
+  },
+  "foreign": {
+    "status": "conflict",
+    "reason": "foreign-cwd",
+    "allowed": false,
+    "data": []
+  },
+  "duplicate": {
+    "status": "conflict",
+    "reason": "attribution-conflict",
+    "allowed": false,
+    "data": []
+  },
+  "policy": "---\nname: fixture\n---extra: value\n---\nRULE\n",
+  "prompt": "CAVEMAN MODE ACTIVE — Cyberdeck worker output policy.\n\nRULE\n\nWORKER TASK\ntask"
+}
