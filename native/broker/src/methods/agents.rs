@@ -1,5 +1,13 @@
 //! Agent method routing. Parsing and projection run off the socket reactor.
+pub(crate) mod catalog;
+mod descriptor;
+pub(crate) mod launch;
+pub(crate) mod live;
+mod modal;
 pub(super) mod params;
+pub(crate) mod policy;
+mod validator;
+mod workspace;
 
 use crate::methods::RequestParams;
 use crate::projection::{agents::Agents, context::ReadContext};
@@ -97,3 +105,6 @@ mod tests;
 
 #[cfg(test)]
 mod parity;
+
+#[cfg(test)]
+mod runtime_tests;

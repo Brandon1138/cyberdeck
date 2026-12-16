@@ -9,7 +9,7 @@ use crate::store::{
     orchestrator_grants::{launch_grant, peer_grant_capabilities, peer_orchestrator_key},
 };
 
-enum Admission {
+pub(super) enum Admission {
     Granted(Value),
     Refused(Value),
 }
@@ -63,7 +63,11 @@ impl<R: Runtime> Orchestrators<R> {
         }))
     }
 
-    fn admission(&self, store: &mut OrchestratorStore, p: &Value) -> Result<Admission, RpcError> {
+    pub(super) fn admission(
+        &self,
+        store: &mut OrchestratorStore,
+        p: &Value,
+    ) -> Result<Admission, RpcError> {
         let actor = text(&p["actorSessionId"]);
         let denied = |code: &str, reason: String| {
             Ok(Admission::Refused(
@@ -280,6 +284,9 @@ impl<R: Runtime> Orchestrators<R> {
                 "",
                 jsjson::pretty(&[issue]).map_err(internal)?,
             ));
+        }
+        if let Some(result) = self.runtime.launch_peer(p, depth, instruction) {
+            return result;
         }
         validate_selection(p)?;
         let session = self.runtime.prepare(p)?;

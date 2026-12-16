@@ -165,7 +165,8 @@ impl MethodRegistry {
             let runtime = strigoi::Control::live(core, shared);
             strigoi::register_with(&mut registry, ctx.clone(), runtime);
             let nvim = registry.nvim();
-            control::register_runtime(&mut registry, ctx, nvim);
+            control::register_runtime(&mut registry, ctx.clone(), nvim);
+            crate::methods::agents::live::register(&mut registry, ctx.clone());
             // Replaces agent.worker.events with the ACK-capable handler.
             leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
             let config = match config {

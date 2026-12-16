@@ -113,6 +113,10 @@ impl ControlMethods {
                 .block_on(open)
         }
         .map_err(std::io::Error::other)?;
+        // rt-agents: bind attempt renewal (agent.lease.control renew) to this coordinator.
+        if let Some(feed) = registry.feed.clone() {
+            crate::methods::leases::workers::bind_execution(&feed, &runtime);
+        }
         for provider in ["claude", "codex", "cursor", "antigravity"] {
             let host = core
                 .registry()

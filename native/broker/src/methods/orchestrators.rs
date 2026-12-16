@@ -1,9 +1,11 @@
 //! Fleet grant controls and the separate agent peer-creation policy.
 mod directory;
+pub(crate) mod manager;
 mod observers;
 mod params;
 mod peer;
 mod replay;
+mod stop;
 
 use super::RequestParams;
 use crate::{
@@ -71,7 +73,10 @@ async fn dispatch(
 
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>, sessions: Arc<Sessions>) {
     let model = Arc::new(Orchestrators::from_shared(registry.reads(ctx), sessions));
-    for name in METHODS {
+    for name in METHODS
+        .into_iter()
+        .filter(|name| *name != "agent.orchestrator.create")
+    {
         let model = model.clone();
         registry.register(name, move |_, params| dispatch(model.clone(), name, params));
     }
@@ -95,6 +100,15 @@ pub trait LaunchInstructions: Send + Sync {
 /// process only after activation has been durably recorded.
 pub trait Runtime: Send + Sync {
     fn session(&self, id: &str) -> Result<Option<Arc<Value>>, RpcError>;
+
+    fn launch_peer(
+        &self,
+        _p: &Value,
+        _depth: u64,
+        _instruction: Option<&str>,
+    ) -> Option<Result<(Value, Value), RpcError>> {
+        None
+    }
 
     // Optional additional fence for injected runtime adapters.
     fn resident_frozen(&self, _actor: &str, _incarnation: u64, _generation: u64) -> bool {

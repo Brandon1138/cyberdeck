@@ -47,14 +47,30 @@ pub trait SessionStarter: Send + Sync {
         prompt: String,
         activate: &Activation<'_>,
     ) -> Result<bool>;
-    /// RT-SEAM(rt-agents): recover exactly the sealed outstanding worker inventory
+    /// Recover exactly the sealed outstanding worker inventory
     /// under the current controller, using the broker's existing credential custodian.
     fn recover_workers(
         &self,
+        control: &Control,
         who: &Value,
         workers: &[Value],
         validate: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<Value>>;
+    ) -> Result<Vec<Value>> {
+        let current = || {
+            validate()?;
+            if !control.runtime.owns(text(&who["sessionId"])) {
+                return Err(internal("STRIGOI_STALE_RECOVERY"));
+            }
+            Ok(())
+        };
+        crate::methods::leases::workers::recovery::recover(
+            control.shared.clone(),
+            self,
+            who,
+            workers,
+            &current,
+        )
+    }
     /// Deliver registry boundary changes, pending launch and turn evidence,
     /// including updates without a visible screen change, after releasing locks.
     fn subscribe(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) -> Box<dyn FnOnce() + Send>;
@@ -406,19 +422,7 @@ impl SessionStarter for Live {
         activation::submit(self, who, id, prompt, activate)
     }
 
-    fn recover_workers(
-        &self,
-        _: &Value,
-        workers: &[Value],
-        validate: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<Value>> {
-        validate()?;
-        if workers.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(code("STRIGOI_WORKER_RECOVERY_UNAVAILABLE"))
-        }
-    }
+    // recover_workers: the trait default (rt-agents) recovers the sealed inventory.
 
     fn subscribe(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) -> Box<dyn FnOnce() + Send> {
         // SessionUpdateBus snapshots listeners under its lock, then releases

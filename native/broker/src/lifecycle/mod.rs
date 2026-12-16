@@ -7,7 +7,7 @@ mod url;
 
 use crate::{
     BrokerError,
-    methods::activity,
+    methods::{activity, leases::workers::watch},
     paths::AppPaths,
     projection::context::ReadContext,
     server::{BrokerServer, MethodRegistry, ShutdownReason},
@@ -109,7 +109,7 @@ impl Startup {
         let rpc = |e: crate::protocol::RpcError| std::io::Error::other(e.message);
         crate::methods::leases::run_startup_migration_on(recovered.clone(), &retained)
             .map_err(rpc)?;
-        crate::methods::leases::lifecycle::observe_recovered(recovered).map_err(rpc)?;
+        crate::methods::leases::lifecycle::observe_recovered(recovered.clone()).map_err(rpc)?;
         // The registry feed shares the inbox, transcripts, authority, relevance
         // and resident admission barrier with all writers.
         // p2-notify (main.ts:367-375): recover launch receipts, start the feed
@@ -121,7 +121,9 @@ impl Startup {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 feed.start(handle).map_err(rpc)?;
             }
-            // RT-SEAM(rt-agents): start WorkerBudgetEnforcer here once live usage and worker control exist.
+            if let Some(core) = methods.sessions() {
+                watch::start(recovered, core, &feed).map_err(rpc)?;
+            }
             feed.recover_pending_instructions().map_err(rpc)?;
         }
         runtime(RuntimeStep::AttachBindings);
@@ -153,22 +155,25 @@ impl Startup {
         )
     }
     pub fn shutdown(&self, reason: ShutdownReason) -> Result<(), BrokerError> {
-        let feed = self
-            .methods
-            .feed
-            .as_ref()
-            .map(|feed| feed.shutdown(reason.as_str()));
+        // Budget watcher closes before the feed stops (rt-agents ordering).
+        let feed = self.methods.feed.as_ref().map(|feed| {
+            watch::close(feed);
+            feed.shutdown(reason.as_str())
+        });
         let execution = self.methods.execution();
         if let Some(exec) = &execution {
             futures::executor::block_on(exec.executions.close_admission());
         }
         let stopped = self.methods.sessions().map(|core| core.shutdown_blocking());
+        // Session-update liveness flushes after stopAll emitted its exits.
+        let flushed = self.methods.feed.as_ref().map(|feed| watch::flush(feed));
         if let Some(exec) = execution {
             futures::executor::block_on(exec.close());
         }
         feed.transpose()
             .map_err(|e| std::io::Error::other(e.message))?;
         stopped.transpose()?;
+        flushed.transpose()?;
         shutdown(&self.paths, self.lock.is_some(), reason, offline)
     }
 
@@ -187,10 +192,13 @@ impl Startup {
         let drain = async |reason: &'static str| -> Result<(), BrokerError> {
             // Complete every cleanup step even if a prior journal operation fails.
             let stopped = if let Some(feed) = feed.clone() {
-                crate::server::writers::spawn(move || feed.shutdown(reason))
-                    .await
-                    .map_err(std::io::Error::other)
-                    .and_then(|result| result.map_err(|e| std::io::Error::other(e.message)))
+                crate::server::writers::spawn(move || {
+                    watch::close(&feed);
+                    feed.shutdown(reason)
+                })
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|result| result.map_err(|e| std::io::Error::other(e.message)))
             } else {
                 Ok(())
             };
@@ -202,11 +210,20 @@ impl Startup {
             } else {
                 Ok(())
             };
+            let flushed = if let Some(feed) = feed.clone() {
+                crate::server::writers::spawn(move || watch::flush(&feed))
+                    .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|result| result)
+            } else {
+                Ok(())
+            };
             if let Some(exec) = &execution {
                 exec.close().await;
             }
             stopped?;
             settled?;
+            flushed?;
             Ok(())
         };
         let mut server = match bind(&paths.broker_socket_path, methods).await {
@@ -311,9 +328,7 @@ fn shutdown(
     if !writable {
         return Ok(());
     }
-    // RT-SEAM(rt-agents): close worker control and budget subscriptions before stopAll.
     runtime(RuntimeStep::StopSessions);
-    // RT-SEAM(rt-agents): flush session-update liveness here once stopAll emits exits.
     runtime(RuntimeStep::FlushTelemetry);
     journal(
         paths,

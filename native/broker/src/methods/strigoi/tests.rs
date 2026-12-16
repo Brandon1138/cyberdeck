@@ -165,6 +165,7 @@ impl SessionStarter for Registry {
     }
     fn recover_workers(
         &self,
+        _: &Control,
         _: &Value,
         rows: &[Value],
         validate: &dyn Fn() -> Result<()>,
