@@ -416,3 +416,52 @@ async fn socket_configured_runtime_reconciles_then_drains() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn container_start_returns_plain_and_coded_error_pairs() {
+    let oracle = parse(include_str!(
+        "../../../../tests/oracles/fix-core/expected.json"
+    ))
+    .unwrap();
+    for configured in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, docker, mut backend) = setup(dir.path(), false);
+        backend.profile.network = "none".into();
+        let store = ExecutionStore::open(dir.path().into(), Default::default(), None)
+            .await
+            .unwrap();
+        let host = Arc::new(HostExecutor::new(docker.clone()));
+        let mut assembly =
+            SessionRuntimeAssembly::host(LiveRegistry::new(Arc::new(Effects), 1024, 60));
+        let backend = Arc::new(backend) as Arc<dyn WorkerExecutionPort>;
+        let executor = Arc::new(ExecutionCoordinator::new(
+            store,
+            host,
+            configured.then_some(backend),
+            None,
+            json!({}),
+            60000,
+        ));
+        executor.reachable.store(true, Ordering::Release);
+        assembly.executions = Some(executor);
+        let mut guest = json!({"id":ID,"provider":"codex","executor":CONTAINER,"generation":1,"cwd":"/source","sandbox":"read-only","kind":"worker"});
+        let adapter = ContainerProviderAdapter {
+            host: Arc::new(Provider("codex")),
+            root: dir.path().into(),
+            container_isolation: false,
+            runner: Arc::new(Git::default()),
+        };
+        let plan = adapter.build_draft(&mut guest, None, false).unwrap();
+        let e = assembly
+            .spawn_prepared_launch(&adapter, &mut guest, plan, &())
+            .await
+            .err()
+            .unwrap();
+        let case = if configured { "network" } else { "unavailable" };
+        assert_eq!(
+            json!({"code":e.code,"message":e.message}),
+            oracle["errors"][case]
+        );
+        assert!(!docker.created.load(Ordering::Acquire));
+    }
+}

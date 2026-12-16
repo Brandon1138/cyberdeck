@@ -4,7 +4,9 @@ use nix::sys::signal::Signal;
 struct ResumeGuard(LiveSession);
 impl Drop for ResumeGuard {
     fn drop(&mut self) {
-        self.0.lock().resuming = false;
+        let mut r = self.0.lock();
+        r.outgoing = false;
+        r.resuming = false;
     }
 }
 fn active(message: &str) -> Error {
@@ -53,12 +55,20 @@ impl SessionCore {
     pub async fn stop_tree(&self, id: &str) -> Result<Value> {
         let tree = self.tree(id)?;
         self.stop(id, false).await?;
-        futures::future::try_join_all(
-            tree.iter()
-                .skip(1)
-                .map(|child| self.stop(text(&child["id"]), false)),
-        )
-        .await?;
+        // A rejected Promise.all leaves sibling stops running. Dropping
+        // the JoinHandles detaches them, including a stop parked at its put.
+        let mut pending = tree
+            .iter()
+            .skip(1)
+            .map(|child| {
+                let core = self.owner();
+                let id = text(&child["id"]).to_owned();
+                tokio::spawn(async move { core.stop(&id, false).await })
+            })
+            .collect::<futures::stream::FuturesUnordered<_>>();
+        while let Some(done) = futures::StreamExt::next(&mut pending).await {
+            done.map_err(|e| internal(e.to_string()))??;
+        }
         self.tree_progress(id)
     }
     async fn before_stop(&self, id: &str) -> Result<()> {
@@ -316,7 +326,7 @@ impl SessionCore {
             r.stall_since = tokio::time::Instant::now();
         }
         self.registry().adopt(id, handle.clone())?;
-        self.registry().finish_initialization(id, false)?;
+        self.begin_turns(&session, false);
         self.registry().update(id);
         self.registry()
             .event(
@@ -335,7 +345,6 @@ impl SessionCore {
             )
             .await?;
         self.registry().persist(&session).await?;
-        self.begin_turns(&session, false);
         self.registry()
             .bus
             .notify(SessionUpdate::DeliveryBoundary(id.into()));

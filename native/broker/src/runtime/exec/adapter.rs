@@ -218,16 +218,34 @@ impl ProviderSessionAdapter for ContainerProviderAdapter {
     fn id(&self) -> &str {
         self.host.id()
     }
+    fn build_draft(
+        &self,
+        record: &mut Value,
+        prompt: Option<&str>,
+        resume: bool,
+    ) -> Result<LaunchPlan> {
+        if record["executor"] != CONTAINER {
+            // Host preparation mutates the launch draft (e.g. codexActorMarker).
+            return self.host.build_draft(record, prompt, resume);
+        }
+        let mode = if resume {
+            Launch::Resume
+        } else {
+            Launch::Start(prompt)
+        };
+        self.guest_plan(record, mode).map_err(launch_error)
+    }
     fn build_launch_spec(&self, r: &Value, prompt: Option<&str>) -> Result<LaunchPlan> {
         if r["executor"] == CONTAINER {
             self.guest_plan(r, Launch::Start(prompt))
+                .map_err(launch_error)
         } else {
             self.host.build_launch_spec(r, prompt)
         }
     }
     fn build_resume_spec(&self, r: &Value) -> Result<LaunchPlan> {
         if r["executor"] == CONTAINER {
-            self.guest_plan(r, Launch::Resume)
+            self.guest_plan(r, Launch::Resume).map_err(launch_error)
         } else {
             self.host.build_resume_spec(r)
         }

@@ -4,36 +4,9 @@ use crate::{
     runtime::registry::Adapter,
 };
 pub(super) fn selection(request: &mut Value, policy: &Value) -> Result<()> {
-    let orchestrator = request["kind"] == "orchestrator";
-    if orchestrator && request["executor"] == "orbstack-container" {
-        return Err(Error::new(
-            "ORCHESTRATOR_EXECUTOR_UNSUPPORTED",
-            "ORCHESTRATOR_EXECUTOR_UNSUPPORTED",
-        ));
-    }
-    let executor = request["executor"].as_str().unwrap_or_else(|| {
-        if orchestrator {
-            "host"
-        } else {
-            policy["defaultExecutor"].as_str().unwrap_or("host")
-        }
-    });
-    let profile = if executor == "host" {
-        policy["hostProfile"].as_str().unwrap_or("host-compatible")
-    } else {
-        policy["containerProfile"].as_str().unwrap_or("ordinary")
-    };
-    if request
-        .get("executionProfile")
-        .is_some_and(|p| p != profile)
-    {
-        return Err(Error::new(
-            "EXECUTION_PROFILE_REFUSED",
-            "EXECUTION_PROFILE_REFUSED",
-        ));
-    }
-    request["executor"] = executor.into();
-    request["executionProfile"] = profile.into();
+    let selection = crate::runtime::exec::resolve_worker_execution(request, policy)?;
+    request["executor"] = selection["executor"].clone();
+    request["executionProfile"] = selection["profile"].clone();
     let provider = text(&request["provider"]);
     let n = request["imageAttachments"].as_array().map_or(0, Vec::len);
     if n > 0 && !images::provider_attaches_images_at_launch(provider) {

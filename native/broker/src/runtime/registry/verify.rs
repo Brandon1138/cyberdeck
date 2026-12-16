@@ -235,6 +235,7 @@ impl LiveRegistry {
         let s = self.session(id)?;
         let mut r = s.lock();
         r.gate.observed_working = false;
+        r.suppress_turns = false;
         r.readiness.finish_initialization(prompt_in_flight);
         r.refresh();
         r.stall_since = Instant::now();

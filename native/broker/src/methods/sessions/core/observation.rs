@@ -10,6 +10,8 @@ pub(super) struct Sources {
 }
 #[derive(Default)]
 struct Source {
+    #[cfg(test)]
+    scanned: u64,
     host: Option<Host>,
     container: Option<ContainerNativeSource>,
 }
@@ -24,7 +26,8 @@ struct Host {
     checked: Option<Stamp>,
     path: PathBuf,
     file: (u64, u64),
-    binding: [Option<Stamp>; 2],
+    directory: Option<(u64, u64)>,
+    binding: Option<Stamp>,
 }
 pub(super) struct Sample {
     pub observation: WorkerTurnObservation,
@@ -89,13 +92,17 @@ impl SessionCore {
         let dir = self
             .root()
             .join(format!("threads/{provider}-conversations"));
-        let binding = [stamp(&dir), stamp(&dir.join(format!("{id}.json")))];
+        let directory = stamp(&dir).map(|s| (s.0, s.1));
+        let file = dir.join(format!("{id}.json"));
+        let binding = stamp(&file);
         // Re-resolve on binding edits or file replacement. For an append the
         // offset reader validates new frames against the original identity.
         if source.host.as_ref().is_none_or(|h| {
-            h.binding != binding || stamp(&h.path).map(|s| (s.0, s.1)) != Some(h.file)
+            h.directory != directory
+                || h.binding != binding
+                || stamp(&h.path).map(|s| (s.0, s.1)) != Some(h.file)
         }) {
-            source.host = None;
+            let previous = source.host.take();
             let root = self.provider_root(provider);
             let sources = store::NativeSources::new(self.root(), &root, &root)?;
             let initial = self
@@ -105,8 +112,7 @@ impl SessionCore {
                 .lock()
                 .initial_instruction(id)?;
             let resolved = sources.resolve(input, initial.as_ref())?;
-            if provider == "codex" && binding[1].is_none() {
-                let file = dir.join(format!("{id}.json"));
+            if provider == "codex" && binding.is_none() {
                 let mut row = json!({"sessionId":id,"nativeSessionId":resolved.native_session_id,
                     "transcriptPath":resolved.path,"cwd":resolved.cwd});
                 if let Some(identity) = initial.as_ref() {
@@ -126,25 +132,41 @@ impl SessionCore {
                     store::files::write_atomic_private_file(&file, jsjson::stringify(&row)? + "\n")
                 })?;
             }
-            let binding = [stamp(&dir), stamp(&dir.join(format!("{id}.json")))];
+            let current = stamp(&file);
+            if (binding.is_some() || provider != "codex") && binding != current {
+                return Err(StoreError::Invalid("NATIVE_BINDING_CONFLICT"));
+            }
             let path = resolved.path.clone();
             let meta = std::fs::metadata(&path)?;
-            source.host = Some(Host {
-                path,
-                file: (meta.dev(), meta.ino()),
-                binding,
-                reader: BoundObservation::new(resolved),
-                continuity: Default::default(),
-                checked: None,
-            });
+            let identity = (meta.dev(), meta.ino());
+            let mut host = previous
+                .filter(|h| h.file == identity && h.reader.matches(&resolved))
+                .unwrap_or_else(|| Host {
+                    path,
+                    file: identity,
+                    directory: None,
+                    binding: None,
+                    reader: BoundObservation::new(resolved),
+                    continuity: Default::default(),
+                    checked: None,
+                });
+            host.directory = directory;
+            host.binding = current;
+            source.host = Some(host);
         }
         let host = source.host.as_mut().expect("resolved");
         let before = stamp(&host.path);
+        #[cfg(test)]
+        let start = host.reader.reader.offset();
         let batch = host.reader.refresh(
             &mut self.sessions.shared.transcript.lock(),
             input["turnNumber"].as_u64().unwrap_or(1),
             at,
         )?;
+        #[cfg(test)]
+        {
+            source.scanned += host.reader.reader.offset().saturating_sub(start);
+        }
         // The transcript lock must be released before consulting evidence
         // ownership. Only attributed, complete lines can extend continuity.
         if host.checked != before {
@@ -358,5 +380,74 @@ impl SessionCore {
                 )
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn unrelated_bindings_do_not_replay_codex_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let registry = super::super::tests::registry(root);
+        let core = registry.sessions().unwrap();
+        let dir = root.join("threads/codex-conversations");
+        let sessions = core.provider_root("codex");
+        assert!(sessions.starts_with(root));
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let fixture = |name: &str| {
+            let native = Uuid::new_v4().to_string();
+            let path = sessions.join(format!("{name}.jsonl"));
+            let body=jsjson::stringify(&json!({"type":"session_meta","payload":{"id":native,"cwd":root,"originator":"codex-tui","timestamp":now()}})).unwrap()+"\n" + &"{}\n".repeat(512);
+            fs::write(&path, &body).unwrap();
+            (native, path, body.len() as u64)
+        };
+        let mut readers = vec![];
+        for n in 0..3 {
+            let id = Uuid::new_v4().to_string();
+            let (native, path, bytes) = fixture(&n.to_string());
+            let file = dir.join(format!("{id}.json"));
+            let binding = jsjson::stringify(
+                &json!({"sessionId":id,"nativeSessionId":native,"cwd":root,"transcriptPath":path}),
+            )
+            .unwrap();
+            fs::write(&file, &binding).unwrap();
+            let input = json!({"sessionId":id,"provider":"codex","cwd":root,"turnNumber":1});
+            let mut source = Source::default();
+            core.observe_host(&mut source, &input, &now()).unwrap();
+            assert_eq!(source.scanned, bytes);
+            readers.push((input, source, file, binding));
+        }
+        let refresh = |source: &mut Source, input: &Value| {
+            source.scanned = 0;
+            core.observe_host(source, input, &now())
+                .unwrap()
+                .observation
+                .native_session_id
+                .unwrap()
+        };
+        for (input, source, _, _) in &mut readers {
+            refresh(source, input);
+        }
+        fs::write(dir.join(format!("{}.json", Uuid::new_v4())), "{}").unwrap();
+        for (input, source, _, _) in &mut readers {
+            refresh(source, input);
+            assert_eq!(source.scanned, 0);
+        }
+        let (input, source, file, binding) = &mut readers[0];
+        let temp = root.join("replace");
+        fs::write(&temp, binding).unwrap();
+        fs::rename(&temp, &*file).unwrap();
+        refresh(source, input);
+        assert_eq!(source.scanned, 0);
+        let (native, path, bytes) = fixture("replacement");
+        fs::write(&temp,jsjson::stringify(&json!({"sessionId":input["sessionId"],"nativeSessionId":native,"cwd":root,"transcriptPath":path})).unwrap()).unwrap();
+        fs::rename(&temp, &*file).unwrap();
+        assert_eq!(refresh(source, input), native);
+        assert_eq!(source.scanned, bytes);
     }
 }

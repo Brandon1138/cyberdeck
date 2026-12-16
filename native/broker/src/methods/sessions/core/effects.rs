@@ -62,6 +62,11 @@ impl SessionEffects for Effects {
             core.cancel_scout(r.id())
         }
     }
+    fn freeze_screen_turns(&self, r: &mut RuntimeSession) {
+        if let Some(core) = self.0.upgrade() {
+            core.freeze_turns(r)
+        }
+    }
     fn discard_screen_turns(&self, r: &mut RuntimeSession) {
         if let Some(core) = self.0.upgrade() {
             core.discard(r)
@@ -130,38 +135,41 @@ impl TurnObservationPort for Effects {
     }
 }
 impl SessionCore {
+    /// Background updates can be superseded. A rendered input requires
+    /// proof that the serialized catalog writer actually accepted its generation.
+    pub(super) fn persist_current(&self, record: &Value) -> Result<bool> {
+        let id = text(&record["id"]);
+        let mut catalog = self.writers.catalog.lock();
+        // Re-snapshot under the same serialization lock as operator
+        // edits. Do not resurrect a removed or replaced generation.
+        let current = match self.registry().session(id) {
+            Ok(session) => {
+                let r = session.lock();
+                if r.record["generation"] != record["generation"]
+                    || r.inputs.cancelled
+                    || r.deleting
+                {
+                    return Ok(false);
+                }
+                r.record.clone()
+            }
+            // Admission persists a recovery anchor before spawn. The
+            // TS catalog only publishes the session once it owns a
+            // handle. A failed launch cannot leave a phantom member.
+            Err(_) if record["executionState"] == "starting" => {
+                catalog.put(record).map_err(store_err)?;
+                return Ok(true);
+            }
+            Err(_) => return Ok(false),
+        };
+        catalog.put(&current).map_err(store_err)?;
+        self.sessions.shared.committed_record(id, Some(&current));
+        self.sessions.session_updated();
+        Ok(true)
+    }
     pub(super) fn effect(&self, effect: Effect) -> Result<()> {
         match effect {
-            Effect::Persist(record) => {
-                let id = text(&record["id"]);
-                let mut catalog = self.writers.catalog.lock();
-                // Re-snapshot under the same serialization lock as operator
-                // edits. Do not resurrect a removed or replaced generation.
-                let current = match self.registry().session(id) {
-                    Ok(session) => {
-                        let r = session.lock();
-                        if r.record["generation"] != record["generation"]
-                            || r.inputs.cancelled
-                            || r.deleting
-                        {
-                            return Ok(());
-                        }
-                        r.record.clone()
-                    }
-                    // Admission persists a recovery anchor before spawn. The
-                    // TS catalog only publishes the session once it owns a
-                    // handle. A failed launch cannot leave a phantom member.
-                    Err(_) if record["executionState"] == "starting" => {
-                        catalog.put(&record).map_err(store_err)?;
-                        return Ok(());
-                    }
-                    Err(_) => return Ok(()),
-                };
-                catalog.put(&current).map_err(store_err)?;
-                self.sessions.shared.committed_record(id, Some(&current));
-                self.sessions.session_updated();
-                Ok(())
-            }
+            Effect::Persist(record) => self.persist_current(&record).map(drop),
             Effect::Event(event) => {
                 let _serial = self.events.lock();
                 store::Journal::new(self.root())

@@ -3,6 +3,7 @@ mod admission;
 mod attention;
 mod capture;
 mod delivery;
+pub(crate) use delivery::Render;
 mod inbox;
 mod instructions;
 mod legacy;
@@ -121,6 +122,9 @@ pub trait Runtime: Send + Sync {
     }
     fn turns_before_input(&self, _id: &str) -> u64 {
         0
+    }
+    fn token_count(&self, _id: &str) -> Option<u64> {
+        None
     }
     fn live_result(&self, _id: &str) -> Option<String> {
         None

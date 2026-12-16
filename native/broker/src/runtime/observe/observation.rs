@@ -117,6 +117,13 @@ pub struct BoundObservation {
     pub reader: NativeTranscriptReader,
 }
 impl BoundObservation {
+    pub(crate) fn matches(&self, source: &BoundSource) -> bool {
+        self.source.path == source.path
+            && self.source.provider == source.provider
+            && self.source.session_id == source.session_id
+            && self.source.native_session_id == source.native_session_id
+            && self.source.cwd == source.cwd
+    }
     pub fn new(source: BoundSource) -> Self {
         Self {
             reader: NativeTranscriptReader::new(source.clone()),

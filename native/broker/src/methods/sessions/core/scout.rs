@@ -28,6 +28,7 @@ pub(super) struct Supervisor {
     stream: Mutex<stream::Stream>,
     trace_failure: Mutex<Option<String>>,
     card: Mutex<Option<card::Card>>,
+    completed: Mutex<Option<(u64, String)>>,
     accepted: AtomicBool,
     cutoff: AtomicBool,
 }
@@ -368,6 +369,7 @@ impl SessionCore {
             r.record["latestPreview"] = jsjson::utf16_slice(&card.finding, 0, Some(600)).into();
             r.record["latestPreviewKind"] = "assistant".into();
             r.record["attentionState"] = "done".into();
+            *s.completed.lock() = Some((epoch, now()));
             update(&mut r);
         }
         self.registry()
@@ -381,7 +383,37 @@ impl SessionCore {
             "tracePath":scout["tracePath"],"verdict":card.verdict,"basis":card.basis}),
             )
             .await;
+        // The TS supervisor waits for this best-effort put before publishing
+        // the process exit. Waits can already read the verified live receipt.
+        let _ = self.registry().persist(session).await;
         Ok(true)
+    }
+    pub(super) fn live_scout_result(&self, id: &str, turn: u64, limit: usize) -> Option<Value> {
+        if turn != 1 {
+            return None;
+        }
+        let session = self.registry().session(id).ok()?;
+        let mut r = session.lock();
+        if !r.headless()
+            || r.handle.is_none()
+            || r.completed_turns == 0
+            || r.record["scout"]["terminalState"] != "complete"
+            || r.record["scout"]["canary"]["status"] != "verified"
+        {
+            return None;
+        }
+        let supervisor = self.scouts.lock().get(id)?.clone();
+        let (epoch, at) = supervisor.completed.lock().clone()?;
+        if !r.is_current(epoch) {
+            return None;
+        }
+        let truth = self.truth(&mut r);
+        let card = supervisor.card.lock();
+        let mut out = Feed::result_fields(&r.record, truth, &card.as_ref()?.body, limit);
+        out["provenance"] = "terminal-replay".into();
+        out["status"] = "completed".into();
+        out["completedAt"] = at.into();
+        Some(out)
     }
     pub fn scout_decision_card(&self, id: &str) -> Result<Option<Value>> {
         let row = self.get(id)?;

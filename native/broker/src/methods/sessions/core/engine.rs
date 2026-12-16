@@ -31,6 +31,23 @@ struct State {
     tokens: Option<u64>,
     dirty: bool,
 }
+impl State {
+    fn update_stall(&mut self, r: &mut RuntimeSession) {
+        let tokens = r.replay.token_count();
+        let progress = if self.version.is_none() {
+            r.replay.version()
+        } else if r.provider() == "codex" {
+            self.progress.observe(r.replay.input_frame_text())
+        } else {
+            0
+        };
+        if self.tokens != tokens || self.progress_revision != progress {
+            r.stall_since = Instant::now();
+            self.tokens = tokens;
+            self.progress_revision = progress;
+        }
+    }
+}
 impl SessionCore {
     fn engine(&self, id: &str) -> Arc<Engine> {
         self.turns.lock().entry(id.into()).or_default().clone()
@@ -76,16 +93,25 @@ impl SessionCore {
         let id = session.lock().id().to_owned();
         let engine = self.engine(&id);
         let _owned = engine.serial.lock().await;
+        let mut first = true;
         loop {
-            let before = session.lock().completed_turns;
-            let readable = self.advance(stage, &engine, session.clone(), epoch).await?;
+            let before = {
+                let r = session.lock();
+                (r.completed_turns, r.reservation_floor)
+            };
+            let readable = self
+                .advance(stage, &engine, session.clone(), epoch, first)
+                .await?;
+            first = false;
             let r = session.lock();
             if !readable
-                || r.completed_turns == before
+                || (r.completed_turns, r.reservation_floor) == before
                 || !engine.state.lock().screens.ready()
-                || !matches!(stage, Stage::Reconcile | Stage::Terminal(_))
+                || !matches!(stage, Stage::Reconcile | Stage::Terminal(_) | Stage::Drain)
             {
-                return Ok(readable);
+                return Ok(readable
+                    && (stage != Stage::Drain
+                        || r.completed_turns >= r.reservation_floor.max(r.gate.captured)));
             }
         }
     }
@@ -96,21 +122,23 @@ impl SessionCore {
         engine: &Engine,
         session: LiveSession,
         epoch: u64,
+        first: bool,
     ) -> Result<bool> {
         let id = session.lock().id().to_owned();
+        let drain = stage == Stage::Drain;
         let terminal = matches!(stage, Stage::Terminal(_));
         let restore = {
             let r = session.lock();
             if !r.is_current(epoch) || r.gate.commit_poisoned.is_some() {
                 return Ok(false);
             }
-            if r.headless() {
+            if r.headless() || r.suppress_turns {
                 return Ok(true);
             }
             if stage == Stage::Capture {
                 return Ok(r.gate.deferred <= r.completed_turns);
             }
-            stage == Stage::Restore || r.restore_required || stage == Stage::Drain
+            stage == Stage::Restore || r.restore_required || drain && first
         };
         if restore {
             let ledger = self
@@ -152,14 +180,22 @@ impl SessionCore {
             if stage == Stage::Restore {
                 return Ok(true);
             }
-            if stage == Stage::Drain {
-                let r = session.lock();
-                return Ok(r.reservation_floor.max(r.gate.captured) <= r.completed_turns);
+            if drain {
+                let mut r = session.lock();
+                let mut state = engine.state.lock();
+                let through = r.completed_turns;
+                state.screens.settled(&mut r, through, 0);
+                if r.reservation_floor.max(r.gate.captured) <= through {
+                    return Ok(true);
+                }
+                if !state.screens.ready() {
+                    return Ok(false);
+                }
             }
         }
         let (mut input, revision, screen) = {
             let mut r = session.lock();
-            if r.resuming || !r.is_current(epoch) || (!r.active() && !terminal) {
+            if !r.is_current(epoch) || !drain && (r.outgoing || !r.active() && !terminal) {
                 return Ok(false);
             }
             let mut state = engine.state.lock();
@@ -202,12 +238,11 @@ impl SessionCore {
             let request = input.clone();
             let core = self.owner();
             let Ok(mut sample) = blocking(move || core.sample(&request)).await else {
-                // A failed observation is never permission to scrape. Release
-                // the attempt and let a later native read prove readiness.
+                // A failed observation is never permission to scrape or release
+                // the exact ordinal. A later drain can retry the same evidence.
                 let mut r = session.lock();
                 if r.is_current(epoch) {
                     r.gate.native_refused = true;
-                    engine.state.lock().screens.empty_read(&mut r, screen);
                 }
                 return Ok(false);
             };
@@ -230,7 +265,7 @@ impl SessionCore {
             }
             tokio::time::sleep(Duration::from_millis(50 << (attempt - 1))).await;
             let r = session.lock();
-            if !r.is_current(epoch) || r.stop_requested || r.resuming {
+            if !r.is_current(epoch) || r.stop_requested || r.outgoing && !drain {
                 return Ok(false);
             }
         };
@@ -241,13 +276,19 @@ impl SessionCore {
                 return Ok(false);
             }
             let mut s = engine.state.lock();
-            if r.stop_requested || r.resuming || !screen {
+            if r.stop_requested || r.outgoing && !drain || !screen || !s.screens.ready() {
                 obs.turns.retain(|t| t.transport == "provider-native");
             }
-            if s.version != obs.activity_version {
+            // A missing native sample reveals no progress. Keep the last
+            // transcript version so repaints cannot restart a stalled clock.
+            if obs.activity_version.is_some() && s.version != obs.activity_version {
                 s.version = obs.activity_version.clone();
+                // Switch baselines immediately. The next cosmetic redraw is
+                // not progress just because a transcript became available.
+                s.update_stall(&mut r);
                 r.stall_since = Instant::now();
             }
+            let candidate = !obs.turns.is_empty();
             s.native.filter(&mut obs, &r.inputs.rendered);
             let before = (
                 r.native_activity,
@@ -263,7 +304,10 @@ impl SessionCore {
             }
             let readable = !r.gate.native_refused;
             if obs.turns.is_empty() {
-                s.screens.empty_read(&mut r, screen);
+                if screen && candidate && s.screens.ready() {
+                    s.screens.reject_duplicate(&mut r);
+                }
+                let accounted = !screen || candidate || r.reservation_floor <= r.completed_turns;
                 let retry = r.delivery_held && r.delivery_hold().is_none()
                     || before
                         != (
@@ -276,7 +320,7 @@ impl SessionCore {
                 if retry {
                     self.registry().update(&id);
                 }
-                return Ok(readable);
+                return Ok(readable && accounted);
             }
             let through = r.completed_turns + obs.turns.len() as u64;
             r.gate.commit_poisoned = Some(false);
@@ -335,16 +379,25 @@ impl SessionCore {
             }
             r.gate.commit_poisoned = None;
             let mut s = engine.state.lock();
-            if r.stop_requested || r.resuming {
+            let head = s.screens.settled(&mut r, high, revision);
+            if drain {
+                return Ok(true);
+            }
+            if r.stop_requested || r.outgoing {
                 return Ok(false);
             }
-            let head = s.screens.settled(&mut r, high, revision);
-            r.native_turn_settled = native > 0 && current && head;
-            if head && (current || native == 0) {
+            let owns_revision = head && (current || native == 0);
+            if owns_revision {
+                r.latest_result = rows.last().map(|t| text(&t["text"]).to_owned());
+            }
+            // One sample can contain a completion followed by the next
+            // turn's start, even with no intervening terminal repaint.
+            if owns_revision && r.native_activity != Some(Working) {
+                r.gate.observed_working = false;
+                r.native_turn_settled = native > 0;
                 s.settled = native > 0;
                 s.input = false;
-                r.latest_result = rows.last().map(|t| text(&t["text"]).to_owned());
-                if r.activity != NeedsInput && r.native_activity != Some(Working) {
+                if r.activity != NeedsInput {
                     r.activity = AwaitingInput;
                 }
                 Some(r.revision)

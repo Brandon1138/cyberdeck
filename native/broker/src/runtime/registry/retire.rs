@@ -22,9 +22,13 @@ impl LiveRegistry {
             r.completed_turns = turn;
             if canonical {
                 r.canonical_turns += 1;
-                r.native_turn_settled = true;
             }
-            r.gate.observed_working = false;
+            // The batch owner checks the frozen frame revision before publishing
+            // activity. A durable receipt alone says nothing about newer work.
+            if r.gate.commit_poisoned != Some(false) {
+                r.native_turn_settled = canonical;
+                r.gate.observed_working = false;
+            }
             let state = if cancelled { "cancelled" } else { "completed" };
             if r.inputs
                 .rendered
@@ -69,8 +73,9 @@ impl LiveRegistry {
                 return Err(retirement_error("INSTRUCTION_TARGET_RETIREMENT_FAILED"));
             }
             let targets = r.inputs.pending(r.completed_turns);
-            r.inputs.retiring = !targets.is_empty();
-            if targets.is_empty() {
+            let gap = r.reservation_floor.max(r.gate.captured) > r.completed_turns;
+            r.inputs.retiring = !targets.is_empty() || gap;
+            if !r.inputs.retiring {
                 return Ok(());
             }
             (r.id().to_owned(), targets)
@@ -124,7 +129,9 @@ impl LiveRegistry {
                 return Ok(());
             }
             r.inputs.retiring = false;
-            if result.is_err() {
+            // Missing source evidence is retryable under the outgoing epoch.
+            // A failed cancellation write remains an indeterminate hard fence.
+            if result.is_err() && r.reservation_floor <= r.completed_turns {
                 r.inputs.failed = true
             }
             r.boundary()

@@ -50,6 +50,7 @@ pub trait SessionEffects: Send + Sync {
     fn human_input(&self, _runtime: &mut RuntimeSession, _data: &Bytes) {}
     fn rendered(&self, _runtime: &mut RuntimeSession, _at: &str) {}
     fn release_budget(&self, _runtime: &mut RuntimeSession) {}
+    fn freeze_screen_turns(&self, _runtime: &mut RuntimeSession) {}
     fn discard_screen_turns(&self, _runtime: &mut RuntimeSession) {}
     fn finish_finalization(&self, _runtime: &mut RuntimeSession) {}
     /// Recompute from the current screen. Never accept a descriptor supplied by an RPC.
@@ -67,7 +68,11 @@ pub struct RuntimeSession {
     pub stop_requested_at: Option<String>,
     pub outcome_preserved: bool,
     pub terminal_finalizing: bool,
+    /// Serialize lifecycle requests for the full resume, including publication.
     pub resuming: bool,
+    /// Only the outgoing epoch is fenced against semantic output.
+    pub(crate) outgoing: bool,
+    pub(crate) suppress_turns: bool,
     pub deleting: bool,
     pub exit_tail: Arc<Serial<()>>,
     pub readiness: WorkerInputReadiness,
@@ -117,6 +122,8 @@ impl RuntimeSession {
             outcome_preserved: false,
             terminal_finalizing: false,
             resuming: false,
+            outgoing: false,
+            suppress_turns: false,
             deleting: false,
             exit_tail: Default::default(),
             readiness: WorkerInputReadiness::default(),
@@ -209,7 +216,7 @@ impl RuntimeSession {
         gate.captured = gate.captured.max(self.completed_turns);
         gate.retiring = self.inputs.retiring;
         gate.retirement_failed = self.inputs.failed;
-        gate.starting = self.readiness.pending();
+        gate.starting = self.suppress_turns || self.readiness.pending();
         gate.hold()
     }
     pub fn refresh(&mut self) {

@@ -51,6 +51,22 @@ const CONTAINER: &str = "orbstack-container";
 fn err(code: &'static str) -> RegistryError {
     RegistryError::new(code, code)
 }
+// Keep the low-level diagnostic on backend APIs. Plain TS errors have
+// no public code at the adapter and execution service boundary.
+fn launch_error(mut e: RegistryError) -> RegistryError {
+    if e.code.starts_with("CONTAINER_")
+        || e.code.starts_with("WORKER_NETWORK_")
+        || e.code.starts_with("WORKER_EGRESS_")
+        || e.code.starts_with("WORKSPACE_")
+        || matches!(
+            e.code,
+            "NATIVE_BINDING_CONFLICT" | "EXECUTION_ALREADY_RUNNING" | "EXECUTOR_MISMATCH"
+        )
+    {
+        e.code = "INTERNAL_ERROR";
+    }
+    e
+}
 fn store_err(e: StoreError) -> RegistryError {
     RegistryError::new(e.code(), e.to_string())
 }

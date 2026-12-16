@@ -57,8 +57,10 @@ impl Screens {
         {
             self.overflow = true;
         } else {
+            let number = self.next(r);
+            r.reservation_floor = r.reservation_floor.max(number);
             self.queue.push_back(Frozen {
-                number: self.next(r),
+                number,
                 revision: r.revision,
                 text,
             });
@@ -85,10 +87,14 @@ impl Screens {
         }
         self.armed.is_none().then_some((r.revision, None))
     }
-    pub(super) fn empty_read(&mut self, r: &mut RuntimeSession, screen: bool) {
-        if screen && self.queue.len() == 1 {
-            self.queue.pop_front();
+    pub(super) fn reject_duplicate(&mut self, r: &mut RuntimeSession) {
+        // Only positive, already-accounted evidence can release a reservation.
+        // An unavailable or empty read must retain the exact original payload.
+        self.queue.pop_front();
+        for screen in &mut self.queue {
+            screen.number -= 1;
         }
+        r.reservation_floor = (self.next(r) - 1).max(r.gate.captured);
         self.sync_hold(r);
     }
     pub(super) fn settled(&mut self, r: &mut RuntimeSession, high: u64, revision: u64) -> bool {
@@ -132,7 +138,7 @@ impl Screens {
                 };
                 let mut r = session.lock();
                 let mut s = e.state.lock();
-                if r.is_current(epoch) && r.active() && !r.stop_requested && !r.resuming {
+                if r.is_current(epoch) && r.active() && !r.stop_requested && !r.outgoing {
                     if s.screens.armed.is_some_and(|(at, _)| at > Instant::now()) {
                         continue;
                     }
@@ -147,6 +153,11 @@ impl Screens {
 }
 
 impl SessionCore {
+    pub(in crate::methods::sessions::core) fn freeze_turns(&self, r: &mut RuntimeSession) {
+        if let Some(e) = self.turns.lock().get(r.id()).cloned() {
+            e.state.lock().screens.freeze(r);
+        }
+    }
     pub(in crate::methods::sessions::core) fn discard(&self, r: &mut RuntimeSession) {
         let e = self.engine(r.id());
         {
@@ -155,6 +166,7 @@ impl SessionCore {
             s.screens.queue.clear();
         }
         r.gate.deferred = r.gate.captured;
+        r.reservation_floor = r.completed_turns.max(r.gate.captured);
         e.changed.notify_one();
     }
     pub(in crate::methods::sessions::core) fn prompt(&self, r: &mut RuntimeSession, at: &str) {
@@ -169,7 +181,7 @@ impl SessionCore {
         r.stall_since = Instant::now();
     }
     pub(in crate::methods::sessions::core) fn output(&self, r: &mut RuntimeSession) {
-        if r.resuming {
+        if r.outgoing || r.suppress_turns {
             return;
         }
         let engine = self.engine(r.id());
@@ -187,18 +199,7 @@ impl SessionCore {
             s.dirty = true;
             engine.changed.notify_one();
         }
-        let tokens = r.replay.token_count();
-        if s.tokens != tokens {
-            r.stall_since = Instant::now();
-            s.tokens = tokens;
-        }
-        if r.provider() == "codex" {
-            let progress = s.progress.observe(r.replay.input_frame_text());
-            if s.progress_revision != progress {
-                r.stall_since = Instant::now();
-                s.progress_revision = progress;
-            }
-        }
+        s.update_stall(r);
         let attention = match r.activity {
             Working => {
                 s.screens.armed = None;
@@ -276,7 +277,7 @@ impl SessionCore {
                 };
                 {
                     let r = session.lock();
-                    if !r.active() || !r.is_current(epoch) || r.resuming || r.stop_requested {
+                    if !r.active() || !r.is_current(epoch) || r.outgoing || r.stop_requested {
                         break;
                     }
                 }

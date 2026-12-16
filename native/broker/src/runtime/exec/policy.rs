@@ -25,7 +25,13 @@ pub fn resolve_worker_execution(input: &Value, policy: &Value) -> Result<Value> 
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(err("INVALID_REQUEST"));
+        let pattern = "/^[a-z][a-z0-9-]{0,63}$/";
+        let issue = json!({"origin":"string","code":"invalid_format","format":"regex","pattern":pattern,
+            "path":["profile"],"message":format!("Invalid string: must match pattern {pattern}")});
+        return Err(RegistryError::new(
+            "INVALID_REQUEST",
+            jsjson::pretty(&[issue]).map_err(|_| err("INVALID_JSON"))?,
+        ));
     }
     Ok(json!({"executor":executor,"profile":profile}))
 }

@@ -23,6 +23,8 @@ impl LiveRegistry {
         let session = self.session(id)?;
         let mut r = session.lock();
         r.settled()?;
+        self.effects.freeze_screen_turns(&mut r);
+        r.outgoing = true;
         r.cancel_timers();
         r.revision += 1;
         Ok(r.handle.take())
@@ -56,6 +58,7 @@ impl LiveRegistry {
             r.outcome_preserved = false;
         }
         r.epoch += 1;
+        r.outgoing = false;
         r.revision += 1;
         r.admitting = false;
         r.contended = false;
@@ -152,7 +155,10 @@ impl LiveRegistry {
                 } else if r.record["executionState"] != "errored" {
                     let starting = r.readiness.starting;
                     r.refresh();
-                    if !starting && r.activity == ProviderTerminalActivity::Working {
+                    if !r.suppress_turns
+                        && !starting
+                        && r.activity == ProviderTerminalActivity::Working
+                    {
                         r.native_turn_settled = false;
                         r.gate.observed_working = true;
                         if !r.composer.occupied {
@@ -222,7 +228,9 @@ impl LiveRegistry {
             r.terminal_finalizing = true;
             r.cancel_timers();
             self.effects.release_budget(&mut r);
-            if !settle {
+            if settle {
+                self.effects.freeze_screen_turns(&mut r);
+            } else {
                 self.effects.discard_screen_turns(&mut r);
             }
             (

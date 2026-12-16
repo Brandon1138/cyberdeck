@@ -24,10 +24,10 @@ impl Feed {
             .collect()
     }
     pub(super) fn result(&self, model: &Agents, id: &str, turn: u64, limit: usize) -> MethodResult {
-        let r = model.feed_session(id)?;
         if let Some(snapshot) = self.runtime.wait_snapshot(id, turn, limit) {
             return Ok(snapshot);
         }
+        let r = model.feed_session(id)?;
         let truth = self.observed_truth(r)?;
         let ledger = self.ledger(id)?;
         let turns = rows(&ledger["turns"]);
@@ -97,28 +97,8 @@ impl Feed {
                 latest.map_or_else(|| preview(text(&r["latestPreview"])), str::to_owned)
             })
         };
-        let mut out = json!({"sessionId":id});
-        extend(
-            &mut out,
-            r,
-            &[
-                "name",
-                "provider",
-                "model",
-                "effort",
-                "profile",
-                "effectiveState",
-            ],
-        );
-        extend(
-            &mut out,
-            &r["scout"],
-            &["reportPath", "reportState", "terminalState"],
-        );
-        out["completedTurns"] = json!(done);
-        out["text"] = json!(bounded(&body, limit));
         let status = status.to_owned();
-        out["truth"] = truth;
+        let mut out = Self::result_fields(r, truth, &body, limit);
         if receipt.is_some() || recovered {
             let provenance = match receipt.map(|t| text(&t["data"]["transport"])) {
                 Some("provider-native") => "provider-transcript",
@@ -146,11 +126,36 @@ impl Feed {
         } else if status == "stalled" {
             out["stalledForSeconds"] = out["truth"]["stalledForSeconds"].clone();
             out["stallReason"] = json!("no-observed-progress-while-turn-in-flight");
-            if let Some(tokens) = out["truth"].get("tokenCount") {
-                out["tokenCount"] = tokens.clone();
+            if let Some(tokens) = self.runtime.token_count(id) {
+                out["tokenCount"] = tokens.into();
             }
         }
         Ok(out)
+    }
+
+    pub(crate) fn result_fields(r: &Value, truth: Value, body: &str, limit: usize) -> Value {
+        let mut out = json!({"sessionId":r["id"]});
+        extend(
+            &mut out,
+            r,
+            &[
+                "name",
+                "provider",
+                "model",
+                "effort",
+                "profile",
+                "effectiveState",
+            ],
+        );
+        extend(
+            &mut out,
+            &r["scout"],
+            &["reportPath", "reportState", "terminalState"],
+        );
+        out["completedTurns"] = truth["completedTurns"].clone();
+        out["text"] = json!(bounded(body, limit));
+        out["truth"] = truth;
+        out
     }
 
     pub(crate) fn deliver(&self, result: &mut Value, turn: u64, first: &str) {
