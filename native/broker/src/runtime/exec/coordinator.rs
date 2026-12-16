@@ -118,7 +118,7 @@ impl ExecutionCoordinator {
                 return Err(err("EXECUTION_BINDING_CONFLICT"));
             }
             if let Some(b) = backend.as_ref() {
-                let state = b.inspect(p["ref"].clone()).await?;
+                let state = b.inspect(p["ref"].clone()).await.map_err(launch_error)?;
                 if matches!(text(&state["state"]), "running" | "unreachable") {
                     return Err(err("EXECUTION_NOT_QUIESCENT"));
                 }
@@ -150,7 +150,8 @@ impl ExecutionCoordinator {
                     launch,
                     signal: signal.clone(),
                 })
-                .await?;
+                .await
+                .map_err(launch_error)?;
             check(&signal)?;
             if [
                 "executionId",
@@ -170,8 +171,9 @@ impl ExecutionCoordinator {
             {
                 let context = ctx
                     .get(&prepared.reference)
-                    .await?
-                    .ok_or_else(|| err("CONTAINER_CONTEXT_MISMATCH"))?;
+                    .await
+                    .and_then(|ctx| ctx.ok_or_else(|| err("CONTAINER_CONTEXT_MISMATCH")))
+                    .map_err(launch_error)?;
                 contexts::apply_workspace(record, &context);
             }
             intent = phase(&intent, "ready");
@@ -181,7 +183,7 @@ impl ExecutionCoordinator {
             let runtime = activate
                 .run(record, || async {
                     check(&signal)?;
-                    b.start(prepared, replay).await
+                    b.start(prepared, replay).await.map_err(launch_error)
                 })
                 .await?;
             // Activation and its authority are out of scope before the running fsync.
@@ -255,6 +257,7 @@ impl ExecutionCoordinator {
                 m.shift_remove(&key);
             }
             let Some(b) = backend.upgrade() else { return };
+            b.runtime_exited(&r);
             let (store, r, id) = (store.clone(), r.clone(), key.clone());
             tokio::spawn(async move {
                 let _ticket = ticket;

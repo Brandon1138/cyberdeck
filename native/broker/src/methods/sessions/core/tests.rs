@@ -1,5 +1,6 @@
 mod evidence;
 mod live;
+mod timing;
 use super::*;
 use crate::{
     paths::AppPaths,
@@ -51,7 +52,7 @@ fn paths(root: &Path) -> AppPaths {
         broker_socket_path: root.join("unused"),
     }
 }
-fn registry(root: &Path) -> MethodRegistry {
+pub(super) fn registry(root: &Path) -> MethodRegistry {
     let registry = MethodRegistry::for_state_mode(&paths(root), Some(1), true).unwrap();
     registry.runtime().unwrap().register_adapter(Arc::new(Fake));
     registry

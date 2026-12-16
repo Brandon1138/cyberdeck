@@ -9,7 +9,7 @@ pub(super) fn valid(r: &RuntimeSession, epoch: u64, revision: u64) -> bool {
     r.is_current(epoch)
         && r.revision == revision
         && !r.stop_requested
-        && !r.resuming
+        && !r.outgoing
         && r.record["executionState"] == "active"
 }
 

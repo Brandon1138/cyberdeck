@@ -2,17 +2,26 @@
 //! gate, then re-enter through the original queue, checking both the route
 //! and the exact observed generation before a single composer write.
 use super::*;
-use crate::methods::notify::Runtime;
-
-struct Attempt {
-    instruction: String,
-    prepared: Option<(u64, u64, bool)>,
-}
+use crate::methods::notify::{Render, Runtime};
+use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct LiveFeed {
     pub(super) owner: OnceLock<Weak<SessionCore>>,
-    pending: Arc<Mutex<HashMap<String, Attempt>>>,
+    pending: Arc<Mutex<HashSet<String>>>,
+}
+
+// Coalesce only asynchronous preparation. Once the queue has fenced
+// the attempt, an acknowledgment can advance it to the next instruction
+// even while the preceding catalog put is still in progress.
+struct Preparing {
+    pending: Arc<Mutex<HashSet<String>>>,
+    target: String,
+}
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.target);
+    }
 }
 
 impl LiveFeed {
@@ -49,6 +58,13 @@ impl Runtime for LiveFeed {
     }
     fn turns_before_input(&self, id: &str) -> u64 {
         self.session(id).map_or(0, |s| s.lock().turns_before_input)
+    }
+    fn token_count(&self, id: &str) -> Option<u64> {
+        self.session(id)?.lock().replay.token_count()
+    }
+    fn wait_snapshot(&self, id: &str, turn: u64, limit: usize) -> Option<Value> {
+        let core = self.core()?;
+        core.live_scout_result(id, turn, limit)
     }
     fn live_result(&self, id: &str) -> Option<String> {
         let session = self.session(id)?;
@@ -93,64 +109,42 @@ impl Runtime for LiveFeed {
         if core.closing.load(Ordering::Acquire) || tokio::runtime::Handle::try_current().is_err() {
             return hold();
         }
-        {
-            let mut pending = self.pending.lock();
-            if let Some(a) = pending.get(&id) {
-                return if a.instruction == instruction && a.prepared.is_some() {
-                    None
-                } else {
-                    hold()
-                };
-            }
-            pending.insert(
-                id.clone(),
-                Attempt {
-                    instruction: instruction.clone(),
-                    prepared: None,
-                },
-            );
+        if !self.pending.lock().insert(id.clone()) {
+            return hold();
         }
-        let pending = self.pending.clone();
+        let mut preparing = Some(Preparing {
+            pending: self.pending.clone(),
+            target: id.clone(),
+        });
         tokio::spawn(async move {
             let _op = core.operations.read().await;
             if !core.closing.load(Ordering::Acquire) {
                 if let Ok(token) = Self::prepare(&core, &id).await {
-                    if let Some(a) = pending.lock().get_mut(&id) {
-                        a.prepared = Some(token)
-                    }
                     if let Some(feed) = core.feed().cloned() {
                         let target = id.clone();
-                        let _ = writers::spawn(move || feed.flush_instructions(&target)).await;
+                        let owner = core.clone();
+                        let _ = writers::spawn(move || {
+                            feed.flush_prepared(&target, &instruction, |record, source| {
+                                drop(preparing.take());
+                                owner
+                                    .render_feed(&target, record, source, token)
+                                    .map_err(|e| {
+                                        if e.code == "WAKE_HELD" {
+                                            RpcError::new(&e.message, &e.message)
+                                        } else {
+                                            rpc(e)
+                                        }
+                                    })
+                            })
+                        })
+                        .await;
                     }
                 } else if let Ok(session) = core.registry().session(&id) {
                     session.lock().delivery_held = true;
                 }
             }
-            let mut map = pending.lock();
-            if map.get(&id).is_some_and(|a| a.instruction == instruction) {
-                map.remove(&id);
-            }
         });
         hold()
-    }
-    fn submit(&self, record: &Value, source: &str) -> Option<MethodResult> {
-        let id = text(&record["targetSessionId"]);
-        let prepared = self
-            .pending
-            .lock()
-            .remove(id)
-            .filter(|a| a.instruction == record["id"])
-            .and_then(|a| a.prepared);
-        let (Some(core), Some(token)) = (self.core(), prepared) else {
-            return Some(Ok(json!(InstructionDelivery::held("observation-changed"))));
-        };
-        Some(core.render_feed(id, record, source, token).map_err(|e| {
-            if e.code == "WAKE_HELD" {
-                RpcError::new(&e.message, &e.message)
-            } else {
-                rpc(e)
-            }
-        }))
     }
 }
 
@@ -196,9 +190,11 @@ impl SessionCore {
         record: &Value,
         source: &str,
         (epoch, revision, permitted): (u64, u64, bool),
-    ) -> Result<Value> {
+    ) -> Result<Render> {
         if self.closing.load(Ordering::Acquire) {
-            return Ok(json!(InstructionDelivery::held("worker-terminal")));
+            return Ok(Render::Held(json!(InstructionDelivery::held(
+                "worker-terminal"
+            ))));
         }
         let source = match source {
             "broker" => "broker",
@@ -256,12 +252,25 @@ impl SessionCore {
         self.append(&transcript).map_err(store_err)?;
         if delivery.hold.is_none() {
             let core = self.owner();
-            let record = session.lock().record.clone();
-            let _persist = writers::spawn(move || core.effect(Effect::Persist(record)));
+            let id = id.to_owned();
+            return Ok(Render::Written(Box::new(move || {
+                let record = {
+                    let r = session.lock();
+                    if !r.is_current(epoch) || r.deleting {
+                        return Err(rpc(internal("Delivery generation changed after render")));
+                    }
+                    r.record.clone()
+                };
+                if !core.persist_current(&record).map_err(rpc)? {
+                    return Err(rpc(internal("Delivery generation was superseded")));
+                }
+                core.effect(Effect::Event(json!({"id":Uuid::new_v4().to_string(),"type":"session.input","sessionId":id,"occurredAt":now(),"data":event}))).map_err(rpc)?;
+                Ok(json!(delivery))
+            })));
         }
         if delivery.hold != Some("worker-terminal") {
             self.effect(Effect::Event(json!({"id":Uuid::new_v4().to_string(),"type":"session.input","sessionId":id,"occurredAt":now(),"data":event})))?;
         }
-        Ok(json!(delivery))
+        Ok(Render::Held(json!(delivery)))
     }
 }

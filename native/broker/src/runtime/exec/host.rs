@@ -1,5 +1,6 @@
 use super::*;
 struct Running {
+    generation: u64,
     handle: RuntimeHandle,
     _exit: Subscription,
 }
@@ -27,10 +28,21 @@ impl HostExecutor {
         self.running
             .lock()
             .get(text(&r["executionId"]))
+            .filter(|v| v.generation == r["generation"].as_u64().unwrap_or(1))
             .map(|v| v.handle.clone())
     }
 }
 impl WorkerExecutionPort for HostExecutor {
+    fn runtime_exited(&self, reference: &Value) {
+        let id = text(&reference["executionId"]);
+        let mut running = self.running.lock();
+        if running
+            .get(id)
+            .is_some_and(|p| p.generation == reference["generation"].as_u64().unwrap_or(1))
+        {
+            running.shift_remove(id);
+        }
+    }
     fn prepare(&self, input: ExecutionLaunchInput) -> Task<'_, PreparedExecution> {
         Box::pin(async move {
             if input.request["executor"] != "host" {
@@ -63,6 +75,7 @@ impl WorkerExecutionPort for HostExecutor {
             let handle = self.factory.create(&prepared.launch, replay).await?;
             let weak = Arc::downgrade(&self.running);
             let key = id.clone();
+            let generation = prepared.reference["generation"].as_u64().unwrap_or(1);
             let owner = Arc::downgrade(&handle);
             let mut running = self.running.lock();
             let (_, exit) = handle.subscribe(Arc::new(move |event| {
@@ -70,10 +83,9 @@ impl WorkerExecutionPort for HostExecutor {
                     && let Some(running) = weak.upgrade()
                 {
                     let mut map = running.lock();
-                    if map
-                        .get(&key)
-                        .is_some_and(|v| owner.ptr_eq(&Arc::downgrade(&v.handle)))
-                    {
+                    if map.get(&key).is_some_and(|v| {
+                        v.generation == generation && owner.ptr_eq(&Arc::downgrade(&v.handle))
+                    }) {
                         map.shift_remove(&key);
                     }
                 }
@@ -81,6 +93,7 @@ impl WorkerExecutionPort for HostExecutor {
             running.insert(
                 id,
                 Running {
+                    generation,
                     handle: handle.clone(),
                     _exit: exit,
                 },

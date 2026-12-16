@@ -399,6 +399,7 @@ impl SessionCore {
             }
         };
         drop(pending);
+        session.lock().suppress_turns = true;
         self.registry().adopt(id, handle.clone())?;
         let mut reason = "initialization-failed";
         let initialized = async {

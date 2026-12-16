@@ -5,6 +5,8 @@ mod socket;
 pub mod writers;
 
 use crate::BrokerError;
+#[cfg(test)]
+pub(crate) use router::SKIP_EXECUTION_INSTALL;
 pub use router::{Connection, Method, MethodRegistry};
 use socket::SocketPath;
 use std::io;

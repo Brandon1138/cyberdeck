@@ -58,6 +58,12 @@ where
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: build the writable composition without the production executor.
+    pub(crate) static SKIP_EXECUTION_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct MethodRegistry {
     reads: Option<Arc<Shared>>,
     pub(crate) session_core: Option<Arc<crate::methods::sessions::core::SessionCore>>,
@@ -173,7 +179,14 @@ impl MethodRegistry {
                 Some(config) => config,
                 None => crate::lifecycle::resolved_config(paths)?,
             };
-            plane.install_execution(&mut registry, config)?;
+            // Session-core timing tests install their own fake executor.
+            #[cfg(test)]
+            let skip = SKIP_EXECUTION_INSTALL.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let skip = false;
+            if !skip {
+                plane.install_execution(&mut registry, config)?;
+            }
         } else {
             crate::methods::agents::register_shadow(&mut registry, ctx);
         }

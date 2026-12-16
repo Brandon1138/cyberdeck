@@ -1,6 +1,21 @@
 //! Broker-owned queue writes. No provider, subprocess or PTY in this path.
 use super::{instructions::reached, *};
 
+// A live renderer can hand back the remainder of an already-fenced
+// attempt. Only the outer blocking worker runs it, outside all admission
+// scopes and binding authority. Never put the continuation in a queue.
+type Finish = Box<dyn FnOnce() -> MethodResult>;
+pub(crate) enum Render {
+    Held(Value),
+    Written(Finish),
+}
+struct Prepared<'a> {
+    target: &'a str,
+    instruction: &'a str,
+    render: &'a mut dyn FnMut(&Value, &str) -> Result<Render>,
+    finish: Option<Finish>,
+}
+
 fn eligible(r: &Value) -> bool {
     matches!(text(&r["status"]), "accepted" | "queued")
 }
@@ -56,6 +71,53 @@ impl Feed {
         if self.defer(id) {
             return Ok(vec![]);
         }
+        self.flush(id, None)
+    }
+
+    /// Re-enter with a stack-local preflight token. No competing or nested
+    /// flush can claim it. Always finish a write, even on a later queue error.
+    pub(crate) fn flush_prepared(
+        &self,
+        id: &str,
+        instruction: &str,
+        mut render: impl FnMut(&Value, &str) -> Result<Render>,
+    ) -> Result<Vec<Value>> {
+        let mut prepared = Prepared {
+            target: id,
+            instruction,
+            render: &mut render,
+            finish: None,
+        };
+        let mut rows = self.flush(id, Some(&mut prepared));
+        if let Some(finish) = prepared.finish {
+            // Every error here is after the terminal write. Even an
+            // otherwise retryable code must preserve the attempt fence.
+            let delivery = finish().map_err(|e| internal(e.message));
+            let settled = self.serialized(|| {
+                let mut row = self
+                    .instruction(instruction)?
+                    .ok_or_else(|| internal("Missing delivery attempt"))?;
+                if !eligible(&row) || instructions::target(&row) != id {
+                    // A concurrent provider acknowledgment or terminal transition wins.
+                    return Ok(row);
+                }
+                let attempted = row
+                    .get("deliveryAttemptAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                remove(&mut row, &["deliveryAttemptAt"]);
+                self.settle_delivery(row, attempted, delivery)
+            })?;
+            if let Ok(rows) = &mut rows
+                && let Some(row) = rows.iter_mut().find(|r| r["id"] == instruction)
+            {
+                *row = settled;
+            }
+        }
+        rows
+    }
+
+    fn flush(&self, id: &str, mut prepared: Option<&mut Prepared<'_>>) -> Result<Vec<Value>> {
         self.serialized(|| {
             let records = self.candidates(id)?;
             if records
@@ -75,7 +137,7 @@ impl Feed {
                         head["holdReason"].as_str().unwrap_or("composer-occupied")
                     };
                     if wake && hold == "human-controller" {
-                        results.push(self.try_deliver(r)?);
+                        results.push(self.try_deliver(r, prepared.as_deref_mut())?);
                     } else {
                         remove(&mut r, &["holdDetail"]);
                         extend(&mut r, head, &["holdDetail"]);
@@ -88,7 +150,7 @@ impl Feed {
                     }
                     continue;
                 }
-                let row = self.try_deliver(r)?;
+                let row = self.try_deliver(r, prepared.as_deref_mut())?;
                 let bypass = row.get("workflowRunId").is_some()
                     && row["holdReason"] == "STRIGOI_WORKFLOW_CONTINUATION_REQUIRED"
                     && row.get("renderedAt").is_none()
@@ -113,7 +175,7 @@ impl Feed {
         self.put(&r)
     }
 
-    pub(super) fn try_deliver(&self, mut r: Value) -> MethodResult {
+    fn try_deliver(&self, mut r: Value, mut prepared: Option<&mut Prepared<'_>>) -> MethodResult {
         if r["launch"] == true {
             let sources = self.sources();
             let worker = sources.model.feed_session(text(&r["targetSessionId"])).ok();
@@ -159,7 +221,11 @@ impl Feed {
             let id = text(&next["targetSessionId"]);
             let sources = self.sources();
             let worker = sources.model.feed_session(id);
-            if !self.runtime.recovered_session(id)
+            let live = prepared
+                .as_deref_mut()
+                .filter(|p| p.target == id && p.instruction == next["id"]);
+            if live.is_none()
+                && !self.runtime.recovered_session(id)
                 && let Some(held) = self.runtime.preflight(&next)
             {
                 return Ok(held);
@@ -181,8 +247,33 @@ impl Feed {
             if self.runtime.recovered_session(id) {
                 return self.recovered_delivery(&next, worker, source);
             }
-            self.submit_admitted(&mut r, &next, resident, source)
+            self.submit_admitted(&mut r, &next, resident, || {
+                let Some(live) = live else {
+                    return self.runtime.submit(&next, source);
+                };
+                Some((live.render)(&next, source).map(|render| match render {
+                    Render::Held(result) => result,
+                    Render::Written(finish) => {
+                        live.finish = Some(finish);
+                        Value::Null
+                    }
+                }))
+            })
         })();
+        if prepared.is_some_and(|p| p.instruction == r["id"] && p.finish.is_some()) {
+            return self
+                .instruction(text(&r["id"]))?
+                .ok_or_else(|| internal("Missing delivery attempt"));
+        }
+        self.settle_delivery(r, attempted, delivery)
+    }
+
+    fn settle_delivery(
+        &self,
+        mut r: Value,
+        attempted: Option<String>,
+        delivery: MethodResult,
+    ) -> MethodResult {
         let result = match delivery {
             Ok(d) => d,
             Err(e) => {
@@ -197,6 +288,8 @@ impl Feed {
                         ("queued", code)
                     }
                     _ => {
+                        // Residents already have a durable unknown submissionAttempt.
+                        // Only ordinary deliveries get a deliveryAttemptAt hold.
                         let Some(at) = attempted else { return Err(e) };
                         r["deliveryAttemptAt"] = json!(at);
                         r["holdDetail"] = json!(
@@ -275,7 +368,7 @@ impl Feed {
                 match sources.model.feed_session(&id) {
                     Ok(w) if matches!(text(&w["executionState"]), "starting" | "active") => {
                         if eligible(&row) {
-                            self.try_deliver(row)?;
+                            self.try_deliver(row, None)?;
                         }
                     }
                     Err(e) if e.code != "SESSION_NOT_FOUND" => return Err(e),

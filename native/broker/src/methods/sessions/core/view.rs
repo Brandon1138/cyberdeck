@@ -197,7 +197,7 @@ impl SessionCore {
         let mut r = session.lock();
         Ok(self.truth(&mut r))
     }
-    fn truth(&self, r: &mut RuntimeSession) -> Value {
+    pub(super) fn truth(&self, r: &mut RuntimeSession) -> Value {
         let record = &r.record;
         let pending = r.inputs.rendered.len();
         let completed = r.completed_turns;
@@ -257,7 +257,7 @@ impl SessionCore {
                     ("stalled",format!("Provider startup needs attention after {n}s: no recognized input surface{suffix}"))
                 }else{("starting","Waiting for a recognized provider input surface; automated instructions remain queued".into())}
             }
-            _ if activity==Working&&seconds>=window&&window>0=>{
+            _ if activity==Working&&r.gate.observed_working&&!r.native_turn_settled&&r.active()&&seconds>=window=>{
                 stalled=Some(seconds);
                 ("stalled",format!("No observed turn progress for {seconds}s; this does not prove a deadlock"))
             }

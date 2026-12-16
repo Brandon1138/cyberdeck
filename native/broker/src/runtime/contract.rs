@@ -227,6 +227,9 @@ pub struct CollectedExecution {
     pub complete: bool,
 }
 pub trait WorkerExecutionPort: Send + Sync {
+    /// Apply a host exit before inspecting it, even if a late subscriber won
+    /// the scheduling race. Guest transports still require backend inspection.
+    fn runtime_exited(&self, _reference: &Value) {}
     fn prepare(&self, input: ExecutionLaunchInput) -> Task<'_, PreparedExecution>;
     fn start(&self, prepared: PreparedExecution, replay_bytes: usize) -> Task<'_, RuntimeHandle>;
     fn inspect(&self, reference: Value) -> Task<'_, Value>;

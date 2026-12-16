@@ -10,6 +10,13 @@ type Capture = Shared<BoxFuture<'static, Result<String>>>;
 #[derive(Default)]
 pub(super) struct Captures(Mutex<HashMap<String, Capture>>);
 impl Captures {
+    #[cfg(test)]
+    pub(super) fn ready(&self, cwd: &str, hash: String) {
+        self.0.lock().insert(
+            cwd.into(),
+            futures::future::ready(Ok(hash)).boxed().shared(),
+        );
+    }
     pub async fn read(&self, cwd: &str) -> Result<String> {
         let capture = self
             .0
