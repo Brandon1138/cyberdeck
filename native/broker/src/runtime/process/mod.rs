@@ -242,12 +242,17 @@ pub async fn create_session_runtime(
     replay_bytes: usize,
 ) -> Result<RuntimeHandle> {
     let spec = spec.clone();
-    tokio::task::spawn_blocking(move || match spec.transport {
-        Transport::Pty => pty::spawn(&spec, replay_bytes),
-        Transport::Pipe => pipe::spawn(&spec, replay_bytes),
-    })
-    .await
-    .map_err(|e| RegistryError::new("RUNTIME_ERROR", e.to_string()))?
+    tokio::task::spawn_blocking(move || spawn_host(&spec, replay_bytes))
+        .await
+        .map_err(|e| RegistryError::new("RUNTIME_ERROR", e.to_string()))?
+}
+
+/// Only for a caller already on a blocking worker, under final launch authority.
+pub(crate) fn spawn_host(spec: &ProviderLaunchSpec, replay_bytes: usize) -> Result<RuntimeHandle> {
+    match spec.transport {
+        Transport::Pty => pty::spawn(spec, replay_bytes),
+        Transport::Pipe => pipe::spawn(spec, replay_bytes),
+    }
 }
 
 pub struct HostExecutor;

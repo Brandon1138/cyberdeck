@@ -64,7 +64,7 @@ pub struct BrokerExecutionRuntime {
     isolation: bool,
 }
 impl BrokerExecutionRuntime {
-    /// RT-SEAM(rt-session-core): open under the startup lock before admission.
+    /// Open under the startup lock before admission.
     /// Share executions with SessionRuntimeAssembly, adapter() with the registry,
     /// and install_health with its writable MethodRegistry.
     pub async fn open(o: RuntimeOptions) -> Result<Arc<Self>> {
@@ -197,6 +197,7 @@ impl BrokerExecutionRuntime {
     pub async fn close(&self) {
         self.closing.cancel();
         self.executions.close_admission().await;
+        self.executions.drain_exits().await;
         for task in self.work.lock().await.drain(..) {
             let _ = task.await;
         }

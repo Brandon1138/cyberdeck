@@ -270,8 +270,6 @@ impl<P: DispatchProvider> JobDispatchAdapter<P> {
             if let Some(usage) = result.usage {
                 report["usage"] = usage;
             }
-            // P2-MERGE(rt-jobs): subscribe once, before dispatch, and reconcile
-            // this report via the control plane. Never synthesize successful output.
             let mut envelope = json!({});
             envelope["report"] = report;
             match schema::params("job.report", &envelope) {

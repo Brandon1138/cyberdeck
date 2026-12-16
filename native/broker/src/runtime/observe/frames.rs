@@ -44,37 +44,11 @@ pub fn native_timestamp(v: &Value) -> Option<String> {
     Some(iso(jsjson::date_parse_ms(s)?))
 }
 
-const CLEAR: &str = "<command-name>/clear</command-name>";
+use crate::store::observation::CLEAR;
+pub use crate::store::observation::is_claude_clear_frame;
+
 pub fn is_claude_clear_line(line: &str) -> bool {
     line.contains(CLEAR) && jsjson::document(line).is_ok_and(|f| is_claude_clear_frame(&f))
-}
-
-// P2-MERGE(store): candidate shared frame predicate with native_transcript::clear.
-// Compare only as much as the marker, even if a tool pasted a large transcript.
-pub fn is_claude_clear_frame(frame: &Value) -> bool {
-    if frame["type"] != "user" || frame.get("toolUseResult").is_some() {
-        return false;
-    }
-    let body = &frame["message"]["content"];
-    if let Some(s) = body.as_str() {
-        return trim(s).starts_with(CLEAR);
-    }
-    let mut remaining = CLEAR;
-    for s in list(body).iter().filter_map(|b| b["text"].as_str()) {
-        let s = if remaining == CLEAR {
-            s.trim_start_matches(super::space)
-        } else {
-            s
-        };
-        if s.starts_with(remaining) {
-            return true;
-        }
-        let Some(rest) = remaining.strip_prefix(s) else {
-            return false;
-        };
-        remaining = rest;
-    }
-    false
 }
 
 // One extraction for continuity evidence (including injected instructions)

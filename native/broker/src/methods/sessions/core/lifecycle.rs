@@ -61,30 +61,27 @@ impl SessionCore {
         .await?;
         self.tree_progress(id)
     }
-    async fn before_stop(&self, id: &str) -> Result<()> {
-        let core = self.owner();
+    async fn resident_hook(&self, id: &str, resume: bool) -> Result<()> {
+        let control = self
+            .feed()
+            .and_then(|feed| feed.resident.get()?.upgrade())
+            .ok_or_else(|| internal("STRIGOI_LIFECYCLE_UNAVAILABLE"))?;
         let id = id.to_owned();
         blocking(move || {
-            let store = &core.writers.evidence;
-            let state = store
-                .isolate_corruption(|| store.read(), Value::Null)
-                .map_err(store_err)?;
-            if state["desired"] == "enabled"
-                && (state["activeBinding"]["sessionId"] == id
-                    || state["transition"]["successor"]["sessionId"] == id)
-            {
-                let control = core
-                    .feed()
-                    .and_then(|f| f.resident.get()?.upgrade())
-                    .ok_or_else(|| internal("STRIGOI_LIFECYCLE_UNAVAILABLE"))?;
-                control
-                    .execute(
-                        "strigoi.suspend",
-                        &json!({"mutationId":format!("stop:{}",Uuid::new_v4())}),
-                    )
-                    .map_err(|e| internal(e.message))?;
-            }
-            Ok(())
+            let result = if resume {
+                control.before_resume(&id)
+            } else {
+                control.before_stop(&id)
+            };
+            result.map_err(|e| {
+                let code = match e.code.as_str() {
+                    "STRIGOI_RESUME_REQUIRES_LIFECYCLE" => "STRIGOI_RESUME_REQUIRES_LIFECYCLE",
+                    "STRIGOI_STALE_INCARNATION" => "STRIGOI_STALE_INCARNATION",
+                    "STRIGOI_CORRUPT_STATE" => "STRIGOI_CORRUPT_STATE",
+                    _ => "INTERNAL_ERROR",
+                };
+                Error::new(code, e.message)
+            })
         })
         .await
     }
@@ -108,7 +105,7 @@ impl SessionCore {
             None
         };
         if !closing && !resident {
-            self.before_stop(id).await?
+            self.resident_hook(id, false).await?
         }
         if !force
             && self
@@ -198,15 +195,7 @@ impl SessionCore {
         }
         let session = self.registry().session(id)?;
         if session.lock().record["kind"] == "orchestrator" {
-            let core = self.owner();
-            let id = id.to_owned();
-            blocking(move||{
-                let binding=core.sessions.shared.bindings.lock().find_by_session_id(&id).map_err(store_err)?;
-                if binding.is_none_or(|b|b["kind"]=="resident")&&core.writers.evidence.pins().map_err(store_err)?.contains(&id){
-                    return Err(Error::new("STRIGOI_RESUME_REQUIRES_LIFECYCLE","STRIGOI_RESUME_REQUIRES_LIFECYCLE: use cyberdeck strigoi resume; retained incarnations cannot resume in place"))
-                }
-                Ok(())
-            }).await?;
+            self.resident_hook(id, true).await?;
         }
         self.registry().effects.assert_may_consume(id)?;
         let (retry, exit_tail) = {

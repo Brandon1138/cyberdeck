@@ -12,7 +12,10 @@ import { BrokerRuntimeConfigSchema } from "../../../../../src/config.js";
 import { ThreadTranscriptStore } from "../../../../../src/persistence/thread-transcript-store.js";
 import { SessionStore } from "../../../../../src/persistence/session-store.js";
 import { Journal } from "../../../../../src/persistence/journal.js";
-import type { SessionRuntimeExitListener } from "../../../../../src/domain/session-runtime.js";
+import { WorkerExecutionService } from "../../../../../src/orchestration/worker-execution-service.js";
+import { WorkerExecutionStore } from "../../../../../src/persistence/worker-execution-store.js";
+import { HostExecutor } from "../../../../../src/runtime/execution/host-executor.js";
+import type { SessionRuntime, SessionRuntimeExitListener } from "../../../../../src/domain/session-runtime.js";
 
 const root = await mkdtemp(join(tmpdir(), "rt-core-oracle-"));
 try {
@@ -22,17 +25,19 @@ try {
   await mkdir(dir, { recursive: true });
   const transcripts = new ThreadTranscriptStore(root, { claudeProjectsDirectory: projects });
   const store = new SessionStore(root);
-  let onExit: SessionRuntimeExitListener | undefined;
+  const exits = new Set<SessionRuntimeExitListener>();
   const launch = () => ({ executable: "/bin/sh", args: [script], cwd: root, env: { TRANSCRIPT: "fixture" } });
+  const factory = (): SessionRuntime => ({
+      pid: 43210, recoveryProcessGroup: 43210, snapshot: () => Buffer.from("Fixture ready\r\n❯ \r\nauto mode on (shift+tab to cycle)\r\n"),
+      write() {}, resize() {}, kill() {}, onOutput: () => () => {},
+      onExit(listener) { exits.add(listener); return () => { exits.delete(listener); }; },
+  });
+  const executions = new WorkerExecutionService(await WorkerExecutionStore.open(root), { host: new HostExecutor(factory) });
   const registry = new SessionRegistry({
     workerTurnObservation: new WorkerTurnObservationAdapter(),
     config: BrokerRuntimeConfigSchema.parse({}), store, transcripts, journal: new Journal(root),
     adapters: { claude: { id: "claude", buildLaunchSpec: launch, buildResumeSpec: launch } },
-    sessionRuntimeFactory: () => ({
-      pid: 43210, recoveryProcessGroup: 43210, snapshot: () => Buffer.from("Fixture ready\r\n❯ \r\nauto mode on (shift+tab to cycle)\r\n"),
-      write() {}, resize() {}, kill() {}, onOutput: () => () => {},
-      onExit(listener) { onExit = listener; return () => {}; },
-    }),
+    executions, sessionRuntimeFactory: factory,
   });
   await registry.ready();
   const request = async (method: string, params: unknown) =>
@@ -49,7 +54,7 @@ try {
   const ledger = await transcripts.readCompletionLedger(id);
   if (ledger.completedTurns !== 1) throw new Error("TS did not reconcile the fixture");
   const stopped = await request("session.stop", {sessionId:id});
-  onExit!(0, 0);
+  for (const listener of [...exits]) listener(0, 0);
   for (let n = 0; n < 100; n++) {
     await new Promise(resolve => setTimeout(resolve, 10));
     if ((await store.load()).at(-1)?.exitCode === 0) break;

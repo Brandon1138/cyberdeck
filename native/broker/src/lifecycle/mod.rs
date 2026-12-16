@@ -13,7 +13,7 @@ use crate::{
     server::{BrokerServer, MethodRegistry, ShutdownReason},
     store::{
         AgentActivityStore, FleetPreferenceStore, OrchestratorNotificationStore,
-        ThreadTranscriptStore, execution_id,
+        ThreadTranscriptStore,
     },
 };
 use files::{BrokerLock, journal};
@@ -21,7 +21,11 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
-/// Phase 3 runtime work is deliberately absent during offline recovery.
+pub(crate) fn resolved_config(paths: &AppPaths) -> Result<serde_json::Value, BrokerError> {
+    config::load(&paths.broker_config_path())
+}
+
+/// Order probes shared with the offline recovery harness.
 #[derive(Clone, Copy)]
 enum RuntimeStep {
     TelemetryAndCapture,
@@ -53,12 +57,15 @@ impl Startup {
         OrchestratorNotificationStore::load(root)?;
         // openActivityRecorder is best effort. A corrupt manifest disables the
         // recorder and pin capability without preventing ordinary operations.
-        let mut recorder = AgentActivityStore::open_writable(&paths.activity_directory()).ok();
+        let recorder = AgentActivityStore::open_writable(&paths.activity_directory()).ok();
         ThreadTranscriptStore::writable(root).init()?;
-        let config = config::load(&paths.broker_config_path())?;
+        let config = resolved_config(&paths)?;
         runtime(RuntimeStep::TelemetryAndCapture);
         // Keep a strong owner through registration, including any startup hold.
-        let evidence = crate::store::strigoi::StrigoiStore::new(root);
+        let evidence = crate::store::strigoi::StrigoiStore::with_environment(
+            root,
+            crate::methods::strigoi::Control::startup_environment(root),
+        );
         let protection = evidence.startup_evidence(crate::methods::sessions::controller_id);
         let mut catalog = crate::store::SessionStore::new(root);
         let retained = crate::methods::sessions::compact_catalog_on_startup(
@@ -69,12 +76,13 @@ impl Startup {
             protection.skip_destructive_retention,
         )
         .map_err(std::io::Error::other)?;
-        execution_id::open(root)?;
         runtime(RuntimeStep::Execution);
         let mut methods = MethodRegistry::for_catalog(
             &paths,
             config["maxConcurrentWorkers"].as_u64(),
             Some((catalog, retained.clone())),
+            Some(config),
+            recorder,
         )?;
         // main.ts treats the entire one-time seed as best effort. Resolution
         // asks git exactly as FleetProjectService.resolve does; completing the
@@ -91,6 +99,7 @@ impl Startup {
             .coordination
             .startup(&recovered)
             .map_err(std::io::Error::other)?;
+        let mut recorder = recovered.coordination.activity.lock().take();
         if let Some(writer) = &mut recorder {
             writer.reconcile(&state);
         }
@@ -144,13 +153,22 @@ impl Startup {
         )
     }
     pub fn shutdown(&self, reason: ShutdownReason) -> Result<(), BrokerError> {
-        if let Some(feed) = &self.methods.feed {
-            feed.shutdown(reason.as_str())
-                .map_err(|e| std::io::Error::other(e.message))?;
+        let feed = self
+            .methods
+            .feed
+            .as_ref()
+            .map(|feed| feed.shutdown(reason.as_str()));
+        let execution = self.methods.execution();
+        if let Some(exec) = &execution {
+            futures::executor::block_on(exec.executions.close_admission());
         }
-        if let Some(core) = self.methods.sessions() {
-            core.shutdown_blocking()?;
+        let stopped = self.methods.sessions().map(|core| core.shutdown_blocking());
+        if let Some(exec) = execution {
+            futures::executor::block_on(exec.close());
         }
+        feed.transpose()
+            .map_err(|e| std::io::Error::other(e.message))?;
+        stopped.transpose()?;
         shutdown(&self.paths, self.lock.is_some(), reason, offline)
     }
 
@@ -165,7 +183,40 @@ impl Startup {
         } = self;
         let feed = methods.feed.clone();
         let sessions = methods.sessions();
-        let mut server = bind(&paths.broker_socket_path, methods).await?;
+        let execution = methods.execution();
+        let drain = async |reason: &'static str| -> Result<(), BrokerError> {
+            // Complete every cleanup step even if a prior journal operation fails.
+            let stopped = if let Some(feed) = feed.clone() {
+                crate::server::writers::spawn(move || feed.shutdown(reason))
+                    .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|result| result.map_err(|e| std::io::Error::other(e.message)))
+            } else {
+                Ok(())
+            };
+            if let Some(exec) = &execution {
+                exec.executions.close_admission().await;
+            }
+            let settled = if let Some(core) = &sessions {
+                core.shutdown().await.map_err(std::io::Error::other)
+            } else {
+                Ok(())
+            };
+            if let Some(exec) = &execution {
+                exec.close().await;
+            }
+            stopped?;
+            settled?;
+            Ok(())
+        };
+        let mut server = match bind(&paths.broker_socket_path, methods).await {
+            Ok(server) => server,
+            Err(error) => {
+                let _ = drain("shutdown").await;
+                crate::server::writers::drained().await;
+                return Err(error);
+            }
+        };
         let result = async {
             started(&paths, lock.is_some(), feed.as_deref())?;
             // Keep default signal behavior through listen, the started event
@@ -180,16 +231,13 @@ impl Startup {
                     }
                 })
                 .await?;
-            // Feed timers stop before the stop event and lock release (main.ts order).
-            if let Some(feed) = feed.clone() {
-                crate::server::writers::spawn(move || feed.shutdown(reason.as_str()))
-                    .await
-                    .map_err(std::io::Error::other)?
-                    .map_err(|e| std::io::Error::other(e.message))?;
-            }
-            if let Some(core) = &sessions {
-                core.shutdown().await.map_err(std::io::Error::other)?;
-            }
+            Ok::<_, BrokerError>(reason)
+        }
+        .await;
+        let cleanup = drain(result.as_ref().map_or("shutdown", |reason| reason.as_str())).await;
+        let result = async {
+            let reason = result?;
+            cleanup?;
             crate::server::writers::spawn({
                 let paths = paths.clone();
                 let writable = lock.is_some();
@@ -199,12 +247,6 @@ impl Startup {
             .map_err(std::io::Error::other)?
         }
         .await;
-        // The instruction journal has no persistent descriptor. Drop its owner before unlock.
-        if result.is_err()
-            && let Some(core) = sessions
-        {
-            let _ = core.shutdown().await;
-        }
         let close = server.close().await;
         // close() aborts connection tasks after its drain limit, but a blocking
         // writer that already started keeps running. Hold the lock until every

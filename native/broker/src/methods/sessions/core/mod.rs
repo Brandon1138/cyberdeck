@@ -21,6 +21,7 @@ mod tests;
 mod transcript;
 mod view;
 mod wait;
+pub mod wire;
 mod workspace;
 
 use super::{

@@ -83,7 +83,6 @@ impl NvimBindingService {
         state.queue.retain(|w| matches!(w, Work::Release(..)));
     }
 
-    /// P2-MERGE(rt-jobs): call after wire validation, return this ordered binding verbatim.
     pub async fn bind(&self, params: &Value) -> Result<Value> {
         static SCHEMA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
             json!({

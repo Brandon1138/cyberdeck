@@ -17,6 +17,15 @@ pub trait LaunchHooks: Send + Sync {
     fn before_spawn<'a>(&'a self, _record: &'a SessionRecord) -> Task<'a> {
         Box::pin(async { Ok(()) })
     }
+    /// Reserved host launches can execute the final synchronous spawn on
+    /// the authority owner after before_spawn and provisional persistence.
+    fn reserved_host(
+        &self,
+        _spec: &ProviderLaunchSpec,
+        _limit: usize,
+    ) -> Option<Task<'_, RuntimeHandle>> {
+        None
+    }
     fn creation_failed(&self) {}
 }
 impl LaunchHooks for () {}
@@ -62,7 +71,10 @@ impl Activation<'_> {
             delegated,
         } = self;
         self.run(record, || async {
-            let handle = factory.create(&launch, replay_bytes).await;
+            let handle = match hooks.reserved_host(&launch, replay_bytes) {
+                Some(spawn) => spawn.await,
+                None => factory.create(&launch, replay_bytes).await,
+            };
             if !delegated && handle.is_err() {
                 hooks.creation_failed()
             }

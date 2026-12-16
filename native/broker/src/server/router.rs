@@ -100,7 +100,7 @@ impl MethodRegistry {
         } else {
             None
         };
-        Self::for_catalog(paths, ceiling, owner)
+        Self::for_catalog(paths, ceiling, owner, None, None)
     }
 
     pub fn runtime(&self) -> Option<crate::runtime::RegistryHandle> {
@@ -116,6 +116,8 @@ impl MethodRegistry {
         paths: &AppPaths,
         ceiling: Option<u64>,
         owner: Option<(crate::store::SessionStore, Vec<serde_json::Value>)>,
+        config: Option<serde_json::Value>,
+        recorder: Option<crate::store::AgentActivityStore>,
     ) -> Result<Self, BrokerError> {
         let ctx = Arc::new(ReadContext {
             state_dir: paths.app_state_directory.clone(),
@@ -149,16 +151,24 @@ impl MethodRegistry {
             crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
         }
         if writable {
-            crate::methods::control::register(&mut registry, ctx.clone());
-            crate::methods::strigoi::register(&mut registry, ctx.clone());
-            crate::methods::control::register_runtime(&mut registry, ctx.clone(), None);
-        }
-        if !writable {
-            crate::methods::agents::register_shadow(&mut registry, ctx);
-        }
-        if writable {
+            use crate::methods::{control, leases, strigoi};
+            let shared = registry.reads(ctx.clone());
+            *shared.coordination.activity.lock() = recorder;
+            let plane = control::register(&mut registry, ctx.clone());
+            let core = registry.sessions().expect("writable sessions");
+            let runtime = strigoi::Control::live(core, shared);
+            strigoi::register_with(&mut registry, ctx.clone(), runtime);
+            let nvim = registry.nvim();
+            control::register_runtime(&mut registry, ctx, nvim);
             // Replaces agent.worker.events with the ACK-capable handler.
-            crate::methods::leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
+            leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
+            let config = match config {
+                Some(config) => config,
+                None => crate::lifecycle::resolved_config(paths)?,
+            };
+            plane.install_execution(&mut registry, config)?;
+        } else {
+            crate::methods::agents::register_shadow(&mut registry, ctx);
         }
         Ok(registry)
     }
