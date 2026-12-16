@@ -2,6 +2,9 @@
 use super::*;
 
 impl JobControlPlane {
+    pub(crate) fn has_adapters(&self) -> bool {
+        !self.adapters.is_empty()
+    }
     pub fn register_adapter(&mut self, provider: &str, adapter: Box<dyn Adapter>) {
         self.adapters.insert(provider.into(), adapter);
     }
