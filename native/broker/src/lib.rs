@@ -11,6 +11,7 @@ pub mod paths;
 pub mod projection;
 pub mod protocol;
 pub mod runtime;
+pub mod providers;
 pub mod server;
 pub mod store;
 
