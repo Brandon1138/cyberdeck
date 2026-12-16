@@ -47,7 +47,7 @@ impl SessionStore {
 
     /// Startup uses the ratio alone. Return whether a replacement was published.
     pub fn compact_if_needed(&mut self) -> Result<bool> {
-        self.run(|s| {
+        let result = self.run(|s| {
             if s.index.is_none() {
                 s.read(false)?;
             }
@@ -59,7 +59,9 @@ impl SessionStore {
                 s.index = Some(index);
                 Ok(false)
             }
-        })
+        });
+        self.release_records();
+        result
     }
     pub(super) fn try_compact(
         &mut self,
@@ -160,6 +162,8 @@ impl SessionStore {
             self.synced = Some(published);
             self.needs_sync = false;
             self.index = None;
+            // A rewritten inode invalidates the decoded catalog as well.
+            self.release_records();
             Ok(())
         })();
         if pending
@@ -184,6 +188,34 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn released_catalog_keeps_reference_proofs_and_rehydrates_exact_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = SessionStore::new(dir.path());
+        let oracle =
+            crate::jsjson::document(include_str!("../../tests/fixtures/store/ts/expected.json"))?;
+        store.put(&oracle["sessions"][1])?;
+        let mut row = store.load()?.remove(0);
+        let id = string(&row, "id")?.to_owned();
+        assert_eq!(store.visible_ids()?, [id.clone()].into());
+        assert!(!store.compact_if_needed()?);
+        let proof = store.index.as_ref().unwrap().tail.clone();
+        row["name"] = "updated".into();
+        store.put(&row)?;
+        let text = fs::read_to_string(store.path())?;
+        let append = crate::jsjson::document(text.lines().last().unwrap())?;
+        for key in FIELDS {
+            assert!(append["snapshot"][key]["sha256"].is_string());
+        }
+        let index = store.index.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&proof, &index.entries[&id].evidence[0]));
+        assert_eq!(store.load()?, [row]);
+        store.release_records();
+        store.delete(&id)?;
+        assert!(store.visible_ids()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn maintenance_may_defer_only_space_errors_before_publication_and_never_fsync() {

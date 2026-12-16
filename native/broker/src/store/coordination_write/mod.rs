@@ -2,6 +2,7 @@
 //! Receipts (including pre-handoff records) are needed for idempotent retries.
 mod events;
 mod journal;
+mod packed;
 mod publication;
 pub(crate) use super::wire::zod_len;
 pub(crate) use events::{History, pinned};
@@ -17,7 +18,7 @@ use std::collections::HashMap;
 pub(crate) struct State {
     pub subjects: IndexMap<String, Value>,
     workers: HashMap<String, events::WorkerEvents>,
-    pub events: IndexMap<String, Value>,
+    pub events: packed::Events,
     pub checkpoints: IndexMap<String, Value>,
     pub liveness: IndexMap<String, Value>,
     pub handoffs: IndexMap<String, Value>,
@@ -48,7 +49,8 @@ impl State {
                     "subjects" => (&mut self.subjects, key("subjectId")?),
                     "events" => {
                         let id = self.record_event(&entry)?;
-                        (&mut self.events, id)
+                        self.events.insert(id, &entry)?;
+                        continue;
                     }
                     "checkpoints" => (
                         &mut self.checkpoints,

@@ -1,8 +1,16 @@
-//! Run this ignored lib test alone, in release mode. PERF_MEM_HOME must point
+//! Run each ignored lib test alone in release mode. PERF_MEM_HOME must point
 //! at a disposable B1 default home copy under this worktree's native/target.
 //! PERF_MEM_SECONDS sets the mixed run duration (30 for the host workload).
-//! No listener, provider, startup migrations or feed timers. Count requested
-//! Rust heap bytes, excluding SQLite/C allocations, stack and allocator slack.
+//! peak_live_heap skips startup. recovery::recovered_load includes writable
+//! recovery and timers. Neither binds a socket. Rust counters exclude SQLite/C
+//! allocations, stack and allocator slack.
+#[cfg(target_os = "macos")]
+mod recovery;
+
+#[path = "../allocator.rs"]
+mod allocator;
+use allocator::Heap;
+
 use super::context::ReadContext;
 use crate::{
     jsjson,
@@ -13,7 +21,7 @@ use crate::{
     store::AgentActivityStore,
 };
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
+    alloc::{GlobalAlloc, Layout},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -27,6 +35,7 @@ struct Counting;
 #[global_allocator]
 static ALLOC: Counting = Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 fn add(n: usize) {
@@ -36,27 +45,29 @@ fn add(n: usize) {
     }
 }
 
-// SAFETY: Delegate unchanged to System, without allocating or unwinding
+// SAFETY: Delegate unchanged to the chosen heap, without allocating or unwinding
 // in the counters. A failed allocation/reallocation leaves LIVE unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: layout comes directly from GlobalAlloc's caller.
-        let ptr = unsafe { System.alloc(layout) };
+        let ptr = unsafe { Heap.alloc(layout) };
         if !ptr.is_null() {
+            BLOCKS.fetch_add(1, Relaxed);
             add(layout.size());
         }
         ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        BLOCKS.fetch_sub(1, Relaxed);
         LIVE.fetch_sub(layout.size(), Relaxed);
         // SAFETY: same allocator and layout as the original allocation.
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { Heap.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // SAFETY: System owns ptr, and layout and size are passed through.
-        let ptr = unsafe { System.realloc(ptr, layout, size) };
+        // SAFETY: Heap owns ptr, and layout and size are passed through.
+        let ptr = unsafe { Heap.realloc(ptr, layout, size) };
         if !ptr.is_null() {
             if size > layout.size() {
                 add(size - layout.size());
@@ -236,10 +247,7 @@ async fn measure(
     );
 }
 
-// Like main.rs, poll connections on a single reactor with a blocking pool.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-#[ignore = "requires a disposable copy of the migrated B1 default seed and an isolated test process"]
-async fn peak_live_heap() {
+fn fixture() -> (crate::paths::AppPaths, PathBuf) {
     let target = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../target")
         .canonicalize()
@@ -247,10 +255,18 @@ async fn peak_live_heap() {
     let home = PathBuf::from(std::env::var_os("PERF_MEM_HOME").expect("PERF_MEM_HOME"))
         .canonicalize()
         .unwrap();
-    assert!(home.starts_with(&target));
+    assert!(home.starts_with(&target) && home != target);
     let paths = resolve_app_paths(std::env::consts::OS, &home, None, None);
     let root = paths.app_state_directory.canonicalize().unwrap();
     assert!(root.starts_with(&home) && root.join("sessions/catalog.jsonl").is_file());
+    (paths, root)
+}
+
+// Like main.rs, poll connections on a single reactor with a blocking pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires a disposable copy of the migrated B1 default seed and an isolated test process"]
+async fn peak_live_heap() {
+    let (paths, root) = fixture();
     let mut registry = MethodRegistry::for_state_mode(&paths, None, true).unwrap();
     let store = AgentActivityStore::open_writable(&paths.activity_directory()).unwrap();
     activity::register(

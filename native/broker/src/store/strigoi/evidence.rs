@@ -249,12 +249,7 @@ impl StrigoiStore {
     pub fn startup_evidence(&self, controller: impl FnOnce(&Value) -> String) -> StartupEvidence {
         let mut interrupted = HashSet::new();
         let startup = || -> Result<HashSet<String>> {
-            let sessions = self.sessions()?;
-            let visible = sessions
-                .iter()
-                .filter_map(|s| s["id"].as_str())
-                .map(str::to_owned)
-                .collect();
+            let visible = self.readers.sessions.lock().visible_ids()?;
             interrupted = self.reconcile_deletions(&visible, || {
                 files::sync_private_file(&self.root.join("sessions/catalog.jsonl"))
             })?;
@@ -265,7 +260,11 @@ impl StrigoiStore {
             pins.extend(self.verify_continuity(&state, id.as_deref())?);
             Ok(pins)
         };
-        match startup() {
+        let result = startup();
+        // Continuity verification may also have needed the full rows. Drop
+        // them after this startup pass, leaving subsequent evidence reads cached.
+        self.readers.sessions.lock().release_records();
+        match result {
             Ok(protected_session_ids) => StartupEvidence {
                 protected_session_ids,
                 interrupted,

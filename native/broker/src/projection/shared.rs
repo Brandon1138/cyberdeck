@@ -81,7 +81,7 @@ impl Catalog {
 }
 
 struct Replay {
-    history: History,
+    history: Arc<Mutex<History>>,
     generation: u64,
 }
 
@@ -196,6 +196,18 @@ impl Shared {
             .clone())
     }
 
+    /// Called once inside the startup writer's publication fence. The
+    /// reader and activity backfill see the very same validated transaction
+    /// order, including the result of any checkpoint re-selection.
+    pub(crate) fn seed_replay(&self, history: History) -> Arc<Mutex<History>> {
+        let history = Arc::new(Mutex::new(history));
+        *self.replay.lock() = Some(Replay {
+            history: history.clone(),
+            generation: self.generation(Cache::Replay),
+        });
+        history
+    }
+
     pub(super) fn with_replay<T>(
         &self,
         read: impl FnOnce(&mut History, u64) -> Result<T>,
@@ -204,20 +216,25 @@ impl Shared {
         let mut cache = self.replay.lock();
         let generation = self.generation(Cache::Replay);
         if cache.as_ref().is_none_or(|r| r.generation != generation) {
-            let prior = cache.take().map(|r| r.history);
+            // The startup activity reader may still pin the old snapshot.
+            // Never mutate it underneath reconciliation.
+            let prior = cache
+                .take()
+                .and_then(|r| Arc::into_inner(r.history))
+                .map(Mutex::into_inner);
             let history =
                 Publication::refresh(self, || History::refresh(&self.ctx.state_dir, prior))?;
             *cache = Some(Replay {
-                history,
+                history: Arc::new(Mutex::new(history)),
                 generation,
             });
         }
         drop(fence);
-        let history = &mut cache.as_mut().expect("initialized above").history;
+        let mut history = cache.as_ref().expect("initialized above").history.lock();
         // Only the sessions closure may add synthetic legacy registrations.
         // Never allow them to escape into agents or the next durable suffix.
         let durable = history.state.subjects.len();
-        let result = read(history, generation);
+        let result = read(&mut history, generation);
         history.state.subjects.truncate(durable);
         history.state.audits.clear();
         result

@@ -81,11 +81,11 @@ impl State {
         let worker = string(e, "workerId")?;
         let mut new_submission = true;
         let mut position = self.events.len();
-        if let Some((index, _, old)) = self.events.get_full(id) {
+        if let Some((index, old)) = self.events.previous(id) {
             position = index;
-            let prior = string(old, "workerId")?;
+            let prior = string(&old, "workerId")?;
             let history = self.workers.get_mut(prior).ok_or_else(store::corrupt)?;
-            history.active(old, index, false);
+            history.active(&old, index, false);
             new_submission = worker != prior
                 || e["sequence"] != old["sequence"]
                 || e["receivedAt"] != old["receivedAt"];
@@ -94,9 +94,9 @@ impl State {
             if new_submission {
                 history.max_sequence = 0;
                 history.received.clear();
-                for (other, event) in &self.events {
-                    if other != id && event["workerId"] == prior {
-                        history.include(event);
+                for event in self.events.others(id) {
+                    if event["workerId"] == prior {
+                        history.include(&event);
                     }
                 }
             }
@@ -126,8 +126,8 @@ impl State {
                 .filter(|_| h.received.len() == RATE_LIMIT)
                 .map(|t| t.0),
             active: h.unresolved + h.evictable.len(),
-            progress: h.progress.first().map(|&(_, i)| self.events[i].clone()),
-            evictable: h.evictable.first().map(|&(_, i)| self.events[i].clone()),
+            progress: h.progress.first().map(|&(_, i)| self.events.at(i)),
+            evictable: h.evictable.first().map(|&(_, i)| self.events.at(i)),
         }
     }
 }

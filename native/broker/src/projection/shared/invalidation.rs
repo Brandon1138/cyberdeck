@@ -316,3 +316,115 @@ fn failed_shadow_catch_up_can_retry_without_reissuing_deliveries() {
     shared.invalidate(Cache::Catalog);
     assert_eq!(agents.notifications(&params()).unwrap(), delivered);
 }
+
+#[test]
+fn startup_fold_serves_first_fleet_and_event_reads_and_validates_suffix() {
+    let (dir, shared, sessions, agents) = seed();
+    let replay = shared.coordination.startup(&shared).unwrap().unwrap();
+    // A cold reparse creates a fresh private DB. Prove reuse independently of timing.
+    replay
+        .lock()
+        .db
+        .execute_batch("CREATE TABLE probe(id INTEGER)")
+        .unwrap();
+    drop(replay);
+    let probe = || {
+        shared
+            .events(|h| Ok(h.db.prepare("SELECT * FROM probe").is_ok()))
+            .unwrap()
+    };
+    let _ = sessions.fleet_snapshot(None, &mut None).unwrap();
+    assert_eq!(agents.events(&params()).unwrap()["returned"], 0);
+    assert!(probe());
+
+    append(dir.path(), JOURNAL, &row(JOURNAL, 1));
+    shared.invalidate(Cache::Replay);
+    assert_eq!(agents.events(&params()).unwrap()["returned"], 5);
+    assert!(probe());
+    // Reusing the digest must not forget IDs from the original writer scan.
+    append(dir.path(), JOURNAL, &row(JOURNAL, 0));
+    shared.invalidate(Cache::Replay);
+    let error = shared.events(|_| Ok(())).unwrap_err();
+    assert_eq!(error.code(), "DUPLICATE_TRANSACTION_ID");
+    assert_eq!(error.line(), Some(3));
+}
+
+#[test]
+fn startup_activity_stream_matches_ts_and_resumes_verified_prefix() {
+    use crate::store::AgentActivityStore;
+    let oracle = jsjson::parse(include_str!(
+        "../../../tests/oracles/p2-replay/expected.json"
+    ))
+    .unwrap();
+    let expected = &oracle["activity"];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture = row(JOURNAL, 1);
+    let mut report = transaction();
+    report["subjects"] = fixture["subjects"].clone();
+    report["events"] = json!([fixture["events"][0]]);
+    append(root, JOURNAL, &report);
+    let mut recorder = AgentActivityStore::open_writable(&root.join("activity")).unwrap();
+    for (after, key) in [(0, "before"), (1, "next")] {
+        if after == 1 {
+            let mut audit = transaction();
+            audit["audits"] = fixture["audits"].clone();
+            append(root, JOURNAL, &audit);
+        }
+        let shared = Shared::new(Arc::new(ReadContext {
+            state_dir: root.to_owned(),
+        }));
+        let stream = shared.coordination.startup(&shared).unwrap();
+        recorder.reconcile(&stream);
+        let prefix = recorder.restore_projection().unwrap();
+        assert!(prefix["prefix"].is_string());
+        recorder.reconcile(&stream);
+        assert_eq!(prefix, recorder.restore_projection().unwrap());
+        let mut page = recorder.read_session(WORKER, after, 20).unwrap();
+        for row in &mut page {
+            row["observedAt"] = "<time>".into();
+        }
+        assert_eq!(
+            jsjson::stringify(&Value::Array(page)).unwrap(),
+            jsjson::stringify(&expected[key]).unwrap()
+        );
+    }
+}
+
+#[test]
+fn startup_pinned_reader_cannot_be_mutated_by_later_refresh() {
+    let (dir, shared, _, _) = seed();
+    let replay = shared.coordination.startup(&shared).unwrap().unwrap();
+    let count = |history: &History| {
+        let mut n = 0;
+        history
+            .events(|_| {
+                n += 1;
+                Ok(())
+            })
+            .unwrap();
+        n
+    };
+    append(dir.path(), JOURNAL, &row(JOURNAL, 1));
+    shared.invalidate(Cache::Replay);
+    assert_eq!(shared.events(|h| Ok(count(h))).unwrap(), 5);
+    assert_eq!(count(&replay.lock()), 0);
+}
+
+#[test]
+fn unavailable_startup_projection_marks_a_gap_and_retries_from_authority() {
+    use crate::store::AgentActivityStore;
+    let (dir, shared, _, _) = seed();
+    let mut recorder = AgentActivityStore::open_writable(&dir.path().join("activity")).unwrap();
+    recorder.reconcile(&None);
+    let health = recorder.health().unwrap();
+    // A durably recorded gap increments dropped. Only a failed publication
+    // needs pendingGap. Neither case can advance the projection checkpoint.
+    assert_eq!(health["dropped"], 1);
+    assert_eq!(health["degraded"], true);
+    assert!(recorder.restore_projection().unwrap()["prefix"].is_null());
+    let stream = shared.coordination.startup(&shared).unwrap();
+    recorder.reconcile(&stream);
+    assert_eq!(recorder.health().unwrap()["pendingGap"], false);
+    assert!(recorder.restore_projection().unwrap()["prefix"].is_string());
+}

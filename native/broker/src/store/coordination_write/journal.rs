@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{
     jsjson::{self, Document},
-    projection::shared::{Cache, Shared},
+    projection::{
+        sessions::history::History,
+        shared::{Cache, Shared},
+    },
     store::{
         self, JournalFold, JournalSnapshot, StoreError, ValidatedJournal, files, lines,
         replay::Log, seen_ids::SeenIds, wire,
@@ -42,7 +45,7 @@ struct Current {
     ids: SeenIds,
     lines: usize,
     retained: u64,
-    startup_audits: Vec<Value>,
+    startup: Option<store::Result<History>>,
 }
 
 impl Current {
@@ -70,7 +73,7 @@ impl State {
 
 struct Fold {
     path: PathBuf,
-    collect_audits: Arc<AtomicBool>,
+    loading: Arc<AtomicBool>,
 }
 impl JournalFold for Fold {
     type State = Arc<Mutex<Current>>;
@@ -86,17 +89,18 @@ impl JournalFold for Fold {
             return Ok(());
         }
         let row = Log::Coordination(&self.path).record(line, n, &mut current.ids)?;
-        if self.collect_audits.load(Ordering::Relaxed) {
-            current
-                .startup_audits
-                .extend(store::list(&row, "audits").iter().map(|a| {
-                    projected(
-                        a,
-                        &["auditId", "subjectId", "operation", "actor", "occurredAt"],
-                    )
-                }));
+        let row = Document(row);
+        if self.loading.load(Ordering::Relaxed) {
+            let projection = current.startup.get_or_insert_with(History::new);
+            if let Ok(reader) = projection
+                && let Err(error) = reader.startup_row(&row)
+            {
+                // Never publish a partial reader. Keep validating the authority
+                // even if its disposable projection ran out of scratch space.
+                *projection = Err(error);
+            }
         }
-        current.apply(Document(row))
+        current.apply(row)
     }
 }
 
@@ -136,9 +140,9 @@ impl Writer {
         Some(state.lock().state.notification_subject(id))
     }
 
-    // First selection does the checkpoint inside the load lock, retaining
-    // reduced audits only for this pass. Never reread history per mutation.
-    pub(crate) fn startup(&self, shared: &Shared) -> Result<store::WorkerCoordinationState, Error> {
+    // Build the reader's private SQLite projection during the validated
+    // startup scan. Discard a failed scan or replaced inode as one unit.
+    pub(crate) fn startup(&self, shared: &Shared) -> Result<Option<Arc<Mutex<History>>>, Error> {
         let path = publication::path(shared);
         let loading = Arc::new(AtomicBool::new(true));
         *self.session.lock() = Some(Session {
@@ -146,7 +150,7 @@ impl Writer {
                 &path,
                 Fold {
                     path: path.clone(),
-                    collect_audits: loading.clone(),
+                    loading: loading.clone(),
                 },
             ),
             policy: checkpoint::Policy::default(),
@@ -154,41 +158,19 @@ impl Writer {
         });
         self.locked(&shared.ctx.state_dir, shared, |journal| {
             loading.store(false, Ordering::Relaxed);
-            let current = &mut journal.current;
-            let mut events: Vec<_> = current
-                .state
-                .events
-                .values()
-                .map(|event| {
-                    projected(
-                        event,
-                        &[
-                            "workerId",
-                            "eventId",
-                            "ordinal",
-                            "submissionHash",
-                            "timestamp",
-                            "controllerLeaseVersion",
-                            "state",
-                            "resolvedAt",
-                            "resolvedBy",
-                        ],
-                    )
-                })
-                .collect();
-            events.sort_by_key(|e| store::number(e, "ordinal"));
-            Ok(store::WorkerCoordinationState {
-                subjects: current
-                    .state
-                    .subjects
-                    .values()
-                    .map(|s| projected(s, &["subjectId", "subjectKind", "resources", "budget"]))
-                    .collect(),
-                audits: std::mem::take(&mut current.startup_audits),
-                events,
-                handoffs: current.state.handoffs.values().cloned().collect(),
-                ..Default::default()
-            })
+            let mut reader = match journal.current.startup.take().unwrap_or_else(History::new) {
+                Ok(reader) => reader,
+                Err(StoreError::Sqlite(_)) => {
+                    // Scratch failure must not prevent service initialization.
+                    // Backfill reports a gap and reads can retry from the log.
+                    shared.invalidate(Cache::Replay);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let snapshot = journal.first.as_ref().expect("initial selection");
+            reader.seal(snapshot, journal.session.log.validated_digest());
+            Ok(Some(shared.seed_replay(reader)))
         })
     }
 
@@ -214,7 +196,7 @@ impl Writer {
                         &path,
                         Fold {
                             path: path.clone(),
-                            collect_audits: Default::default(),
+                            loading: Default::default(),
                         },
                     ),
                     policy: checkpoint::Policy::default(),
@@ -252,6 +234,7 @@ impl Writer {
                 maintenance: false,
             };
             let result = operation(&mut journal);
+            journal.current.state.events.finish_batch();
             if !journal.failed {
                 if !journal.maintenance {
                     let version = journal.version;

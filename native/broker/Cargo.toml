@@ -52,5 +52,7 @@ proptest.workspace = true
 criterion.workspace = true
 
 [features]
+# For allocator comparisons use --no-default-features (system) or add --features mimalloc.
+default = ["jemalloc"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 mimalloc = ["dep:mimalloc"]

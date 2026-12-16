@@ -4,7 +4,7 @@ mod activity;
 mod backfill;
 pub(super) mod coordination;
 mod fleet;
-pub(super) mod history;
+pub(crate) mod history;
 mod pins;
 pub(super) mod registry;
 mod scout;
