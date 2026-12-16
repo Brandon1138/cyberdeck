@@ -5,6 +5,7 @@ mod control;
 mod event;
 mod handoff;
 pub(crate) mod lifecycle;
+mod observers;
 mod ownership;
 mod params;
 mod registration;
@@ -54,7 +55,6 @@ pub(crate) fn register(
     remove: impl FnOnce(&mut MethodRegistry, &str) -> Option<Box<dyn Method>>,
 ) {
     // Replace the Phase 1 no-ack handler, keeping Agents as the page renderer.
-    // P2-MERGE(p2-startup): omit this registration in read-only shadow mode.
     remove(registry, EVENTS).expect("register agent reads before coordination writes");
     let shared = registry.reads(Arc::new(ReadContext {
         state_dir: paths.app_state_directory.clone(),
@@ -80,7 +80,7 @@ pub(crate) fn register(
 struct Service {
     shared: Arc<Shared>,
     queue: batch::Queue,
-    local: Mutex<Local>,
+    local: Arc<Mutex<Local>>,
     hooks: Box<dyn Hooks>,
     pages: Agents,
 }
@@ -111,7 +111,8 @@ struct Offline;
 impl Hooks for Offline {}
 
 #[derive(Default)]
-struct Local {
+pub(super) struct Local {
+    effects: Vec<observers::Effect>,
     credentials: HashMap<(String, String), Credential>,
     last_ordinal: u64,
 }
@@ -125,9 +126,12 @@ impl Service {
         shared.publication.get_or_init(Default::default);
         Self {
             pages: Agents::new(shared.clone()),
+            local: observers::feed(&shared)
+                .map(|f| f.custody.clone())
+                .unwrap_or_default(),
             shared,
             queue: Default::default(),
-            local: Mutex::default(),
+
             hooks: Box::new(Offline),
         }
     }
@@ -141,6 +145,14 @@ impl Service {
         if name == EVENTS && p.get("acknowledgeHandoffIds").is_none() {
             return self.page(&p);
         }
+        let feed = observers::feed(&self.shared);
+        let _permit = if let Some(feed) = &feed
+            && matches!(name, LEASE | EVENTS)
+        {
+            feed.mutation_permit(text(&p["actorSessionId"]))?
+        } else {
+            None
+        };
         let params = Arc::new(p);
         let reply = self.enqueue(name, params.clone());
         let result = self.resolve(reply)?;
@@ -172,15 +184,13 @@ impl Service {
                     .as_object_mut()
                     .and_then(|o| o.shift_remove("handoff"))
                     .expect("committed handoff");
-                // P2-MERGE(p2-notify): after fsync and token custody, outside the
-                // journal lock, enqueue {actorSessionId:recipientSessionId,
-                // targetSessionId:recipientSessionId,messageId:handoffId,
-                // message:handoffBriefing(record)}. Failure changes only delivery.
-                extend(
-                    &mut response,
-                    &self.hooks.deliver(&record),
-                    &["delivery", "deliveryDetail"],
-                );
+                let delivery = match feed.as_ref() {
+                    Some(feed) => {
+                        observers::deliver(feed, text(&response["recipientSessionId"]), &record)
+                    }
+                    None => self.hooks.deliver(&record),
+                };
+                extend(&mut response, &delivery, &["delivery", "deliveryDetail"]);
                 Ok(response)
             }
             LEASE if result["action"] == "renew" && result["idempotentReplay"] != true => {
@@ -215,13 +225,20 @@ impl Service {
         records: Vec<Arc<Value>>,
         operation: impl FnOnce(&mut Context<'_>) -> MethodResult,
     ) -> MethodResult {
+        let gate = store::attention::authority(&self.shared.ctx.state_dir).map_err(store_error)?;
+        let _owner = gate.lock();
         let mut local = self.local.lock();
-        self.shared
+        let reply = self
+            .shared
             .coordination
             .locked(&self.shared.ctx.state_dir, &self.shared, |journal| {
                 Ok(operation(&mut self.context(journal, &mut local, records)))
             })
-            .map_err(journal_error)?
+            .map_err(journal_error)?;
+        let effects = std::mem::take(&mut local.effects);
+        drop(local);
+        observers::publish(&self.shared, effects);
+        reply
     }
 
     fn context<'a>(
@@ -316,8 +333,7 @@ impl Context<'_> {
         }
     }
     fn capture(&mut self, actor: &Value, result: &Value) {
-        // P2-MERGE(p2-orch): use this same post-fsync, process-local custodian for
-        // launches, controller calls, resident recovery and reporting. No restore on startup.
+        // Only committed outcomes restore volatile custody, never startup replay.
         for outcome in array(&result["outcomes"]) {
             self.cache(
                 text(&actor["controllerId"]),
@@ -325,6 +341,12 @@ impl Context<'_> {
                 outcome,
             );
         }
+    }
+
+    fn replay_ownership(&mut self, receipt: &Value) -> MethodResult {
+        let result = replay(receipt)?;
+        self.changed(&result);
+        Ok(result)
     }
 
     fn receipt(&self, mutation: &str, operation: &str) -> Result<Option<Document>, RpcError> {
@@ -358,7 +380,11 @@ impl Context<'_> {
         }
         receipt["result"] = result.clone();
         changes["receipts"] = Value::Array(vec![receipt]);
-        self.commit(changes)
+        self.commit(changes)?;
+        if operation != "handoff" {
+            self.changed(result);
+        }
+        Ok(())
     }
 
     fn commit(&mut self, mut row: Value) -> Result<(), RpcError> {
@@ -367,12 +393,8 @@ impl Context<'_> {
         row["transactionId"] = json!(self.id());
         row["persistedAt"] = json!(self.now());
         // Journal normalizes field order through the same schema as replay.
-        self.journal.append(row).map_err(journal_error)?;
-        // P2-MERGE(p2-startup): after fsync, project the committed transaction's
-        // audits, events and handoffs in that order via activityCoordinationStore,
-        // using post-commit subject -> resources.sessionId mappings. Note gaps
-        // on capture failure without rejecting the durable transaction.
-        Ok(())
+        // Journal projects only normalized, durably appended rows.
+        self.journal.append(row).map_err(journal_error)
     }
 }
 

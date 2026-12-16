@@ -2,6 +2,7 @@
 //! callers see the committed intent, not the result of a later launch.
 pub(super) mod admission;
 mod continuity;
+mod lifecycle;
 mod params;
 
 use super::RequestParams;
@@ -56,6 +57,7 @@ pub struct Control {
     env: Arc<dyn Environment>,
     runtime: Arc<dyn Runtime>,
     admission: Arc<Admission>,
+    lifecycle: lifecycle::Lifecycle,
 }
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
     // The writable registry installs the feed first. Both services must
@@ -71,15 +73,20 @@ pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
         Arc::new(Offline),
         admission,
     ));
+    if let Some(feed) = &registry.feed {
+        let _ = feed.resident.set(Arc::downgrade(&service));
+    }
     for method in METHODS {
         let service = service.clone();
         registry.register(method, move |_, params: Box<RawValue>| {
             let service = service.clone();
             async move {
                 crate::server::writers::spawn(move || {
-                    service
-                        .execute(method, params.as_ref())
-                        .map(jsjson::Document)
+                    let result = service.execute(method, params.as_ref())?;
+                    if method == "strigoi.resume" {
+                        service.wake();
+                    }
+                    Ok(jsjson::Document(result))
                 })
                 .await
                 .map_err(internal)?
@@ -151,6 +158,7 @@ impl Control {
             env,
             runtime,
             admission,
+            lifecycle: Default::default(),
         }
     }
     pub fn execute(&self, method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {

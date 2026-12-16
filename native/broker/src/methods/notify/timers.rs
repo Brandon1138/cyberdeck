@@ -44,6 +44,7 @@ impl Feed {
             timers.owner = None;
             timers.pending.clear();
             timers.wakes.clear();
+            self.active.lock().clear();
             *self.producer.lock() = settlement::State::default();
             self.windows.lock().clear();
             Ok(())

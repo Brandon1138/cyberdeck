@@ -1,40 +1,16 @@
 //! Controller-scoped atomic attention records. Never trust a cached epoch.
 use super::{Result, StoreError, files, list, number, string, wire};
 use crate::jsjson;
-use parking_lot::{Mutex, ReentrantMutex};
+use parking_lot::ReentrantMutex;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::Arc;
 
 type Gate = ReentrantMutex<()>;
-type Gates = Mutex<HashMap<PathBuf, Weak<Gate>>>;
-
-// P2-MERGE(p2-orch): use the shared canonical binding-authority gate here.
-// All synchronous notification writers, including callbacks, take this gate.
 pub(crate) fn authority(root: &Path) -> Result<Arc<Gate>> {
-    static GATES: LazyLock<Gates> = LazyLock::new(Default::default);
-    fn canonical(path: &Path) -> std::io::Result<PathBuf> {
-        match path.canonicalize() {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                    return Ok(canonical(parent)?.join(name));
-                }
-                Err(err)
-            }
-            result => result,
-        }
-    }
-    let path = canonical(&std::path::absolute(root)?)?;
-    let mut gates = GATES.lock();
-    if let Some(gate) = gates.get(&path).and_then(Weak::upgrade) {
-        return Ok(gate);
-    }
-    gates.retain(|_, g| g.strong_count() > 0);
-    let gate = Arc::new(Gate::new(()));
-    gates.insert(path, Arc::downgrade(&gate));
-    Ok(gate)
+    super::OrchestratorStore::authority(root)
 }
 
 fn path(root: &Path, cid: &str) -> PathBuf {
@@ -98,11 +74,69 @@ pub(crate) fn iter_records(root: &Path) -> Result<impl Iterator<Item = Result<Va
 }
 
 /// None requests a new prepare pass. A lost sync result never becomes an in-memory commit.
+#[cfg(test)]
 pub(crate) fn publish(
     root: &Path,
     cid: &str,
     prior: Option<&Value>,
     next: &Value,
+) -> Result<Option<Value>> {
+    publish_observed(
+        root,
+        cid,
+        prior,
+        next,
+        &super::strigoi::StrigoiStore::new(root),
+    )
+}
+
+fn sessions(record: &Value) -> Vec<String> {
+    std::iter::once(&record["actorSessionId"])
+        .chain(
+            list(&record["statement"], "targets")
+                .iter()
+                .map(|t| &t["sessionId"]),
+        )
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+// Revert only fields that a cancellation may legitimately change. A changed
+// target, epoch, coverage, statement or authority must reserve references.
+fn cancellation(prior: &Value, next: &Value) -> bool {
+    if next["status"] != "cancelled" {
+        return false;
+    }
+    let mut copy = next.clone();
+    fn restore(copy: &mut Value, prior: &Value, field: &str) {
+        if let Some(value) = prior.get(field) {
+            copy[field] = value.clone();
+        } else if let Some(obj) = copy.as_object_mut() {
+            obj.shift_remove(field);
+        }
+    }
+    for field in [
+        "status",
+        "updatedAt",
+        "cancelledAt",
+        "cancelReason",
+        "pendingIntent",
+    ] {
+        restore(&mut copy, prior, field);
+    }
+    if prior.get("lastWake").is_some() && copy["lastWake"]["holdReason"] == "attention-cancelled" {
+        restore(&mut copy["lastWake"], &prior["lastWake"], "holdReason");
+    }
+    normalize(&copy).as_ref() == Some(prior)
+}
+
+pub(crate) fn publish_observed(
+    root: &Path,
+    cid: &str,
+    prior: Option<&Value>,
+    next: &Value,
+    evidence: &super::strigoi::StrigoiStore,
 ) -> Result<Option<Value>> {
     let next = normalize(next).ok_or(StoreError::Invalid("ATTENTION_CORRUPT"))?;
     let gate = authority(root)?;
@@ -118,9 +152,31 @@ pub(crate) fn publish(
         ));
     }
     if prior != Some(&next) {
-        // P2-MERGE(p2-strigoi): guard references (actor + targets, [] for exact cancellation),
-        // capture prior before atomic publication and next after file + directory sync.
-        files::write_atomic_private_file(&path(root, cid), wire::line(&next)?)?;
+        let ids = sessions(&next);
+        let guard = if prior.is_some_and(|r| cancellation(r, &next)) {
+            &[][..]
+        } else {
+            &ids
+        };
+        evidence.publishing(guard, |controller| {
+            if let Some(old) = prior {
+                evidence.record(
+                    "attention",
+                    string(old, "epoch")?,
+                    old,
+                    &sessions(old),
+                    controller,
+                )?;
+            }
+            files::write_atomic_private_file(&path(root, cid), wire::line(&next)?)?;
+            evidence.record(
+                "attention",
+                string(&next, "epoch")?,
+                &next,
+                &ids,
+                controller,
+            )
+        })?;
     }
     Ok(Some(next))
 }

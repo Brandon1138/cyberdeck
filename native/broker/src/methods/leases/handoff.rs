@@ -159,9 +159,9 @@ pub(super) fn transfer(cx: &mut Context<'_>, p: &Value) -> MethodResult {
         ));
     }
 
-    // P2-MERGE(p2-notify): after fsync, observe committed handoff input and
-    // result (including handoffId, recipient and manifest), dedupe replays by
-    // handoffId, update notices. Observer errors cannot undo the lease change.
+    cx.local
+        .effects
+        .push(observers::Effect::Handoff(record.clone()));
     cx.capture(&recipient, &result);
     let transfers: Vec<_> = outcomes
         .iter()

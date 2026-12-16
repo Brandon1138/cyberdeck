@@ -157,11 +157,39 @@ impl StrigoiStore {
         let controller = controller.ok_or_else(|| plain("AUTHORITY_UNAVAILABLE"))?;
         self.ownership(ids, controller, live)
     }
-    /// P2-MERGE(p2-notify): reserve actor, target, sender and continuation
-    /// IDs before appending an instruction, or actor and targets for attention.
-    /// P2-MERGE(p2-jobs): reserve owner and participants for a workflow run,
-    /// sender and recipient for a message. Keep the guard through the canonical
-    /// write and post-sync record(). Isolated corruption must never release pins.
+    /// Reuse validated resident, source and ownership views across mutations.
+    pub(crate) fn for_writes(shared: &Arc<crate::projection::shared::Shared>) -> Arc<Self> {
+        let catalog = Arc::downgrade(shared);
+        let store = Self::new(&shared.ctx.state_dir).on_pins_changed(move || {
+            if let Some(shared) = catalog.upgrade() {
+                shared.invalidate(crate::projection::shared::Cache::Catalog);
+            }
+        });
+        store.attach_relevance(shared);
+        Arc::new(store)
+    }
+
+    /// Keep reference reservation, canonical publication and post-sync source
+    /// capture under one authority. A corrupt resident isolates only that shard.
+    pub(crate) fn publishing<T>(
+        &self,
+        ids: &[String],
+        work: impl FnOnce(Option<&str>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_authority(|| {
+            let controller = if self.held() { None } else {
+                self.isolate_corruption(|| {
+                    let state = self.read()?;
+                    Ok(state.get("activeBinding").map(|binding| {
+                        crate::projection::coordination_authority::controller(binding)["controllerId"]
+                            .as_str().expect("total controller identity").to_owned()
+                    }))
+                }, None)?
+            };
+            self.with_references(ids, controller.as_deref(), || work(controller.as_deref()))
+        })
+    }
+
     pub fn with_references<T>(
         &self,
         ids: &[String],
@@ -179,7 +207,7 @@ impl StrigoiStore {
             commit()
         })
     }
-    /// P2-MERGE(p2-notify): record the old attention snapshot before replacing
+    /// Record the old attention snapshot before replacing
     /// it, then the new one after file and directory sync.
     pub fn record(
         &self,

@@ -150,7 +150,11 @@ impl InstructionStore {
     }
     /// Called under the canonical writer. Preserve the TS ValidatedJournal
     /// append contract (no implicit tail repair or extra SQLite lock).
-    pub(crate) fn put(&mut self, input: &Value) -> Result<Value> {
+    pub(crate) fn put(
+        &mut self,
+        input: &Value,
+        evidence: &super::strigoi::StrigoiStore,
+    ) -> Result<Value> {
         let row = wire::parse("instruction", input).map_err(|_| {
             StoreError::diagnostic(
                 "INVALID_REQUEST",
@@ -160,11 +164,13 @@ impl InstructionStore {
         })?;
         let prior = self.get(string(&row, "id")?)?;
         validate(prior.as_ref(), &row)?;
-        // P2-MERGE(p2-strigoi): guard all original/continuation session references
-        // around append and capture the parsed instruction after journal sync.
-        self.0
-            .append_with(&row, None, super::notifications::writer::append_synced)
-            .map_err(|e| node::open(e, self.0.path()))?;
+        let ids = super::strigoi::instruction_session_ids(&row);
+        evidence.publishing(&ids, |controller| {
+            self.0
+                .append_with(&row, None, super::notifications::writer::append_synced)
+                .map_err(|e| node::open(e, self.0.path()))?;
+            evidence.record("instruction", string(&row, "id")?, &row, &ids, controller)
+        })?;
         Ok(row)
     }
     fn select<T>(&mut self, query: impl FnOnce(&Mailbox) -> T) -> Result<T> {

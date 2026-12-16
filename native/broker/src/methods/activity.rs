@@ -287,10 +287,12 @@ pub(crate) fn register(
 
 fn activity_queue(
     shared: Arc<crate::projection::shared::Shared>,
-    mut store: Option<AgentActivityStore>,
+    store: Option<AgentActivityStore>,
     lock: Arc<impl Send + Sync + 'static>,
 ) -> Arc<parking_lot::Mutex<ActivityQueue>> {
+    *shared.coordination.activity.lock() = store;
     ActivityQueue::new(move |method, params| {
+        let mut store = shared.coordination.activity.lock();
         // Keep broker exclusion through the final fsync even on disconnect.
         let _guard = &lock;
         if method != PIN {

@@ -139,14 +139,19 @@ impl Feed {
         Ok(authorities)
     }
 
-    // P2-MERGE(p2-strigoi): invoke under recovery admission after adoption and
-    // before completing this transition. Never reconstruct waits from a packet.
+    // RT-SEAM(rt-jobs): the live succession driver calls this after worker
+    // adoption and before transition completion, never on a packet alone.
     pub fn resume_for_successor(
         &self,
         previous: &str,
         successor: &Value,
         transition: &str,
     ) -> MethodResult {
+        // Internal recovery admission validates the active generation and
+        // historical pins without acquiring a frozen mutation permit.
+        self.sources()
+            .model
+            .feed_binding(text(&successor["sessionId"]), false)?;
         self.serialized(|| {
             let check = |id: Option<&str>| self.successor_binding(previous, successor, transition, id);
             let cid = Agents::feed_controller(&check(None)?);

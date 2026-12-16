@@ -23,12 +23,41 @@ impl Announced {
 }
 
 impl Feed {
+    pub(super) fn notification_subject(&self, id: &str) -> Result<Value> {
+        if let Some(subject) = self.shared.coordination.notification_subject(id) {
+            return Ok(subject);
+        }
+        // A checkpoint or external replacement may predate the next replay
+        // generation. Reselect under the writer fence instead of trusting
+        // the cached reader. Standalone feeds have no writer to publish.
+        if self.shared.publication.get().is_some() {
+            return self
+                .shared
+                .coordination
+                .locked(self.root(), &self.shared, |journal| {
+                    Ok(journal.state().notification_subject(id))
+                })
+                .map_err(internal);
+        }
+        Ok(self
+            .sources()
+            .model
+            .feed_subjects()?
+            .get(id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Startup order matches notificationFeed.start. Replayed settlements
     /// must honor even the dedupe keys whose payloads have been evicted.
     pub fn recover(&self) -> Result<()> {
         self.serialized(|| {
             let mut inbox = self.inbox()?;
             let records = records::list_records(self.root()).map_err(store_error)?;
+            self.active.lock().clear();
+            for record in &records {
+                self.remember(record);
+            }
             self.catch_up(&mut inbox)?;
             for record in &records {
                 self.reconcile(text(&record["controllerId"]), None)?;
@@ -126,7 +155,7 @@ impl Feed {
             Err(e) if e.code == "SESSION_NOT_FOUND" => return Ok(Value::Null),
             Err(e) => return Err(e),
         };
-        let subject = model.feed_subjects()?.get(session).unwrap_or(&Value::Null);
+        let subject = self.notification_subject(session)?;
         let origin = &subject["origin"];
         let cid = if let Some(cid) = recipient
             .or_else(|| subject["lease"]["controller"]["controllerId"].as_str())
@@ -210,14 +239,9 @@ impl Feed {
     }
 
     fn worker_event(&self, event: &Value) -> MethodResult {
-        let sources = self.sources();
         let id = text(&event["workerId"]);
-        let session = sources
-            .model
-            .feed_subjects()?
-            .get(id)
-            .and_then(|s| s["resources"]["sessionId"].as_str())
-            .unwrap_or(id);
+        let subject = self.notification_subject(id)?;
+        let session = subject["resources"]["sessionId"].as_str().unwrap_or(id);
         let kind = match text(&event["kind"]) {
             "DECISION_REQUEST" => "intervention",
             "EXCEPTION" if event["interventionRequired"] == true => "intervention",
@@ -269,12 +293,9 @@ impl Feed {
     }
 
     fn publish_manifest(&self, h: &Value) -> Result<()> {
-        let sources = self.sources();
         for member in rows(&h["manifest"]) {
             let id = text(&member["workerId"]);
-            let Some(subject) = sources.model.feed_subjects()?.get(id) else {
-                continue;
-            };
+            let subject = self.notification_subject(id)?;
             let Some(session) = subject["resources"]["sessionId"].as_str() else {
                 continue;
             };
@@ -306,27 +327,40 @@ impl Feed {
             )
         })
     }
+    // Keep only the routing fields of active waits. The authoritative
+    // record (including epoch and grants) is reread during reconciliation.
+    pub(super) fn remember(&self, record: &Value) {
+        let cid = text(&record["controllerId"]);
+        let mut active = self.active.lock();
+        if record["status"] != "armed" {
+            active.shift_remove(cid);
+            return;
+        }
+        let ids = std::iter::once(text(&record["actorSessionId"]).to_owned())
+            .chain(
+                rows(&record["statement"]["targets"])
+                    .iter()
+                    .map(|t| text(&t["sessionId"]).to_owned()),
+            )
+            .collect();
+        active.insert(cid.to_owned(), ids);
+    }
+
     pub fn sources_changed(&self, id: &str) -> Result<()> {
         self.serialized(|| {
+            let affected: Vec<_> = self
+                .active
+                .lock()
+                .iter()
+                .filter(|(_, ids)| ids.contains(id))
+                .map(|(cid, _)| cid.clone())
+                .collect();
             let mut first_error = None;
-            for record in records::iter_records(self.root()).map_err(store_error)? {
-                let r = match record {
-                    Ok(r) => r,
+            for cid in affected {
+                match self.reconcile(&cid, None) {
+                    Ok(_) => self.announce(&cid),
                     Err(e) => {
-                        first_error.get_or_insert_with(|| store_error(e));
-                        continue;
-                    }
-                };
-                if r["status"] == "armed"
-                    && (r["actorSessionId"] == id
-                        || capture::find(&r["statement"]["targets"], id).is_some())
-                {
-                    let cid = text(&r["controllerId"]);
-                    match self.reconcile(cid, None) {
-                        Ok(_) => self.announce(cid),
-                        Err(e) => {
-                            first_error.get_or_insert(e);
-                        }
+                        first_error.get_or_insert(e);
                     }
                 }
             }

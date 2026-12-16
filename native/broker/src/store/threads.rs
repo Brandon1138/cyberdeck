@@ -379,3 +379,39 @@ impl Metadata {
         Ok(())
     }
 }
+
+impl ThreadTranscriptStore {
+    // Called under the canonical writer. Release the transcript cache before
+    // evidence capture, which can invalidate catalog and transcript readers.
+    pub(crate) fn reserve_cursor(&mut self) -> Result<u64> {
+        let cursor = self.latest_cursor()? + 1;
+        if cursor > jsjson::MAX_SAFE_INTEGER {
+            return Err(StoreError::Invalid("Invalid transcript cursor"));
+        }
+        self.metadata.as_mut().expect("initialized").cursor = cursor;
+        Ok(cursor)
+    }
+
+    pub(crate) fn append_lifecycle(&mut self, event: &Value) -> Result<()> {
+        use super::files;
+        use std::{fs, io::Write};
+        const MAX: u64 = 16 * 1024 * 1024;
+        let mut body = jsjson::stringify(event)?;
+        body.push('\n');
+        if body.len() as u64 > MAX {
+            return Err(StoreError::Invalid(
+                "Semantic transcript event exceeds 16777216 byte segment limit",
+            ));
+        }
+        let path = self.paths.last().expect("active segment");
+        if files::optional(path.metadata())?.is_some_and(|m| m.len() + body.len() as u64 > MAX) {
+            files::optional(fs::remove_file(&self.paths[0]))?;
+            for pair in self.paths.windows(2) {
+                files::optional(fs::rename(&pair[1], &pair[0]))?;
+            }
+        }
+        let mut file = files::open_private_append_file(path)?;
+        file.write_all(body.as_bytes())?;
+        files::close(file)
+    }
+}

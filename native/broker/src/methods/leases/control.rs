@@ -331,7 +331,7 @@ fn adopt(cx: &mut Context<'_>, eligible: &[Value], m: &Mutation<'_>) -> MethodRe
         if !r["result"]["committed"].is_boolean() {
             return Err(collision(m.id, "non-batch adopt"));
         }
-        return replay(&r);
+        return cx.replay_ownership(&r);
     }
     let now = cx.now();
     let mut candidates = vec![];
