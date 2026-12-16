@@ -2,6 +2,7 @@
 pub mod assembly;
 pub mod bus;
 pub mod contract;
+pub mod exec;
 pub mod gateway;
 pub mod input;
 pub mod process;
