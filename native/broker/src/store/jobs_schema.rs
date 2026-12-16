@@ -16,10 +16,17 @@ static METHODS: LazyLock<Value> = LazyLock::new(|| {
     .expect("B2 contract");
     let mut schemas = json!({});
     for method in list(&contract, "methods") {
-        if let Some(name) = method["name"]
-            .as_str()
-            .filter(|n| n.starts_with("job.") || n.contains("workflow."))
-        {
+        if let Some(name) = method["name"].as_str().filter(|n| {
+            n.starts_with("job.")
+                || n.contains("workflow.")
+                || matches!(
+                    *n,
+                    "agent.instruction.flush"
+                        | "nvim.bind"
+                        | "fleet.project.add"
+                        | "fleet.project.remove"
+                )
+        }) {
             schemas[name] = method["params"].clone();
         }
     }
@@ -245,7 +252,9 @@ fn validate(
                     ["pattern"];
                 issues.push(json!({"origin":"string","code":"invalid_format","format":"datetime","pattern":format!("/{}/",pattern.as_str().unwrap_or_default()),"path":path,"message":"Invalid ISO datetime"}))
             }
-            if matches!(key, "path" | "cwd") && !raw.starts_with('/') {
+            if format == "starts_with" && !raw.starts_with('/') {
+                issues.push(json!({"origin":"string","code":"invalid_format","format":"starts_with","prefix":"/","path":path,"message":"Invalid string: must start with \"/\""}))
+            } else if matches!(key, "path" | "cwd") && !raw.starts_with('/') {
                 issues.push(json!({"code":"custom","path":path,"message":format!("{key} must be an absolute path")}))
             }
             if key == "provider"
@@ -288,7 +297,7 @@ pub(crate) fn uuid(s: &str) -> bool {
         && (!s.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff")
             || s == "ffffffff-ffff-ffff-ffff-ffffffffffff")
 }
-pub(in crate::store) fn datetime(s: &str) -> bool {
+pub(crate) fn datetime(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 20
         && b[10] == b'T'

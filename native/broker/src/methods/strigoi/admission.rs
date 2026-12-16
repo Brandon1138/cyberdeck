@@ -40,6 +40,21 @@ impl Drop for Permit<'_> {
     }
 }
 impl Admission {
+    pub(super) fn reopen(&self, who: &Value) {
+        self.gates.lock().closed.remove(&key(who));
+    }
+    pub(super) fn drain(&self, who: &Value) -> bool {
+        let key = key(who);
+        let mut gates = self.gates.lock();
+        gates.closed.insert(key.clone());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while gates.active.contains_key(&key) {
+            if self.drained.wait_until(&mut gates, until).timed_out() {
+                return false;
+            }
+        }
+        true
+    }
     pub(in crate::methods) fn acquire(&self, state: &Value, who: &Value) -> Result<Permit<'_>> {
         let key = key(who);
         let mut gates = self.gates.lock();

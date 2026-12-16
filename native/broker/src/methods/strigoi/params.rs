@@ -59,7 +59,7 @@ fn validate(
     let value = input.unwrap_or(&Value::Null);
     if let Some(literal) = schema.get("const") {
         if literal != value {
-            issues.push(json!({"code":"invalid_value","values":[literal],"path":path,"message":"Invalid input: expected 1"}));
+            issues.push(json!({"code":"invalid_value","values":[literal],"path":path,"message":format!("Invalid input: expected {}",jsjson::stringify(literal).unwrap_or_default())}));
         }
         return literal.clone();
     }
@@ -146,6 +146,23 @@ fn validate(
             return Value::Array(checked);
         }
         Value::String(s) => {
+            let key = path.last().and_then(Value::as_str);
+            let s = if schema["x-normalize"] == "trim" {
+                s.trim_matches(crate::tmux::js_space)
+            } else {
+                s.as_str()
+            };
+            if matches!(key, Some("cwd" | "managedHome")) && !s.starts_with('/') {
+                let message = if key == Some("cwd") {
+                    "cwd must be absolute"
+                } else {
+                    "Invalid input"
+                };
+                issues.push(json!({"code":"custom","path":path,"message":message}));
+            }
+            if schema["format"] == "date-time" && !crate::store::jobs::schema::datetime(s) {
+                issues.push(json!({"origin":"string","code":"invalid_format","format":"datetime","path":path,"message":"Invalid ISO datetime"}));
+            }
             if let Some(pattern) = schema["pattern"].as_str() {
                 if schema["format"] == "uuid" {
                     if !uuid(s) {
@@ -176,6 +193,7 @@ fn validate(
                 }
             }
             bounds(schema, jsjson::utf16_len(s) as i64, "string", path, issues);
+            return s.into();
         }
         Value::Number(n) => {
             let n = n.as_f64().unwrap_or_default();
@@ -229,5 +247,28 @@ fn bounds(schema: &Value, n: i64, origin: &str, path: &[Value], issues: &mut Vec
         && n > bound
     {
         issues.push(json!({"origin":origin,"code":"too_big","maximum":bound,"inclusive":true,"path":path,"message":format!("Too big: expected {origin} to {verb} <={bound}{suffix}")}));
+    }
+}
+
+pub(super) fn proof(input: &Value) -> MethodResult {
+    static PROOF: LazyLock<Value> = LazyLock::new(|| {
+        json!({
+            "type":"object","properties":{
+                "observedAt":{"type":"string","format":"date-time"},
+                "homeDirectory":{"type":"string","minLength":1},
+                "socketPath":{"type":"string","minLength":1},
+                "daemonIdentitySha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+                "daemonPid":{"type":"integer","minimum":2},
+                "kind":{"const":"host-group-absent-and-managed-daemon-empty"}},
+            "required":["observedAt","homeDirectory","socketPath","daemonIdentitySha256","daemonPid","kind"],
+            "additionalProperties":false
+        })
+    });
+    let mut issues = Vec::new();
+    let result = validate(&PROOF, Some(input), &mut Vec::new(), &mut issues);
+    if issues.is_empty() {
+        Ok(result)
+    } else {
+        Err(crate::methods::invalid(&issues))
     }
 }

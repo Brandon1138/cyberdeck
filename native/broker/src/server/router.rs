@@ -120,6 +120,7 @@ impl MethodRegistry {
         if writable {
             crate::methods::control::register(&mut registry, ctx.clone());
             crate::methods::strigoi::register(&mut registry, ctx.clone());
+            crate::methods::control::register_runtime(&mut registry, ctx.clone(), None);
         }
         if !writable {
             crate::methods::agents::register_shadow(&mut registry, ctx);

@@ -35,6 +35,7 @@ pub use evidence::StartupEvidence;
 pub use packets::references;
 pub use prompt::Turn;
 pub use sources::instruction_session_ids;
+pub(crate) use sources::sealed_record;
 pub use turns::recovery_checkpoint;
 
 pub trait Environment: Send + Sync {
@@ -75,6 +76,11 @@ pub trait Environment: Send + Sync {
     fn uuid(&self) -> String {
         Uuid::new_v4().to_string()
     }
+}
+#[cfg(test)]
+thread_local! {
+    // Deterministic evidence metadata for stores composed indirectly by the feed.
+    pub(crate) static NEXT_WRITER_ENV: std::cell::RefCell<Option<Arc<dyn Environment>>> = const { std::cell::RefCell::new(None) };
 }
 pub struct System;
 impl Environment for System {}

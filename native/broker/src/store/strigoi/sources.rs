@@ -91,6 +91,29 @@ fn valid_attention(wait: &Value) -> bool {
     }
     true
 }
+/// Revalidate sealed inventory with the same validators used by the live
+/// stores. No packet text may confer worker or attention authority by itself.
+pub(crate) fn sealed_record(attention: bool, value: &Value) -> Result<Value> {
+    if attention {
+        let wait = schema::parse("attention", value)?;
+        if !valid_attention(&wait) {
+            return Err(plain("STRIGOI_ATTENTION_SOURCE_INVALID"));
+        }
+        return Ok(wait);
+    }
+    // The ownership schema is nested under the coordination transaction.
+    // Validate its existing row without constructing or publishing a journal.
+    let mut row = wire::parse(
+        "coordination",
+        &json!({
+            "schemaVersion":1, "recordType":"worker-coordination.transaction",
+            "transactionId":"00000000-0000-0000-0000-000000000000",
+            "persistedAt":value["updatedAt"], "subjects":[value]
+        }),
+    )?;
+    Ok(row["subjects"][0].take())
+}
+
 pub(super) fn attention(root: &Path) -> Result<Vec<Value>> {
     let Some(entries) = files::optional(fs::read_dir(root.join("orchestration/attention-v1")))?
     else {
@@ -165,6 +188,14 @@ impl StrigoiStore {
                 shared.invalidate(crate::projection::shared::Cache::Catalog);
             }
         });
+        #[cfg(test)]
+        let store = {
+            let mut store = store;
+            if let Some(env) = NEXT_WRITER_ENV.take() {
+                store.env = env;
+            }
+            store
+        };
         store.attach_relevance(shared);
         Arc::new(store)
     }
