@@ -53,12 +53,12 @@ async fn read_bounded(
     stream: Option<impl AsyncRead + Unpin>,
     limit: usize,
     name: &str,
-) -> io::Result<String> {
-    let mut bytes = Vec::new();
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
     if let Some(stream) = stream {
         stream
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(bytes)
             .await?;
         if bytes.len() > limit {
             return Err(io::Error::other(format!(
@@ -66,7 +66,7 @@ async fn read_bounded(
             )));
         }
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(())
 }
 
 async fn run(request: CommandRequest<'_>) -> std::result::Result<String, CommandFailure> {
@@ -86,8 +86,10 @@ async fn run(request: CommandRequest<'_>) -> std::result::Result<String, Command
         io::ErrorKind::PermissionDenied => format!("spawn {} EACCES", request.executable),
         _ => e.to_string(),
     })?;
-    let stdout = read_bounded(child.stdout.take(), request.max_buffer, "stdout");
-    let stderr = read_bounded(child.stderr.take(), request.max_buffer, "stderr");
+    // Keep partial pipe data alive when timeout drops the read futures.
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let stdout = read_bounded(child.stdout.take(), request.max_buffer, "stdout", &mut out);
+    let stderr = read_bounded(child.stderr.take(), request.max_buffer, "stderr", &mut err);
     let failure = || {
         format!(
             "Command failed: {} {}",
@@ -95,20 +97,24 @@ async fn run(request: CommandRequest<'_>) -> std::result::Result<String, Command
             request.args.join(" ")
         )
     };
-    let (stdout, stderr, status) =
-        tokio::time::timeout(Duration::from_millis(request.timeout_ms), async {
-            tokio::try_join!(stdout, stderr, child.wait())
-        })
-        .await
-        .map_err(|_| format!("{}\n", failure()))?
-        .map_err(|err| err.to_string())?;
-    if status.success() {
-        Ok(stdout)
-    } else {
-        Err(CommandFailure {
-            message: format!("{}\n{stderr}", failure()),
-            stderr,
-            stdout,
-        })
+    let result = tokio::time::timeout(Duration::from_millis(request.timeout_ms), async {
+        tokio::try_join!(stdout, stderr, child.wait())
+    })
+    .await;
+    if !matches!(result, Ok(Ok(_))) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
+    let stdout = String::from_utf8_lossy(&out).into_owned();
+    let message = match result {
+        Ok(Ok((_, _, status))) if status.success() => return Ok(stdout),
+        Ok(Err(e)) => return Err(e.to_string().into()),
+        _ => failure(),
+    };
+    let stderr = String::from_utf8_lossy(&err).into_owned();
+    Err(CommandFailure {
+        message: format!("{message}\n{stderr}"),
+        stderr,
+        stdout,
+    })
 }

@@ -28,6 +28,12 @@ pub(crate) mod wave_tests;
 #[path = "workflow.rs"]
 mod workflow;
 
+// Keep wire ordering through the durable mutation and slot reservation.
+// A provider handshake may outlive that turn, even on the same connection.
+tokio::task_local! {
+    pub(crate) static JOB_ORDER: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
 mod params {
     use super::*;
     pub(super) fn parse(method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
@@ -62,6 +68,9 @@ pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) -> Arc<Con
             let service = service.clone();
             let clients = clients.clone();
             async move {
+                if name.starts_with("job.") {
+                    return service.job_rpc(name, params).await;
+                }
                 crate::server::writers::spawn(move || {
                     let result = service.call(name, params.as_ref())?;
                     if name == "agent.workflow.create" {
@@ -152,6 +161,67 @@ impl ControlMethods {
         }
         self.reports.shutdown();
     }
+    async fn job_rpc(self: Arc<Self>, name: &'static str, params: Box<RawValue>) -> MethodResult {
+        let (mut value, task) = crate::server::writers::spawn(move || {
+            self.job(name, params::parse(name, &params)?, true)
+        })
+        .await
+        .map_err(|e| RpcError::new("INTERNAL_ERROR", e.to_string()))??;
+        let _ = JOB_ORDER.try_with(std::cell::Cell::take);
+        if let Some(task) = task
+            && let Some(record) = task
+                .await
+                .map_err(|e| RpcError::new("INTERNAL_ERROR", e.to_string()))??
+        {
+            value["job"] = record;
+        }
+        Ok(value)
+    }
+
+    fn job(
+        &self,
+        name: &str,
+        mut p: Value,
+        asynchronous: bool,
+    ) -> Result<(Value, Option<dispatch::Pump>), RpcError> {
+        self.start()?;
+        let mut live = self.jobs.lock();
+        let (plane, _) = live.as_mut().expect("started");
+        if asynchronous {
+            plane.defer_dispatch();
+        }
+        if matches!(name, "job.submit" | "job.delegate") {
+            if !plane.has_adapters() {
+                self.install(
+                    plane,
+                    tokio::runtime::Handle::try_current()
+                        .map_err(|e| RpcError::new("INTERNAL_ERROR", e.to_string()))?,
+                )?;
+            }
+            if p.get("parentJobId").is_none() && p["request"].get("workerMode").is_none() {
+                let enabled = self.preferences.lock().read(&self.shared.ctx.state_dir)?;
+                p["request"]["workerMode"] = if enabled { "caveman" } else { "normal" }.into();
+            }
+        }
+        let result = match name {
+            "job.submit" => plane.submit(&p),
+            "job.delegate" => plane.delegate(&p),
+            "job.cancel" => {
+                plane.cancel(p["jobId"].as_str().expect("job id"), p["reason"].as_str())
+            }
+            "job.report" => plane.report(&p["report"]),
+            _ => plane.acknowledge(p["jobId"].as_str().expect("validated job id")),
+        }
+        .map_err(rpc)?;
+        let task = if asynchronous {
+            self.reports
+                .launch(plane, &self.jobs, result["job"]["id"].as_str())?
+        } else {
+            None
+        };
+        Ok((result, task))
+    }
+
     pub fn call(&self, name: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
         if !METHODS.contains(&name) {
             return Err(RpcError::new(
@@ -159,7 +229,7 @@ impl ControlMethods {
                 format!("Unknown method {name}"),
             ));
         }
-        let mut p = params::parse(name, raw)?;
+        let p = params::parse(name, raw)?;
         if matches!(name, "agent.workflow.send" | "agent.instruction.flush") {
             let feed = self
                 .shared
@@ -178,32 +248,7 @@ impl ControlMethods {
             return self.send(&p, &feed);
         }
         if name.starts_with("job.") {
-            self.start()?;
-            let mut live = self.jobs.lock();
-            let (plane, _) = live.as_mut().expect("started");
-            if matches!(name, "job.submit" | "job.delegate") {
-                if !plane.has_adapters() {
-                    self.install(
-                        plane,
-                        tokio::runtime::Handle::try_current()
-                            .map_err(|e| RpcError::new("INTERNAL_ERROR", e.to_string()))?,
-                    )?;
-                }
-                if p.get("parentJobId").is_none() && p["request"].get("workerMode").is_none() {
-                    let enabled = self.preferences.lock().read(&self.shared.ctx.state_dir)?;
-                    p["request"]["workerMode"] = if enabled { "caveman" } else { "normal" }.into();
-                }
-            }
-            return match name {
-                "job.submit" => plane.submit(&p),
-                "job.delegate" => plane.delegate(&p),
-                "job.cancel" => {
-                    plane.cancel(p["jobId"].as_str().expect("job id"), p["reason"].as_str())
-                }
-                "job.report" => plane.report(&p["report"]),
-                _ => plane.acknowledge(p["jobId"].as_str().expect("validated job id")),
-            }
-            .map_err(rpc);
+            return self.job(name, p, false).map(|(value, _)| value);
         }
         let actor = p["actorSessionId"].as_str();
         let feed = self

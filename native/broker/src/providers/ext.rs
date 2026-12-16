@@ -192,36 +192,17 @@ fn session_env(source: &Environment, cwd: &str, s: &Value) -> Environment {
 // Called on the dispatch blocking worker. Worker policy is resolved by the broker,
 // independently of the scrubbed environment the provider will receive.
 fn instruction(request: &Value) -> Result<String> {
-    const MARKER: &str = "CAVEMAN MODE ACTIVE — Cyberdeck worker output policy.";
-    const FALLBACK: &str = "Respond terse like smart caveman. Keep all technical substance.\nDrop articles, filler, pleasantries, and hedging. Fragments are fine.\nKeep code, commands, API names, technical terms, and error strings exact.\nApply this policy to every response for this worker session.";
     let body = field(request, "instruction")?;
-    if request["workerMode"] != "caveman" || body.contains(MARKER) {
+    let mode = request["workerMode"].as_str();
+    if mode != Some("caveman") {
         return Ok(body.into());
     }
-    let path = std::env::var_os("CYBERDECK_CAVEMAN_SKILL")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| Path::new(&h).join(".local/share/cyberdeck/caveman/SKILL.md"))
-        });
-    let skill = path
-        .and_then(|p| fs::read_to_string(p).ok())
-        .unwrap_or_default();
-    let mut policy = skill.as_str();
-    if let Some((first, rest)) = skill.split_once('\n')
-        && first.trim_end() == "---"
-        && let Some((_, tail)) = rest.split_once("\n---")
-        && let Some((space, text)) = tail.split_once('\n')
-        && space.trim().is_empty()
-    {
-        policy = text;
-    }
-    let policy = if policy.trim().is_empty() {
-        FALLBACK
-    } else {
-        policy.trim()
-    };
-    Ok(format!("{MARKER}\n\n{policy}\n\nWORKER TASK\n{body}"))
+    Ok(super::worker::apply_worker_mode(
+        body,
+        mode,
+        &source_environment(),
+        &std::env::home_dir().unwrap_or_default(),
+    ))
 }
 
 // JSON.stringify(..., null, 2) + LF. Only insert structural whitespace into
@@ -430,4 +411,49 @@ mod fixture {
     pub fn clock() -> crate::store::jobs::Sources {
         crate::store::jobs::Sources::new(|| "2026-12-01T00:00:00.000Z".into(), String::new)
     }
+}
+
+#[test]
+fn headless_commands_match_worker_policy_bytes_after_false_delimiter() {
+    let gold = jsjson::parse(include_str!(
+        "../../tests/oracles/fix-providers/expected.json"
+    ))
+    .unwrap();
+    // Change the broker policy environment only in our private test subprocess.
+    if std::env::var_os("FIX_PROVIDERS_POLICY_CHILD").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("policy.md");
+        fs::write(&file, gold["policy"].as_str().unwrap()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::headless_commands_match_worker_policy_bytes_after_false_delimiter"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+            ])
+            .env("FIX_PROVIDERS_POLICY_CHILD", "1")
+            .env("CYBERDECK_CAVEMAN_SKILL", file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let source = Environment::new();
+    let mut request = json!({"provider":"cursor","cwd":"/","sandbox":"read-only","instruction":"task","workerMode":"caveman"});
+    let cursor = cursor::commands::build_headless_command(&request, &source, false).unwrap();
+    request["provider"] = "antigravity".into();
+    let agy = antigravity::commands::build_headless_command(&request, &source).unwrap();
+    let expected = super::worker::apply_worker_mode(
+        "task",
+        Some("caveman"),
+        &source_environment(),
+        Path::new("/"),
+    );
+    assert_eq!(expected, gold["prompt"]);
+    assert_eq!(cursor.args.last(), Some(&expected));
+    assert_eq!(agy.args[1], expected);
 }

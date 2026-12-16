@@ -50,6 +50,35 @@ pub fn native_failure(e: &StoreError) -> NativeFailure<'_> {
     NativeFailure { status, reason }
 }
 
+/// A missing Claude file leaves its last binding status untouched. Only a
+/// successful projection or an explicit binding refusal changes this history.
+#[derive(Default)]
+pub struct ClaudeBindingStatus(Option<&'static str>);
+
+impl ClaudeBindingStatus {
+    pub fn bound(&mut self) {
+        self.0 = Some("bound");
+    }
+
+    pub fn get(&self) -> Option<&'static str> {
+        self.0
+    }
+
+    pub fn failure<'a>(&mut self, e: &'a StoreError) -> NativeFailure<'a> {
+        let (status, reason) = match e {
+            StoreError::Invalid("NATIVE_BINDING_CWD_CONFLICT") => ("conflict", "foreign-cwd"),
+            StoreError::Invalid("NATIVE_BINDING_MULTIPLE_CLAIMANTS") => {
+                ("conflict", "attribution-conflict")
+            }
+            StoreError::Invalid("NATIVE_BINDING_INVALID") => ("source-error", "source-error"),
+            StoreError::Invalid("NATIVE_CONVERSATION_CLEARED") => ("unbound", "cleared-unbound"),
+            _ => return native_failure(e),
+        };
+        self.0 = Some(reason);
+        NativeFailure { status, reason }
+    }
+}
+
 fn fallback(input: &Value, now: &str) -> Value {
     json!({"providerTurnId":format!("fallback:{}",index(&input["turnNumber"])),"providerOccurredAt":now,
         "text":input["fallbackText"].as_str().unwrap_or("No useful provider output yet"),"transport":"terminal-replay-fallback"})

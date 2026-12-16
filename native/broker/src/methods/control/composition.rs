@@ -13,7 +13,7 @@ use std::{fs, path::Path, process::Stdio, time::Duration};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rt-wire.sh");
 
-struct Shell(&'static str);
+struct Shell(&'static str, &'static str);
 impl ProviderSessionAdapter for Shell {
     fn id(&self) -> &str {
         self.0
@@ -53,7 +53,7 @@ impl ProviderSessionAdapter for Shell {
                     .unwrap()
                     .contains("Strigoi")
             );
-            launch.args = vec![FIXTURE.into(), "resident".into()];
+            launch.args = vec![FIXTURE.into(), self.1.into()];
         }
         Ok(LaunchPlan {
             launch,
@@ -103,7 +103,7 @@ async fn writable_registry_routes_worker_job_resident_editor_and_drains() {
     let core = reg.sessions().unwrap();
     assert!(Arc::ptr_eq(core.registry(), &live));
     for provider in ["claude", "codex"] {
-        live.register_adapter(Arc::new(Shell(provider)));
+        live.register_adapter(Arc::new(Shell(provider, "resident")));
     }
     let feed = reg.feed.clone().unwrap();
     let control = feed.control.get().unwrap().upgrade().unwrap();
@@ -264,3 +264,6 @@ async fn writable_registry_routes_worker_job_resident_editor_and_drains() {
     }
     assert_eq!(execution.health()["records"][0]["phase"], "stopped");
 }
+
+#[path = "writable.rs"]
+mod writable;

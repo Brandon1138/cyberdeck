@@ -46,6 +46,8 @@ impl NvimBindingService {
         exec: Arc<dyn Executor>,
         runtime: Handle,
     ) -> Self {
+        #[cfg(test)]
+        let exec = NEXT_EDITOR.take().unwrap_or(exec);
         Self {
             inner: Arc::new(Inner {
                 sessions,
@@ -227,4 +229,9 @@ impl Inner {
         .await?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NEXT_EDITOR: std::cell::Cell<Option<Arc<dyn Executor>>> = const { std::cell::Cell::new(None) };
 }

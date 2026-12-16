@@ -35,13 +35,25 @@ pub struct JobExecutionPolicy {
     pub adapter: Box<dyn Adapter>,
     pub policy: Value,
 }
-impl Adapter for JobExecutionPolicy {
-    fn dispatch(&self, input: &Value) -> std::result::Result<(), String> {
+impl JobExecutionPolicy {
+    fn validate(&self, input: &Value) -> std::result::Result<(), String> {
         let req = resolve_worker_execution(input.get("request").unwrap_or(input), &self.policy)
             .map_err(|e| e.message)?;
         if req["executor"] != "host" {
             return Err("JOB_EXECUTOR_UNSUPPORTED".into());
         }
+        Ok(())
+    }
+}
+impl Adapter for JobExecutionPolicy {
+    fn begin(&self, input: &Value) -> crate::store::jobs::Handshake {
+        match self.validate(input) {
+            Ok(()) => self.adapter.begin(input),
+            Err(message) => Box::pin(std::future::ready(Err(message))),
+        }
+    }
+    fn dispatch(&self, input: &Value) -> std::result::Result<(), String> {
+        self.validate(input)?;
         self.adapter.dispatch(input)
     }
     fn cancel(&self, input: &Value) -> crate::store::Result<Value> {

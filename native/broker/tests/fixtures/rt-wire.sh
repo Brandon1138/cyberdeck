@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 case "$1" in
+  idle)
+    trap 'exit 0' TERM
+    printf '\033[2J\033[H› Ask Codex to do anything\r\n? for shortcuts'
+    while IFS= read -r line; do :; done
+    ;;
   resident)
     trap 'exit 0' TERM
     /bin/stty -echo -icanon min 1 time 0

@@ -2,6 +2,7 @@
 //! Snapshot publication precedes journal emission, debit and slot release.
 #[path = "jobs_admission.rs"]
 mod admission;
+pub(crate) use admission::Dispatch;
 #[path = "jobs_reconcile.rs"]
 mod reconcile;
 #[path = "jobs_schema.rs"]
@@ -145,7 +146,14 @@ impl JobStore {
 
 /// Phase 3 adapter owns provider dispatch, Git inspection, leases and artifacts.
 /// No configured adapter follows TS's DISPATCH_REJECTED settlement path.
+pub type Handshake = futures::future::BoxFuture<'static, std::result::Result<(), String>>;
+
 pub trait Adapter: Send + Sync {
+    /// Called off the reactor and outside the plane. Synchronous adapters
+    /// return immediately after spawning, asynchronous ones return a future.
+    fn begin(&self, request: &Value) -> Handshake {
+        Box::pin(std::future::ready(self.dispatch(request)))
+    }
     fn dispatch(&self, request: &Value) -> std::result::Result<(), String>;
     fn cancel(&self, request: &Value) -> Result<Value>;
 }
@@ -158,7 +166,10 @@ pub struct JobControlPlane {
     sources: Sources,
     pub budgets: BudgetLedger,
     pub scheduler: AdmissionScheduler,
-    adapters: HashMap<String, Box<dyn Adapter>>,
+    adapters: HashMap<String, Arc<dyn Adapter>>,
+    deferred: bool,
+    dispatching: Option<String>,
+    cancel_on_accept: bool,
     max_depth: usize,
 }
 // Shared with the pre-start and shadow projections. The config cache holds
@@ -205,6 +216,9 @@ impl JobControlPlane {
             scheduler: AdmissionScheduler::new(concurrency_declaration(config), sources.clone()),
             sources,
             adapters: HashMap::new(),
+            deferred: false,
+            dispatching: None,
+            cancel_on_accept: false,
             max_depth: config["maxDelegationDepth"].as_u64().unwrap_or(1) as usize,
         }
     }
