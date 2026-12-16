@@ -74,6 +74,19 @@ async fn compare(name: &str) {
     .await
     .unwrap();
     let (connection, mut events) = Connection::new();
+    let (watch, mut invalidations) = Connection::new();
+    let subscribed = matches!(name, "p2-report" | "p2-lease" | "p2-handoff");
+    if subscribed {
+        let subscribe = ClientFrame::Request(RequestFrame {
+            id: 500,
+            method: "fleet.subscribe".into(),
+            params: RawValue::from_string("{}".into()).unwrap(),
+        });
+        assert!(matches!(
+            startup.methods.dispatch(&watch, subscribe).await,
+            ServerFrame::Response { outcome: Ok(_), .. }
+        ));
+    }
     if name == "p2-report" {
         assert_eq!(reports(&startup, &connection).await, 0);
     }
@@ -91,6 +104,26 @@ async fn compare(name: &str) {
         if name == "p2-report" && p["method"] == "worker.event.submit" {
             let committed = matches!(&result, ServerFrame::Response { outcome: Ok(_), .. });
             assert_eq!(reports(&startup, &connection).await, usize::from(committed));
+        }
+        if subscribed {
+            let mutation = matches!(
+                p["method"].as_str(),
+                Some("agent.lease.control" | "worker.event.submit" | "fleet.workerHandoff")
+            );
+            let expected =
+                mutation && matches!(&result, ServerFrame::Response { outcome: Ok(_), .. });
+            if expected {
+                let frame =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), invalidations.recv())
+                        .await
+                        .expect("missing Fleet invalidation");
+                assert_eq!(frame, Some(ServerFrame::FleetInvalidated));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(130)).await;
+            assert!(
+                invalidations.try_recv().is_err(),
+                "spurious or duplicate invalidation {name}"
+            );
         }
         let mut pushes = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -126,11 +159,11 @@ macro_rules! parity {
         async fn $test() { compare($name).await }
     )*};
 }
-parity!(lease => "p2-lease", report => "p2-report", withdraw => "p2-withdraw",
+parity!(agents => "agents", detach => "p2-detach", lease => "p2-lease", report => "p2-report", withdraw => "p2-withdraw",
     frozen => "p2-frozen", resume => "p2-resume");
 
 // Discover by declared phase. In particular, preferences-write has no p2-
-// prefix. Keep the five regressions above in the default suite.
+// prefix. Keep the seven regressions above in the default suite.
 async fn surrounding(phase: u64, exclude: &[&str]) {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test/fixtures/broker-parity/scenarios");
@@ -163,6 +196,7 @@ async fn surrounding_writes() {
     surrounding(
         2,
         &[
+            "p2-detach",
             "p2-lease",
             "p2-report",
             "p2-withdraw",
@@ -174,7 +208,7 @@ async fn surrounding_writes() {
 }
 
 #[tokio::test]
-#[ignore = "extended phase-one dispatch comparisons except rt-agents"]
+#[ignore = "extended phase-one dispatch comparisons except the default agents case"]
 async fn surrounding_reads() {
     surrounding(1, &["agents"]).await;
 }

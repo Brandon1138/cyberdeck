@@ -130,3 +130,75 @@ fn terminal_recovery_observes_instruction_before_final_receipt() {
         "executionState":"exited","source":"orchestrator","instructionId":row["id"]})
     );
 }
+
+#[tokio::test]
+async fn freeze_during_preparation_prevents_render_without_an_attempt_fence() {
+    struct Paused {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    struct RuntimePort(Arc<Paused>);
+    impl Runtime for RuntimePort {
+        fn prepare_delivery(&self, _: &str) -> Option<Preparation> {
+            let pause = self.0.clone();
+            Some(Box::pin(async move {
+                pause.started.notify_one();
+                pause.resume.notified().await;
+                Box::new(|_: &Value, _: &str| -> MethodResult {
+                    panic!("lost authority during reconciliation")
+                }) as Prepared
+            }))
+        }
+    }
+    let dir = resident_fixture();
+    let fixture = jsjson::document(include_str!(
+        "../../../../tests/oracles/p2-close/routing.json"
+    ))
+    .unwrap();
+    let rendered = rows(&fixture["cases"])
+        .iter()
+        .find(|r| r["mode"] == "rendered")
+        .unwrap();
+    let row = jsjson::document(text(&rendered["log"]).lines().next().unwrap()).unwrap();
+    let pause = Arc::new(Paused {
+        started: Default::default(),
+        resume: Default::default(),
+    });
+    let feed = Arc::new(Feed::with_ports(
+        dir.path(),
+        Arc::new(Clock(text(&fixture["at"]).into())),
+        Arc::new(RuntimePort(pause.clone())),
+    ));
+    assert!(
+        feed.shared
+            .coordination
+            .feed
+            .set(Arc::downgrade(&feed))
+            .is_ok()
+    );
+    feed.serialized(|| feed.put(&row)).unwrap();
+    let rpc = tokio::spawn(feed.clone().flush_rpc(RESIDENT.into()));
+    tokio::time::timeout(Duration::from_secs(5), pause.started.notified())
+        .await
+        .unwrap();
+    let other = feed.clone();
+    let freeze = tokio::task::spawn_blocking(move || {
+        other
+            .admission
+            .freeze(&json!({"sessionId":RESIDENT,"incarnation":1,"generation":3}));
+        other
+            .serialized(|| other.instruction_list(Some(RESIDENT)))
+            .unwrap()
+    });
+    let pending = tokio::time::timeout(Duration::from_secs(5), freeze)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending[0]["status"], "accepted");
+    assert!(pending[0].get("submissionAttempt").is_none());
+    pause.resume.notify_one();
+    let reply = rpc.await.unwrap().unwrap();
+    assert_eq!(reply[0]["holdReason"], "STRIGOI_FROZEN");
+    assert!(reply[0].get("submissionAttempt").is_none());
+    feed.drain_flushes().await;
+}

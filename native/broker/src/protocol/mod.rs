@@ -76,6 +76,9 @@ pub type MethodResult = Result<Value, RpcError>;
 )]
 pub enum ServerFrame {
     FleetInvalidated,
+    /// JSON.stringify drops an undefined result, but preserves an explicit null.
+    #[serde(rename = "response")]
+    OmittedResult(#[serde(serialize_with = "serialize_omitted")] u64),
     Response {
         id: u64,
         #[serde(flatten, serialize_with = "serialize_outcome")]
@@ -103,6 +106,13 @@ pub enum ServerFrame {
         snapshot: Value,
     },
     ProtocolError(RpcError),
+}
+
+fn serialize_omitted<S: Serializer>(id: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(2))?;
+    map.serialize_entry("id", id)?;
+    map.serialize_entry("ok", &true)?;
+    map.end()
 }
 
 // The wire discriminator is a boolean. Keep it coupled to the payload, including null results.

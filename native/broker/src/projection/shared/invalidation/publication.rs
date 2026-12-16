@@ -249,10 +249,18 @@ async fn writable_notifications_follow_the_committed_feed_and_ack() {
     initial["events"][0]["summary"] = "long summary ".repeat(35).into();
     append(dir.path(), JOURNAL, &initial);
     let (registry, shared) = registry(dir.path());
-    let events = crate::projection::agents::AgentsView::new(shared.clone())
-        .feed_events()
-        .unwrap();
     let expected = &initial["events"][0];
+    let mut events = Vec::new();
+    shared
+        .events(|history| {
+            history.attention(
+                expected["workerId"].as_str().unwrap(),
+                0,
+                u64::MAX,
+                |e, _| events.push(e.clone()),
+            )
+        })
+        .unwrap();
     let event = events
         .iter()
         .find(|e| e["eventId"] == expected["eventId"])

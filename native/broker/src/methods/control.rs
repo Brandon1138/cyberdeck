@@ -56,6 +56,21 @@ pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) -> Arc<Con
     }
     reads::install(registry, &service);
     for name in METHODS {
+        if name == "agent.instruction.flush"
+            && let Some(feed) = registry.feed.clone()
+        {
+            registry.register(name, move |_, params: Box<RawValue>| {
+                let feed = feed.clone();
+                async move {
+                    let p = crate::server::writers::spawn(move || params::parse(name, &params))
+                        .await
+                        .map_err(|e| RpcError::new("INTERNAL_ERROR", e.to_string()))??;
+                    feed.flush_rpc(p["sessionId"].as_str().expect("validated session").into())
+                        .await
+                }
+            });
+            continue;
+        }
         let clients = registry.fleet_clients.clone();
         let service = service.clone();
         registry.register(name, move |_, params: Box<RawValue>| {

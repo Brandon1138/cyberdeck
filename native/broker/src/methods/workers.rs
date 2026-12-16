@@ -396,19 +396,43 @@ mod tests;
 pub(super) struct ExecutionHooks(pub(super) std::sync::Weak<Shared>);
 impl Hooks for ExecutionHooks {
     fn renew_execution(&self, input: &Value) -> &'static str {
-        let Some(exec) = self
-            .0
-            .upgrade()
-            .and_then(|s| observers::feed(&s))
-            .and_then(|f| f.custody.lock().executions.upgrade())
+        let Some(shared) = self.0.upgrade() else {
+            return "not-running";
+        };
+        let Some(exec) =
+            observers::feed(&shared).and_then(|f| f.custody.lock().executions.upgrade())
         else {
             return "not-running";
         };
-        live::block(exec.renew_attempt(text(&input["sessionId"]), text(&input["leaseExpiresAt"])))
-            .unwrap_or_else(|e| {
-                tracing::warn!(code=%e.code,"Attempt renewal failed");
-                "not-running"
-            })
+        // The batch is already published. Check storedLeaseMatches against
+        // the durable expiry, never the projected moving heartbeat horizon.
+        let id = text(&input["sessionId"]);
+        let current = shared
+            .coordination
+            .locked(&shared.ctx.state_dir, &shared, |journal| {
+                let state = journal.state();
+                let now = self.now();
+                let controller = text(&input["controllerId"]);
+                let observation = state.liveness.get(controller).unwrap_or(&Value::Null);
+                Ok(state.subjects.get(id).is_some_and(|s| {
+                    let lease = &s["lease"];
+                    lease["state"] == "active"
+                        && lease["version"] == input["leaseVersion"]
+                        && lease["controller"]["controllerId"] == controller
+                        && lease["expiresAt"] == input["leaseExpiresAt"]
+                        && millis(text(&lease["expiresAt"])) > millis(&now)
+                        && !expired(s, observation, &now)
+                }))
+            });
+        match current {
+            Ok(true) => (),
+            Ok(false) => return "not-running",
+            Err(_) => return "unavailable",
+        }
+        live::block(exec.renew_attempt(id, text(&input["leaseExpiresAt"]))).unwrap_or_else(|e| {
+            tracing::warn!(code=%e.code,"Attempt renewal failed");
+            "unavailable"
+        })
     }
 }
 pub(crate) fn bind_execution(

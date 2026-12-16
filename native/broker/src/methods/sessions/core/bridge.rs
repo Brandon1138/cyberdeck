@@ -2,17 +2,11 @@
 //! gate, then re-enter through the original queue, checking both the route
 //! and the exact observed generation before a single composer write.
 use super::*;
-use crate::methods::notify::Runtime;
-
-struct Attempt {
-    instruction: String,
-    prepared: Option<(u64, u64, bool)>,
-}
+use crate::methods::notify::{Preparation, Prepared, Runtime};
 
 #[derive(Default)]
 pub(super) struct LiveFeed {
     pub(super) owner: OnceLock<Weak<SessionCore>>,
-    pending: Arc<Mutex<HashMap<String, Attempt>>>,
 }
 
 impl LiveFeed {
@@ -21,26 +15,6 @@ impl LiveFeed {
     }
     fn session(&self, id: &str) -> Option<LiveSession> {
         self.core()?.registry().session(id).ok()
-    }
-    async fn prepare(core: &SessionCore, id: &str) -> Result<(u64, u64, bool)> {
-        let session = core.registry().session(id)?;
-        let (epoch, revision, held) = {
-            let r = session.lock();
-            (r.epoch, r.revision, r.delivery_hold().is_some())
-        };
-        if !held {
-            for stage in [Stage::Capture, Stage::Reconcile] {
-                if !core.stage(stage, session.clone(), epoch).await? {
-                    return Err(internal("Preflight unsettled"));
-                }
-            }
-        }
-        let r = session.lock();
-        // An existing hold bypasses the async work, never the hold itself.
-        if !r.is_current(epoch) || r.revision != revision || held && r.delivery_hold().is_none() {
-            return Err(internal("Observation changed"));
-        }
-        Ok((epoch, revision, !held))
     }
 }
 impl Runtime for LiveFeed {
@@ -79,77 +53,68 @@ impl Runtime for LiveFeed {
     fn stopping(&self, id: &str) -> bool {
         self.session(id).is_some_and(|s| s.lock().stop_requested)
     }
-    fn preflight(&self, record: &Value) -> Option<Value> {
-        let id = text(&record["targetSessionId"]).to_owned();
-        let instruction = text(&record["id"]).to_owned();
-        let hold = || {
-            Some(json!(InstructionDelivery::held(
-                "completion-reconcile-pending"
-            )))
+    fn prepare_delivery(&self, id: &str) -> Option<Preparation> {
+        let core = self.core()?;
+        let session = core.registry().session(id).ok()?;
+        let (epoch, revision, generation, held) = {
+            let r = session.lock();
+            (
+                r.epoch,
+                r.revision,
+                r.record["generation"].as_u64(),
+                r.delivery_hold().is_some(),
+            )
         };
-        let Some(core) = self.core() else {
-            return hold();
-        };
-        if core.closing.load(Ordering::Acquire) || tokio::runtime::Handle::try_current().is_err() {
-            return hold();
-        }
-        {
-            let mut pending = self.pending.lock();
-            if let Some(a) = pending.get(&id) {
-                return if a.instruction == instruction && a.prepared.is_some() {
-                    None
-                } else {
-                    hold()
-                };
-            }
-            pending.insert(
-                id.clone(),
-                Attempt {
-                    instruction: instruction.clone(),
-                    prepared: None,
-                },
-            );
-        }
-        let pending = self.pending.clone();
-        tokio::spawn(async move {
-            let _op = core.operations.read().await;
-            if !core.closing.load(Ordering::Acquire) {
-                if let Ok(token) = Self::prepare(&core, &id).await {
-                    if let Some(a) = pending.lock().get_mut(&id) {
-                        a.prepared = Some(token)
+        let id = id.to_owned();
+        Some(Box::pin(async move {
+            let mut unsettled = None;
+            if !held && !core.closing.load(Ordering::Acquire) {
+                for stage in [Stage::Capture, Stage::Restore, Stage::Reconcile] {
+                    if stage == Stage::Restore && !session.lock().restore_required {
+                        continue;
                     }
-                    if let Some(feed) = core.feed().cloned() {
-                        let target = id.clone();
-                        let _ = writers::spawn(move || feed.flush_instructions(&target)).await;
+                    if !core
+                        .stage(stage, session.clone(), epoch)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        unsettled = Some(if stage == Stage::Restore {
+                            "completion-restore-pending"
+                        } else {
+                            "completion-reconcile-pending"
+                        });
+                        break;
                     }
-                } else if let Ok(session) = core.registry().session(&id) {
-                    session.lock().delivery_held = true;
                 }
             }
-            let mut map = pending.lock();
-            if map.get(&id).is_some_and(|a| a.instruction == instruction) {
-                map.remove(&id);
-            }
-        });
-        hold()
-    }
-    fn submit(&self, record: &Value, source: &str) -> Option<MethodResult> {
-        let id = text(&record["targetSessionId"]);
-        let prepared = self
-            .pending
-            .lock()
-            .remove(id)
-            .filter(|a| a.instruction == record["id"])
-            .and_then(|a| a.prepared);
-        let (Some(core), Some(token)) = (self.core(), prepared) else {
-            return Some(Ok(json!(InstructionDelivery::held("observation-changed"))));
-        };
-        Some(core.render_feed(id, record, source, token).map_err(|e| {
-            if e.code == "WAKE_HELD" {
-                RpcError::new(&e.message, &e.message)
-            } else {
-                rpc(e)
-            }
+            Box::new(move |record: &Value, source: &str| {
+                let current = core.registry().session(&id).map_err(rpc)?;
+                {
+                    let mut r = current.lock();
+                    let hold = if !Arc::ptr_eq(&session, &current)
+                        || !r.is_current(epoch)
+                        || r.record["generation"].as_u64() != generation
+                        || r.revision != revision
+                        || held && r.delivery_hold().is_none()
+                    {
+                        Some("observation-changed")
+                    } else {
+                        unsettled
+                    };
+                    if let Some(reason) = hold {
+                        r.delivery_held = true;
+                        return Ok(json!(InstructionDelivery::held(reason)));
+                    }
+                }
+                core.render_feed(&id, record, source, (epoch, revision, !held))
+                    .map_err(|e| {
+                        if e.code == "WAKE_HELD" {
+                            RpcError::new(&e.message, &e.message)
+                        } else {
+                            rpc(e)
+                        }
+                    })
+            }) as Prepared
         }))
     }
 }

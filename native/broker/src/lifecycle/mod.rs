@@ -82,7 +82,7 @@ impl Startup {
             config["maxConcurrentWorkers"].as_u64(),
             Some((catalog, retained.clone())),
             Some(config),
-            recorder,
+            Some(recorder.into()),
         )?;
         // main.ts treats the entire one-time seed as best effort. Resolution
         // asks git exactly as FleetProjectService.resolve does; completing the
@@ -99,10 +99,13 @@ impl Startup {
             .coordination
             .startup(&recovered)
             .map_err(std::io::Error::other)?;
-        let mut recorder = recovered.coordination.activity.lock().take();
-        if let Some(writer) = &mut recorder {
-            writer.reconcile(&state);
-        }
+        let mut recorder = recovered
+            .coordination
+            .activity
+            .lock()
+            .take()
+            .expect("writable recorder");
+        recorder.reconcile(&state);
         drop(state);
         // Keep a single recorder through migration, liveness, feed recovery and RPCs.
         activity::register(&mut methods, ctx, recorder, lock.clone());

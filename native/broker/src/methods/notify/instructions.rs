@@ -52,10 +52,7 @@ impl Feed {
             .map_err(instruction_error)?;
         let sources = self.sources();
         let worker = sources.model.feed_session(target(&record)).ok();
-        if let Some(recorder) = self.shared.coordination.activity.lock().as_mut() {
-            recorder.instruction(&record, target(&record), worker);
-            self.shared.invalidate(Cache::Replay);
-        }
+        self.committed_instruction(&record, worker);
         self.observe_instruction(&record);
         Ok(record)
     }

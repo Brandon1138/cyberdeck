@@ -62,47 +62,17 @@ impl Feed {
                 Err(e) if e.code == "SESSION_NOT_FOUND" => None,
                 Err(e) => return Err(e),
             };
-            let supervision = if truth.is_none() {
-                "worker-missing"
-            } else if model.feed_held(binding, id)? == auth["leaseVersion"].as_u64() {
-                "held"
-            } else {
-                "lost"
-            };
-            if supervision != "held" {
-                gaps.push(json!({"sessionId":id,"reason":if supervision=="lost"{"supervision-lost"}else{"worker-missing"}}));
-            }
-            let completion = rows(&ledger["turns"])
-                .iter()
-                .find(|t| num(&t["data"]["turnNumber"]) == turn);
-            let completed =
-                num(&prior["completionTurn"]).max(if num(&ledger["completedTurns"]) >= turn {
-                    turn
-                } else {
-                    0
-                });
-            let unseen = completed > num(&consumed["completionTurn"]);
-            let missing = unseen && completion.is_none();
-            if missing {
-                gaps.push(json!({"sessionId":id,"reason":"completion-unavailable"}));
-            }
             let cursor = num(&consumed["eventOrdinal"]);
             let mut last = prior["eventOrdinal"].as_u64().unwrap_or(cursor);
             let mut reports = vec![];
             let mut intervention = false;
             let mut blocked = false;
-            let mut scanned = cursor;
-            let mut count = 0;
-            if supervision == "held" {
-                for e in sources.events()?.iter().filter(|e| e["workerId"] == id) {
-                    let ordinal = num(&e["ordinal"]);
-                    last = last.max(ordinal);
-                    if ordinal <= cursor || count >= 1000 {
-                        continue;
-                    }
-                    count += 1;
-                    scanned = ordinal;
-                    if budget > 0 && count <= 50 {
+            let mut backlog = false;
+            let supervision = if truth.is_none() {
+                "worker-missing"
+            } else if let Some((head, more)) =
+                model.feed_reports(binding, auth, cursor, last, |e, first| {
+                    if budget > 0 && first {
                         let mut report = select(
                             e,
                             &[
@@ -124,9 +94,32 @@ impl Feed {
                             e["interventionRequired"] == true || e["kind"] == "DECISION_REQUEST";
                         blocked |= e["continuation"] != "continuing";
                     }
-                }
+                })?
+            {
+                last = head;
+                backlog = more;
+                "held"
+            } else {
+                "lost"
+            };
+            if supervision != "held" {
+                gaps.push(json!({"sessionId":id,"reason":if supervision=="lost"{"supervision-lost"}else{"worker-missing"}}));
             }
-            signals.push(json!({"sessionId":id,"intervention":intervention,"blocked":blocked,"backlog":supervision=="held" && count==1000 && scanned<last}));
+            let completion = rows(&ledger["turns"])
+                .iter()
+                .find(|t| num(&t["data"]["turnNumber"]) == turn);
+            let completed =
+                num(&prior["completionTurn"]).max(if num(&ledger["completedTurns"]) >= turn {
+                    turn
+                } else {
+                    0
+                });
+            let unseen = completed > num(&consumed["completionTurn"]);
+            let missing = unseen && completion.is_none();
+            if missing {
+                gaps.push(json!({"sessionId":id,"reason":"completion-unavailable"}));
+            }
+            signals.push(json!({"sessionId":id,"intervention":intervention,"blocked":blocked,"backlog":backlog}));
             let mut semantics = json!({"supervision":supervision});
             if let Some(t) = &truth {
                 extend(

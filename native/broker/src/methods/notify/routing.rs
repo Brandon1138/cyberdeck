@@ -15,7 +15,7 @@ fn safe(r: &Value) -> bool {
         && r["submissionAttempt"]["outcome"] != "unknown"
 }
 
-fn effective(r: &Value) -> Value {
+pub(super) fn effective(r: &Value) -> Value {
     let mut next = r.clone();
     if let Some(last) = rows(&r["continuations"]).last() {
         next["actorSessionId"] = last["effectiveActorSessionId"].clone();
@@ -86,9 +86,10 @@ impl Feed {
             .retention_pins()
             .map_err(store_error)
     }
-    pub(super) fn candidates(&self, id: &str) -> Result<Vec<Value>> {
-        let resident =
-            id == "resident:strigoi" || (!self.ordinary_target(id)? && self.pins()?.contains(id));
+    pub(super) fn resident_target(&self, id: &str) -> Result<bool> {
+        Ok(id == "resident:strigoi" || (!self.ordinary_target(id)? && self.pins()?.contains(id)))
+    }
+    pub(super) fn candidates(&self, id: &str, resident: bool) -> Result<Vec<Value>> {
         let mut records = if resident {
             self.unsettled()?
         } else {
@@ -277,6 +278,7 @@ impl Feed {
         next: &Value,
         resident: bool,
         source: &str,
+        prepared: Option<Prepared>,
     ) -> MethodResult {
         self.with_sender(next,|| {
             let actor = text(&next["actorSessionId"]);
@@ -285,14 +287,17 @@ impl Feed {
             let worker = sources.model.feed_session(id)?;
             let binding = sources.model.feed_binding(actor,false)?.unwrap_or_default();
             if r["brokerOwned"] != true {grant(&binding,worker)?;}
-            let mut write = || {
+            let write = || {
                 if resident {self.fence(r,next,worker,&binding)?;}
                 if next["submissionKind"] == "wake" && let Some((reason,obsolete)) = self.wake_hold(next)? {
                     return Ok(json!({"state":if obsolete {"cancelled"} else {"queued"},"wakeHold":reason}));
                 }
                 // Preflight ran outside this permit. Only the synchronous,
                 // epoch-checked composer operation can render here.
-                let result = self.runtime.submit(next,source).unwrap_or_else(||Ok(recovered(worker)));
+                let result = match prepared {
+                    Some(render)=>render(next,source),
+                    None=>self.runtime.submit(next,source).unwrap_or_else(||Ok(recovered(worker))),
+                };
                 if resident && (result.as_ref().is_ok_and(|v| matches!(text(&v["state"]), "queued"|"undelivered"))
                     || result.as_ref().is_err_and(|e| e.code == "SESSION_BUSY" && e.message == "A human controller currently owns this thread")) {
                     r["submissionAttempt"]["outcome"] = json!("refused");

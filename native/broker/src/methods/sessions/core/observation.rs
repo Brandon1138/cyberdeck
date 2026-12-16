@@ -5,7 +5,6 @@ use std::os::unix::fs::MetadataExt;
 #[derive(Default)]
 pub(super) struct Sources {
     sessions: Mutex<HashMap<String, Arc<Mutex<Source>>>>,
-    cursor: Mutex<Option<NativeActivityCursor>>,
     pub(super) roots: OnceLock<(PathBuf, PathBuf)>,
 }
 #[derive(Default)]
@@ -206,24 +205,9 @@ impl SessionCore {
         )
     }
     pub(super) fn capture_activity(&self, work: impl FnOnce(&mut TurnNativeCapture<'_>)) {
-        let shared = &self.sessions.shared;
-        let mut cursor = self.native.cursor.lock();
-        let mut activity = shared.coordination.activity.lock();
-        let Some(recorder) = activity.as_mut() else {
-            return;
-        };
-        let mut instructions = store::InstructionStore::new(self.root());
-        let mut threads = shared.transcript.lock();
-        let mut history = (&mut instructions, &mut *threads);
-        let mut capture = TurnNativeCapture::with_cursor(
-            cursor.take().unwrap_or_else(|| {
-                NativeActivityCursor::new(self.root().join("activity/native-cursors"))
-            }),
-            recorder,
-            &mut history,
-        );
-        work(&mut capture);
-        *cursor = Some(capture.into_cursor());
+        if let Some(feed) = self.feed() {
+            feed.capture_activity(work);
+        }
     }
     pub(super) fn sample(&self, input: &CaptureWorkerTurns) -> Result<Sample> {
         self.sample_with_messages(input, None)

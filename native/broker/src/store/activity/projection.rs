@@ -138,7 +138,8 @@ impl AgentActivityStore {
         let prefix = wire::stringify(
             &json!({"version":2,"audits":audits,"events":events,"handoffs":handoffs}),
         )?;
-        let complete = self.emit_rows(
+        let complete = Self::emit_rows(
+            |key, event| self.emit(key, event),
             (audit_rows, audit_start),
             (event_rows, event_start),
             &state.handoffs[handoff_start..],
@@ -151,28 +152,15 @@ impl AgentActivityStore {
         }
     }
 
-    /// The live projection never checkpoints a prefix. Only replay has the
-    /// entire ordered authority snapshot needed to prove that watermark.
-    pub(crate) fn committed(&mut self, row: &Value, prior: &indexmap::IndexMap<String, Value>) {
-        let changed: HashMap<_, _> = rows(&row["subjects"])
-            .iter()
-            .map(|s| (text(&s["subjectId"]), s))
-            .collect();
-        if self
-            .emit_rows(
-                (Rows::Slice(rows(&row["audits"])), 0),
-                (Rows::Slice(rows(&row["events"])), 0),
-                rows(&row["handoffs"]),
-                |id| changed.get(id).copied().or_else(|| prior.get(id)),
-            )
-            .is_err()
-        {
-            let _ = self.note_gap(None);
+    fn emit(&mut self, key: &str, event: Value) -> Result<bool> {
+        if event["sessionId"].is_null() {
+            self.note_gap(Some(key)).map(|_| true)
+        } else {
+            self.capture_projection(event)
         }
     }
-
     fn emit_rows<'a>(
-        &mut self,
+        mut output: impl FnMut(&str, Value) -> Result<bool>,
         (audits, audit_start): (Rows<'_>, usize),
         (events, event_start): (Rows<'_>, usize),
         handoffs: &[Value],
@@ -209,11 +197,7 @@ impl AgentActivityStore {
                 }
             }
             event["coordination"] = coord;
-            let result = if event["sessionId"].is_null() {
-                self.note_gap(Some(key)).map(|_| true)
-            } else {
-                self.capture_projection(event)
-            };
+            let result = output(key, event);
             if result.is_err() {
                 complete = false;
                 return Ok(false);
@@ -299,6 +283,67 @@ impl AgentActivityStore {
     }
 }
 
+impl ActivityRecorder {
+    fn emit(&mut self, key: &str, event: Value) -> Result<bool> {
+        if event["sessionId"].is_null() {
+            self.note_gap(Some(key)).map(|_| true)
+        } else {
+            self.capture_projection(event)
+        }
+    }
+    pub(crate) fn reconcile(
+        &mut self,
+        history: &Option<
+            std::sync::Arc<parking_lot::Mutex<crate::projection::sessions::history::History>>,
+        >,
+    ) {
+        if let Self::Available(store) = self {
+            return store.reconcile(history);
+        }
+        // A disabled recorder has no checkpoint capability. Count the same
+        // attempts as a fresh projection, streaming from the validated fold.
+        if let Some(history) = history {
+            let history = history.lock();
+            let subjects: HashMap<_, _> = history
+                .state
+                .subjects
+                .iter()
+                .map(|s| (text(&s["subjectId"]), s))
+                .collect();
+            let result = AgentActivityStore::emit_rows(
+                |key, event| self.emit(key, event),
+                (Rows::Audits(&history), 0),
+                (Rows::Events(&history), 0),
+                &history.state.handoffs,
+                |id| subjects.get(id).copied(),
+            );
+            if result.is_ok() {
+                return;
+            }
+        }
+        let _ = self.note_gap(None);
+    }
+    /// The live projection never checkpoints a prefix. Only replay has the
+    /// entire ordered authority snapshot needed to prove that watermark.
+    pub(crate) fn committed(&mut self, row: &Value, prior: &indexmap::IndexMap<String, Value>) {
+        let changed: HashMap<_, _> = rows(&row["subjects"])
+            .iter()
+            .map(|s| (text(&s["subjectId"]), s))
+            .collect();
+        if AgentActivityStore::emit_rows(
+            |key, event| self.emit(key, event),
+            (Rows::Slice(rows(&row["audits"])), 0),
+            (Rows::Slice(rows(&row["events"])), 0),
+            rows(&row["handoffs"]),
+            |id| changed.get(id).copied().or_else(|| prior.get(id)),
+        )
+        .is_err()
+        {
+            let _ = self.note_gap(None);
+        }
+    }
+}
+
 fn digest(key: &str) -> String {
     hex::encode(Sha256::digest(node_utf8(key).as_bytes()))
 }
@@ -333,7 +378,7 @@ impl AgentActivityStore {
     }
 }
 
-impl AgentActivityStore {
+impl ActivityRecorder {
     /// activity-instruction-store.ts. A failed observer cannot reject a receipt.
     pub(crate) fn instruction(&mut self, record: &Value, target: &str, worker: Option<&Value>) {
         let id = text(&record["id"]);
@@ -371,21 +416,10 @@ impl AgentActivityStore {
         }
         let _ = self.capture_projection(frame);
         let container = worker.is_some_and(|s| s["executor"] == "orbstack-container");
-        let gap = if accepted && !container {
-            "unwired"
-        } else if matches!(status, "completed" | "undelivered" | "cancelled")
-            && (!container
-                || record.get("expectedTurn").is_none()
-                || worker.is_none_or(|s| s.get("generation").is_none()))
-        {
-            "failed"
-        } else {
-            return;
-        };
-        {
+        if accepted && !container {
             let _ = self.capture_projection(json!({
                 "schemaVersion":1,"sequence":0,"eventId":uuid::Uuid::new_v4().to_string(),
-                "sourceKey":format!("native-capture-{gap}:{id}"),"runId":run,
+                "sourceKey":format!("native-capture-unwired:{id}"),"runId":run,
                 "workerId":target,"sessionId":target,"instructionId":id,
                 "observedAt":timestamp(),"kind":"capture.gap","operation":"capture",
                 "provenance":"broker","coverage":"unavailable","outcome":"unknown","gap":"unsupported-source"

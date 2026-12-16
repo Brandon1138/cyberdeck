@@ -12,7 +12,7 @@ mod params;
 mod subscriptions;
 #[cfg(test)]
 #[path = "session_io_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 use super::sessions::{Clients, Schema, core::SessionCore};
 use crate::{
@@ -212,8 +212,6 @@ impl SessionIo {
         }
     }
 
-    // RT-SEAM(rt-wire): retain register's return value on the writable
-    // router and write only Some(error) for these uncorrelated frames.
     /// The non-RPC protocol has no acknowledgement on success. A bare
     /// detach, unlike session.detach, never changes explicit Fleet history.
     pub async fn control_frame(
@@ -344,8 +342,7 @@ pub(crate) fn register(registry: &mut MethodRegistry, sessions: Arc<Sessions>) -
                 .map_err(internal)?
         }
     });
-    // The existing route returns early for live records, including stale
-    // targets. Serialize conditional clears with explicit detach appends.
+    // Keep conditional clears on the same write tail as explicit detaches.
     let target = io.clone();
     registry.wrap_read("fleet.reattach", move |_| {
         Box::new(move |_, params: Box<RawValue>| {

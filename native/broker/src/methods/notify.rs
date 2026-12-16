@@ -3,10 +3,13 @@ mod admission;
 mod attention;
 mod capture;
 mod delivery;
+mod flush;
+pub use flush::{Preparation, Prepared};
 mod inbox;
 mod instructions;
 mod legacy;
 mod lifecycle;
+mod native;
 mod observation;
 mod producer;
 mod results;
@@ -137,7 +140,9 @@ pub trait Runtime: Send + Sync {
     fn recovered_session(&self, _id: &str) -> bool {
         self.recovered_only()
     }
-    fn preflight(&self, _record: &Value) -> Option<Value> {
+    /// Captures the live generation now and returns a one-shot render
+    /// operation after reconciliation outside the binding and writer gates.
+    fn prepare_delivery(&self, _id: &str) -> Option<Preparation> {
         None
     }
     fn submit(&self, _record: &Value, _source: &str) -> Option<MethodResult> {
@@ -161,17 +166,10 @@ impl Runtime for System {
 struct Sources {
     model: Arc<Agents>,
     generations: [u64; 3],
-    events: OnceLock<Vec<Value>>,
 }
 impl Sources {
     fn generations(shared: &Shared) -> [u64; 3] {
         [Cache::Config, Cache::Catalog, Cache::Replay].map(|cache| shared.generation(cache))
-    }
-    fn events(&self) -> Result<&[Value]> {
-        if self.events.get().is_none() {
-            let _ = self.events.set(self.model.feed_events()?);
-        }
-        Ok(self.events.get().map_or(&[], Vec::as_slice))
     }
 }
 
@@ -192,6 +190,8 @@ pub struct Feed {
     active: Mutex<indexmap::IndexMap<String, HashSet<String>>>,
     evidence: Arc<store::strigoi::StrigoiStore>,
     instructions: Mutex<InstructionStore>,
+    flushes: Mutex<flush::Flights>,
+    native_cursor: Mutex<Option<crate::runtime::observe::NativeActivityCursor>>,
     inbox: Mutex<Option<Inbox>>,
     #[cfg(test)]
     replay_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -222,10 +222,11 @@ impl Feed {
         let sources = Sources {
             model,
             generations: Sources::generations(&shared),
-            events: OnceLock::new(),
         };
         Self {
             admission: Arc::default(),
+            flushes: Default::default(),
+            native_cursor: Default::default(),
             custody: Default::default(),
             control: Default::default(),
             resident: Default::default(),
@@ -255,7 +256,6 @@ impl Feed {
             *sources = Arc::new(Sources {
                 model: Arc::new(Agents::new(self.shared.clone())),
                 generations,
-                events: OnceLock::new(),
             });
         }
         sources.clone()

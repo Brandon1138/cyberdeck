@@ -1,14 +1,11 @@
 //! Writable activity endpoints share the recorder recovered by lifecycle startup.
-use super::{
-    invalid,
-    sessions::{self, Schema},
-};
+use super::{invalid, sessions::Schema};
 use crate::{
     jsjson,
     projection::{context::ReadContext, sessions::valid_uuid, shared::Cache},
     protocol::{MethodResult, RpcError},
     server::MethodRegistry,
-    store::{AgentActivityStore, StoreError},
+    store::{ActivityRecorder, AgentActivityStore, StoreError},
 };
 use futures::channel::oneshot;
 use serde_json::{Value, json, value::RawValue};
@@ -181,7 +178,7 @@ fn page(store: &AgentActivityStore, events: Vec<Value>) -> MethodResult {
 struct EmptyPoll {
     method: &'static str,
     params: Box<RawValue>,
-    revision: (u64, u64),
+    revision: (Uuid, u64, u64),
 }
 
 #[derive(PartialEq)]
@@ -223,6 +220,26 @@ fn poll_page(
         });
     }
     Some(result)
+}
+
+fn disabled(dropped: u64, method: &str, params: &RawValue) -> MethodResult {
+    let health = || json!({"degraded":true,"dropped":dropped,"retained":0,"uncertain":true});
+    match method {
+        "activity.health" => Ok(health()),
+        "activity.read" => {
+            Schema::Activity.parse(params)?;
+            Ok(json!({"events":[],"health":health()}))
+        }
+        "activity.readSession" => {
+            Schema::ActivitySession.parse(params)?;
+            Err(RpcError::new(
+                "INTERNAL_ERROR",
+                "ACTIVITY_SESSION_CAPTURE_UNAVAILABLE",
+            ))
+        }
+        PIN => pin(None, params),
+        _ => unreachable!(),
+    }
 }
 
 type Reply = oneshot::Sender<MethodResult>;
@@ -325,18 +342,13 @@ impl ActivityQueue {
 pub(crate) fn register(
     registry: &mut MethodRegistry,
     ctx: Arc<ReadContext>,
-    store: Option<AgentActivityStore>,
+    store: impl Into<ActivityRecorder>,
     lock: Arc<impl Send + Sync + 'static>,
 ) {
     let shared = registry.reads(ctx);
-    let reads = if store.is_some() {
-        READ_METHODS
-    } else {
-        sessions::register_activity_fallback(registry, shared.clone());
-        &[]
-    };
+
     let queue = activity_queue(shared, store, lock);
-    for method in std::iter::once(PIN).chain(reads.iter().copied()) {
+    for method in std::iter::once(PIN).chain(READ_METHODS.iter().copied()) {
         let queue = queue.clone();
         registry.register(
             method,
@@ -349,25 +361,31 @@ pub(crate) fn register(
 
 fn activity_queue(
     shared: Arc<crate::projection::shared::Shared>,
-    store: Option<AgentActivityStore>,
+    store: impl Into<ActivityRecorder>,
     lock: Arc<impl Send + Sync + 'static>,
 ) -> Arc<parking_lot::Mutex<ActivityQueue>> {
-    *shared.coordination.activity.lock() = store;
+    *shared.coordination.activity.lock() = Some(store.into());
     let mut empty = None;
     ActivityQueue::new(move |method, params, access| {
-        let mut store = shared.coordination.activity.lock();
+        let mut store = match access {
+            Access::Inline => shared.coordination.activity.try_lock()?,
+            Access::Blocking => shared.coordination.activity.lock(),
+        };
         // Keep broker exclusion through the final fsync even on disconnect.
         let _guard = &lock;
+        let store = match store.as_mut().expect("registered with recorder") {
+            ActivityRecorder::Available(store) => store,
+            ActivityRecorder::Disabled { dropped } => {
+                if method != "activity.health" && access == Access::Inline {
+                    return None;
+                }
+                return Some(disabled(*dropped, method, params));
+            }
+        };
         if method != PIN {
-            return poll_page(
-                store.as_mut().expect("registered with recorder"),
-                &mut empty,
-                method,
-                params,
-                access,
-            );
+            return poll_page(store, &mut empty, method, params, access);
         }
-        Some(pin(store.as_mut(), params).inspect(|_| shared.invalidate(Cache::Replay)))
+        Some(pin(Some(store), params).inspect(|_| shared.invalidate(Cache::Activity)))
     })
 }
 
@@ -395,6 +413,7 @@ mod tests {
         let store = AgentActivityStore::open_writable(&home.path().join("activity")).unwrap();
         let sessions = Sessions::open(ctx).unwrap();
         let queue = activity_queue(sessions.shared.clone(), Some(store), Arc::new(()));
+        let replay = sessions.shared.generation(Cache::Replay);
         let pins = expected();
         let id = pins["runId"].as_str().unwrap();
         for (i, snapshot) in pins["snapshots"].as_array().unwrap().iter().enumerate() {
@@ -404,6 +423,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(reply, json!({"runId":id,"pinned":i == 1}));
             }
+            assert_eq!(sessions.shared.generation(Cache::Replay), replay);
             let health = sessions.activity(None).unwrap();
             let page = |session| sessions.activity(Some((id, session, 0, 100))).unwrap();
             assert_eq!(

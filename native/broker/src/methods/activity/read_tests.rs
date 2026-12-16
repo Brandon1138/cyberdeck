@@ -6,9 +6,11 @@ use crate::{
     store::WorkerCoordinationStore,
 };
 use std::fs;
-use std::io::{BufWriter, Write};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::{
+    io::{BufWriter, Write},
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const RUN: &str = "00000000-0000-4000-8000-000000000002";
 const SESSION: &str = "00000000-0000-4000-8000-000000000003";
@@ -139,7 +141,7 @@ async fn assert_index_reuse(n: u64) {
 }
 
 #[tokio::test]
-async fn shadow_and_unavailable_recorder_keep_the_projection() {
+async fn shadow_keeps_the_projection_on_obstructed_index() {
     let home = tempfile::tempdir().unwrap();
     let paths = paths(home.path());
     let dir = paths.activity_directory();
@@ -150,27 +152,19 @@ async fn shadow_and_unavailable_recorder_keep_the_projection() {
     fs::create_dir(&index).unwrap();
     let store = AgentActivityStore::open_writable(&dir).ok();
     assert!(store.is_none());
-    let fallback = writable(&paths, store);
+
     let shadow = MethodRegistry::for_state(&paths, None).unwrap();
     let (conn, _rx) = Connection::new();
-    for (method, params) in [
-        (
-            "activity.read",
-            json!({"runId":RUN,"afterSequence":1,"limit":2}),
-        ),
-        ("activity.readSession", json!({"sessionId":SESSION})),
-        ("activity.health", json!({})),
-    ] {
-        let expected = call(&shadow, &conn, method, params.clone()).await.unwrap();
-        let actual = call(&fallback, &conn, method, params).await.unwrap();
-        assert_eq!(
-            jsjson::stringify(&actual).unwrap(),
-            jsjson::stringify(&expected).unwrap()
-        );
-        if method == "activity.health" {
-            assert_eq!(actual["retained"], 4);
-        }
-    }
+    let page = call(
+        &shadow,
+        &conn,
+        "activity.readSession",
+        json!({"sessionId":SESSION}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["health"]["retained"], 4);
+    assert_eq!(page["events"].as_array().unwrap().len(), 4);
     let params = json!({"runId":RUN,"pinned":true});
     assert_eq!(
         call(&shadow, &conn, PIN, params.clone())
@@ -179,10 +173,78 @@ async fn shadow_and_unavailable_recorder_keep_the_projection() {
             .code,
         "METHOD_NOT_FOUND"
     );
+
+    assert!(index.is_dir());
+}
+
+#[tokio::test]
+async fn failed_writable_open_disables_capture_and_counts_drops() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = paths(home.path());
+    let dir = paths.activity_directory();
+    drop(seed(&dir, 4));
+    let index = dir.join("activity-index.sqlite");
+    fs::remove_file(&index).unwrap();
+    fs::create_dir(&index).unwrap();
+    let state_dir = paths.app_state_directory.clone();
+    let mut startup =
+        tokio::task::spawn_blocking(move || crate::lifecycle::Startup::recover(paths))
+            .await
+            .unwrap()
+            .unwrap();
+    let fallback = &mut startup.methods;
+    let (conn, _rx) = Connection::new();
+    let health = json!({"degraded":true,"dropped":1,"retained":0,"uncertain":true});
     assert_eq!(
-        call(&fallback, &conn, PIN, params).await.unwrap_err(),
+        call(fallback, &conn, "activity.read", json!({"runId":RUN}))
+            .await
+            .unwrap(),
+        json!({"events":[],"health":health})
+    );
+    for method in ["activity.read", "activity.readSession", PIN] {
+        assert_eq!(
+            call(fallback, &conn, method, json!({}))
+                .await
+                .unwrap_err()
+                .code,
+            "INVALID_REQUEST"
+        );
+    }
+    assert_eq!(
+        call(
+            fallback,
+            &conn,
+            "activity.readSession",
+            json!({"sessionId":SESSION})
+        )
+        .await
+        .unwrap_err(),
+        RpcError::new("INTERNAL_ERROR", "ACTIVITY_SESSION_CAPTURE_UNAVAILABLE")
+    );
+    let shared = fallback.reads(Arc::new(ReadContext { state_dir }));
+    let row = json!({"subjects":[{"subjectId":RUN,"resources":{"sessionId":SESSION}}],"audits":[{"subjectId":RUN,"auditId":"one"},{"subjectId":SESSION,"auditId":"two"}]});
+    shared
+        .coordination
+        .activity
+        .lock()
+        .as_mut()
+        .unwrap()
+        .committed(&row, &Default::default());
+    assert_eq!(
+        call(fallback, &conn, "activity.health", Value::Null)
+            .await
+            .unwrap()["dropped"],
+        3
+    );
+    let params = json!({"runId":RUN,"pinned":true});
+    assert_eq!(
+        call(fallback, &conn, PIN, params).await.unwrap_err(),
         RpcError::new("INTERNAL_ERROR", "ACTIVITY_PIN_UNAVAILABLE")
     );
+    tokio::task::spawn_blocking(move || startup.shutdown(crate::server::ShutdownReason::Sigterm))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(index.is_dir());
 }
 
@@ -355,3 +417,5 @@ fn empty_poll_checks_revision_params_and_fresh_health() {
     assert_eq!(page["events"][0]["runId"], run);
     assert!(poll(&mut store, method, &raw, Access::Inline).is_none());
 }
+
+mod contention;

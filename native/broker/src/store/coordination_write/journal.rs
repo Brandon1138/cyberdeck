@@ -113,7 +113,7 @@ struct Session {
 #[derive(Default)]
 pub(crate) struct Writer {
     session: Mutex<Option<Session>>,
-    pub(crate) activity: Mutex<Option<store::AgentActivityStore>>,
+    pub(crate) activity: Mutex<Option<store::ActivityRecorder>>,
     pub(crate) feed: std::sync::OnceLock<std::sync::Weak<crate::methods::notify::Feed>>,
 }
 
