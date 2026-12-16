@@ -93,6 +93,7 @@ async fn compare(name: &str) {
             frame: crate::protocol::ServerFrame,
             pushes: Vec<crate::protocol::ServerFrame>,
         }
+        impl crate::protocol::WireFrame for Reply {}
         pipe.write_all(
             &crate::protocol::encode_frame(&Reply {
                 frame: result,

@@ -25,6 +25,8 @@ pub type Result<T> = std::result::Result<T, ProviderError>;
 
 /// P2-MERGE(rt-spine): minimal broker-facing port until runtime/contract.rs
 /// lands. Inputs are validated session records, never raw RPC parameters.
+// RT-SEAM(rt-session): reconcile with runtime::contract::ProviderSessionAdapter.
+#[allow(dead_code)]
 pub trait ProviderSessionAdapter: Send + Sync {
     const ID: &'static str;
     fn build_launch_spec(&self, session: &Value, prompt: Option<&str>) -> Result<LaunchSpec>;
