@@ -63,8 +63,16 @@ async fn compare(name: &str) {
         broker_socket_path: seed["socket"].as_str().unwrap().into(),
     };
     assert!(paths.app_state_directory.starts_with("/tmp"));
-    let startup = Startup::recover(paths).unwrap();
-    startup.started().unwrap();
+    // Match run_broker. Synchronous recovery drives the session ledger
+    // futures internally. Blocking the current-thread test reactor here
+    // can strand a cooperative yield on a large catalog.
+    let startup = tokio::task::spawn_blocking(move || {
+        let startup = Startup::recover(paths).unwrap();
+        startup.started().unwrap();
+        startup
+    })
+    .await
+    .unwrap();
     let (connection, mut events) = Connection::new();
     if name == "p2-report" {
         assert_eq!(reports(&startup, &connection).await, 0);
@@ -103,8 +111,10 @@ async fn compare(name: &str) {
         )
         .unwrap();
     }
-    startup.shutdown(ShutdownReason::Sigterm).unwrap();
-    drop(startup);
+    tokio::task::spawn_blocking(move || startup.shutdown(ShutdownReason::Sigterm))
+        .await
+        .unwrap()
+        .unwrap();
     let _ = writeln!(pipe, "\"closed\"");
     drop(pipe);
     assert!(child.wait().unwrap().success(), "{name}");

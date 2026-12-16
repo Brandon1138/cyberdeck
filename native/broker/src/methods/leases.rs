@@ -11,6 +11,8 @@ mod params;
 mod registration;
 #[cfg(test)]
 mod tests;
+#[path = "workers.rs"]
+pub(crate) mod workers;
 
 use crate::{
     jsjson::{self, Document},
@@ -107,11 +109,14 @@ trait Hooks: Send + Sync {
         "not-running"
     }
 }
-struct Offline;
-impl Hooks for Offline {}
 
 #[derive(Default)]
 pub(super) struct Local {
+    // Let queued lease mutations batch, but never transfer ownership between
+    // a control's credential check and its process or instruction effect.
+    control: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) watch: std::sync::Weak<workers::watch::Watch>,
+    pub(crate) executions: std::sync::Weak<crate::runtime::exec::ExecutionCoordinator>,
     effects: Vec<observers::Effect>,
     credentials: HashMap<(String, String), Credential>,
     last_ordinal: u64,
@@ -129,10 +134,9 @@ impl Service {
             local: observers::feed(&shared)
                 .map(|f| f.custody.clone())
                 .unwrap_or_default(),
+            hooks: Box::new(workers::ExecutionHooks(Arc::downgrade(&shared))),
             shared,
             queue: Default::default(),
-
-            hooks: Box::new(Offline),
         }
     }
     fn startup(state_dir: &Path) -> Self {
@@ -154,8 +158,13 @@ impl Service {
             None
         };
         let params = Arc::new(p);
-        let reply = self.enqueue(name, params.clone());
-        let result = self.resolve(reply)?;
+        let result = {
+            let control =
+                matches!(name, LEASE | HANDOFF).then(|| self.local.lock().control.clone());
+            let _lease = control.as_ref().map(|gate| gate.blocking_read());
+            let reply = self.enqueue(name, params.clone());
+            self.resolve(reply)?
+        };
         match name {
             EVENTS => {
                 let mut page = self.page(&params)?;

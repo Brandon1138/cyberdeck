@@ -7,7 +7,7 @@ mod url;
 
 use crate::{
     BrokerError,
-    methods::activity,
+    methods::{activity, leases::workers::watch},
     paths::AppPaths,
     projection::context::ReadContext,
     server::{BrokerServer, MethodRegistry, ShutdownReason},
@@ -100,7 +100,7 @@ impl Startup {
         let rpc = |e: crate::protocol::RpcError| std::io::Error::other(e.message);
         crate::methods::leases::run_startup_migration_on(recovered.clone(), &retained)
             .map_err(rpc)?;
-        crate::methods::leases::lifecycle::observe_recovered(recovered).map_err(rpc)?;
+        crate::methods::leases::lifecycle::observe_recovered(recovered.clone()).map_err(rpc)?;
         // The registry feed shares the inbox, transcripts, authority, relevance
         // and resident admission barrier with all writers.
         // p2-notify (main.ts:367-375): recover launch receipts, start the feed
@@ -112,7 +112,9 @@ impl Startup {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 feed.start(handle).map_err(rpc)?;
             }
-            // RT-SEAM(rt-agents): start WorkerBudgetEnforcer here once live usage and worker control exist.
+            if let Some(core) = methods.sessions() {
+                watch::start(recovered, core, &feed).map_err(rpc)?;
+            }
             feed.recover_pending_instructions().map_err(rpc)?;
         }
         runtime(RuntimeStep::AttachBindings);
@@ -145,11 +147,16 @@ impl Startup {
     }
     pub fn shutdown(&self, reason: ShutdownReason) -> Result<(), BrokerError> {
         if let Some(feed) = &self.methods.feed {
+            watch::close(feed);
             feed.shutdown(reason.as_str())
                 .map_err(|e| std::io::Error::other(e.message))?;
         }
         if let Some(core) = self.methods.sessions() {
-            core.shutdown_blocking()?;
+            let stopped = core.shutdown_blocking();
+            if let Some(feed) = &self.methods.feed {
+                watch::flush(feed)?;
+            }
+            stopped?;
         }
         shutdown(&self.paths, self.lock.is_some(), reason, offline)
     }
@@ -182,13 +189,21 @@ impl Startup {
                 .await?;
             // Feed timers stop before the stop event and lock release (main.ts order).
             if let Some(feed) = feed.clone() {
-                crate::server::writers::spawn(move || feed.shutdown(reason.as_str()))
-                    .await
-                    .map_err(std::io::Error::other)?
-                    .map_err(|e| std::io::Error::other(e.message))?;
+                crate::server::writers::spawn(move || {
+                    watch::close(&feed);
+                    feed.shutdown(reason.as_str())
+                })
+                .await
+                .map_err(std::io::Error::other)?
+                .map_err(|e| std::io::Error::other(e.message))?;
             }
             if let Some(core) = &sessions {
                 core.shutdown().await.map_err(std::io::Error::other)?;
+            }
+            if let Some(f) = feed.clone() {
+                crate::server::writers::spawn(move || watch::flush(&f))
+                    .await
+                    .map_err(std::io::Error::other)??;
             }
             crate::server::writers::spawn({
                 let paths = paths.clone();
@@ -203,7 +218,15 @@ impl Startup {
         if result.is_err()
             && let Some(core) = sessions
         {
+            if let Some(f) = feed.clone() {
+                let _ = crate::server::writers::spawn(move || watch::close(&f)).await;
+            }
             let _ = core.shutdown().await;
+        }
+        if result.is_err()
+            && let Some(f) = feed.clone()
+        {
+            let _ = crate::server::writers::spawn(move || watch::flush(&f)).await;
         }
         let close = server.close().await;
         // close() aborts connection tasks after its drain limit, but a blocking
@@ -269,9 +292,7 @@ fn shutdown(
     if !writable {
         return Ok(());
     }
-    // RT-SEAM(rt-agents): close worker control and budget subscriptions before stopAll.
     runtime(RuntimeStep::StopSessions);
-    // RT-SEAM(rt-agents): flush session-update liveness here once stopAll emits exits.
     runtime(RuntimeStep::FlushTelemetry);
     journal(
         paths,

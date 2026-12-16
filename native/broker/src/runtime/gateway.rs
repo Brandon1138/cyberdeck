@@ -146,11 +146,53 @@ impl WorkerGateway {
         {
             return response(403, "GATEWAY_SCOPE_REFUSED");
         }
-        // P2-MERGE(rt-agents): retain facade capability/lease checks and durable event idempotency.
+        // The channel verifies current execution ownership. The submit facade authenticates the lease.
         match events.submit(input).await {
             Ok(result) => (200, result),
             Err(_) => failed(),
         }
+    }
+}
+impl super::exec::RuntimeOptions {
+    /// Bind the executor report channel before opening its listener. A dropped
+    /// registry cannot authorize reports through a retained executor callback.
+    pub fn bind_worker_reports(&mut self, methods: &mut crate::server::MethodRegistry) {
+        use crate::{methods::leases::workers, projection::context::ReadContext, server::writers};
+        use std::sync::Arc;
+        let shared = methods.reads(Arc::new(ReadContext {
+            state_dir: self.state_directory.clone(),
+        }));
+        let weak = Arc::downgrade(&shared);
+        self.submit = Some(Arc::new(move |request| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                writers::spawn(move || {
+                    let shared = weak.upgrade().ok_or_else(|| {
+                        RegistryError::new("GATEWAY_SCOPE_REFUSED", "Broker unavailable")
+                    })?;
+                    workers::submit(shared, request)
+                        .map_err(|e| RegistryError::new("GATEWAY_SCOPE_REFUSED", e.message))
+                })
+                .await
+                .map_err(|e| RegistryError::new("INTERNAL_ERROR", e.to_string()))?
+            })
+        }));
+    }
+}
+impl super::exec::BrokerExecutionRuntime {
+    /// Compose the existing executor, report facade and attempt renewals.
+    pub async fn open_with_workers(
+        mut options: super::exec::RuntimeOptions,
+        methods: &mut crate::server::MethodRegistry,
+    ) -> Result<std::sync::Arc<Self>> {
+        let feed = methods
+            .feed
+            .clone()
+            .ok_or_else(|| RegistryError::new("INTERNAL_ERROR", "Worker feed unavailable"))?;
+        options.bind_worker_reports(methods);
+        let runtime = Self::open(options).await?;
+        crate::methods::leases::workers::bind_execution(&feed, &runtime);
+        Ok(runtime)
     }
 }
 fn validate(mut v: Value) -> Option<Value> {

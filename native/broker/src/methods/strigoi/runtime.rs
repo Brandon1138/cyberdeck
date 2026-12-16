@@ -40,14 +40,30 @@ pub trait SessionStarter: Send + Sync {
         prompt: String,
         activate: &Activation<'_>,
     ) -> Result<bool>;
-    /// RT-SEAM(rt-agents): recover exactly the sealed outstanding worker inventory
+    /// Recover exactly the sealed outstanding worker inventory
     /// under the current controller, using the broker's existing credential custodian.
     fn recover_workers(
         &self,
+        control: &Control,
         who: &Value,
         workers: &[Value],
         validate: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<Value>>;
+    ) -> Result<Vec<Value>> {
+        let current = || {
+            validate()?;
+            if !control.runtime.owns(text(&who["sessionId"])) {
+                return Err(internal("STRIGOI_STALE_RECOVERY"));
+            }
+            Ok(())
+        };
+        crate::methods::leases::workers::recovery::recover(
+            control.shared.clone(),
+            self,
+            who,
+            workers,
+            &current,
+        )
+    }
     /// Deliver registry boundary changes, pending launch and turn evidence,
     /// including updates without a visible screen change, after releasing locks.
     fn subscribe(&self, wake: Arc<dyn Fn(&str) + Send + Sync>) -> Box<dyn FnOnce() + Send>;

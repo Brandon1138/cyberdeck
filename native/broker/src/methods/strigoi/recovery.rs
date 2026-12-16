@@ -239,7 +239,9 @@ impl Control {
         let ancestors = lineage(s)?;
         let (workers, waits) = self.inventory(&t["packet"])?;
         validate()?;
-        let mut holds = self.registry()?.recover_workers(who, &workers, &validate)?;
+        let mut holds = self
+            .registry()?
+            .recover_workers(self, who, &workers, &validate)?;
         validate()?;
         for w in waits {
             if ancestors.contains(text(&w["actorSessionId"]))
