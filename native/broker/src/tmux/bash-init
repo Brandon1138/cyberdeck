@@ -1,0 +1,62 @@
+
+# Enter through GNU Bash's POSIX ENV startup path, then restore normal Bash before loading
+# the real login files. This is still startup: history and Readline initialize afterwards.
+builtin set +o posix
+case ":$CYBERDECK_SHELL_BASH_OPTIONS:" in
+  *:inherit_errexit:*) builtin shopt -s inherit_errexit 2>/dev/null || builtin true ;;
+  *) builtin shopt -u inherit_errexit 2>/dev/null || builtin true ;;
+esac
+case ":$CYBERDECK_SHELL_BASH_OPTIONS:" in
+  *:shift_verbose:*) builtin shopt -s shift_verbose ;;
+  *) builtin shopt -u shift_verbose ;;
+esac
+if [[ "$CYBERDECK_SHELL_ENV_SET" == 1 ]]; then
+  builtin export ENV="$CYBERDECK_SHELL_ENV"
+else
+  builtin unset ENV
+fi
+builtin unset CYBERDECK_SHELL_BASH_OPTIONS CYBERDECK_SHELL_ENV_SET CYBERDECK_SHELL_ENV
+if [[ -r /etc/profile ]]; then
+  builtin source /etc/profile
+  cyberdeck_shell_startup_status=$?
+else
+  cyberdeck_shell_startup_status=0
+fi
+for cyberdeck_shell_profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+  if [[ -r "$cyberdeck_shell_profile" && ! -d "$cyberdeck_shell_profile" ]]; then
+    builtin source -- "$cyberdeck_shell_profile"
+    cyberdeck_shell_startup_status=$?
+    break
+  fi
+done
+builtin unset cyberdeck_shell_profile CYBERDECK_SHELL_BASH_INIT
+
+cyberdeck_record_shell_cwd() {
+  builtin local cyberdeck_shell_status=$?
+  builtin printf '%s' "$PWD" >| "$CYBERDECK_SHELL_CWD" || builtin true
+  builtin return "$cyberdeck_shell_status"
+}
+cyberdeck_shell_exit_command=$(builtin trap -p EXIT)
+if [[ -n "$cyberdeck_shell_exit_command" ]]; then
+  cyberdeck_shell_exit_command=${cyberdeck_shell_exit_command#trap -- }
+  cyberdeck_shell_exit_command=${cyberdeck_shell_exit_command% EXIT}
+  # trap -p supplies shell-quoted text, including quotes and newlines in the user's handler.
+  builtin eval -- "cyberdeck_shell_exit_command=$cyberdeck_shell_exit_command"
+fi
+# Both branches enter the user's handler with its original $?; the condition also prevents
+# errexit from skipping that handler when the shell exits with a nonzero status.
+builtin trap -- 'if cyberdeck_record_shell_cwd; then
+  builtin eval -- "$cyberdeck_shell_exit_command"
+else
+  builtin eval -- "$cyberdeck_shell_exit_command"
+fi' EXIT
+# Native Bash presents the login file's final status to the first prompt and bare exit.
+# A top-level return jumps out of the ENV file without updating Bash's last command status.
+# Finish with a function invocation, whose result Bash records like an ordinary command.
+cyberdeck_shell_finish_startup() {
+  builtin local cyberdeck_shell_saved_status=$cyberdeck_shell_startup_status
+  builtin unset cyberdeck_shell_startup_status
+  builtin unset -f cyberdeck_shell_finish_startup
+  builtin return "$cyberdeck_shell_saved_status"
+}
+cyberdeck_shell_finish_startup
