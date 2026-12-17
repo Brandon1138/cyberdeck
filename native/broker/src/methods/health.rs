@@ -82,7 +82,7 @@ impl<F: Fn() -> Option<Generation> + Send + Sync> Method for Cached<F> {
     }
 }
 
-pub(super) fn cache_read(
+pub(crate) fn cache_read(
     registry: &mut MethodRegistry,
     name: &'static str,
     generation: impl Fn() -> Option<Generation> + Send + Sync + 'static,
@@ -185,6 +185,33 @@ mod tests {
         for name in ["thread.list", "session.list"] {
             assert_eq!(call(&r, name, &json!({})).await.unwrap(), json!([]));
         }
+    }
+
+    #[tokio::test]
+    async fn cached_preference_reads_follow_broker_and_external_appends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let r = registry(root);
+        let read = "fleet.nvimLayout";
+        let empty = json!({});
+        let first = call(&r, read, &empty).await.unwrap();
+        assert_eq!(call(&r, read, &empty).await.unwrap(), first);
+        call(&r, "fleet.nvimLayout.set", &json!({"enabled":true}))
+            .await
+            .unwrap();
+        assert_eq!(call(&r, read, &empty).await.unwrap(), json!(true));
+        assert_eq!(call(&r, read, &empty).await.unwrap(), json!(true));
+        // A row appended by anything else must also invalidate the reactor hit.
+        let path = root.join("ui/fleet-preferences.jsonl");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(r#"{"recordType":"fleet.nvim-layout","eventId":"00000000-0000-4000-8000-000000000001","persistedAt":"2026-12-17T00:00:00.000Z","key":"/@nvim-layout","enabled":false}"#);
+        body.push('\n');
+        fs::write(&path, body).unwrap();
+        assert_eq!(call(&r, read, &empty).await.unwrap(), json!(false));
+        let list = "agent.instruction.list";
+        let args = json!({"targetSessionId":"10000000-0000-4000-8000-000000000000"});
+        assert_eq!(call(&r, list, &args).await.unwrap(), json!([]));
+        assert_eq!(call(&r, list, &args).await.unwrap(), json!([]));
     }
 
     #[tokio::test]

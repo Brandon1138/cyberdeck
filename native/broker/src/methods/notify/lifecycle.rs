@@ -61,5 +61,14 @@ pub(crate) fn register(
             service.clone().dispatch(name, params)
         });
     }
+    // The instruction list is a pure fold of instructions.jsonl (no admission).
+    // An unchanged small reply skips the blocking pool and the authority gate.
+    let journal = shared
+        .ctx
+        .state_dir
+        .join("orchestration/instructions.jsonl");
+    crate::methods::health::cache_read(registry, "agent.instruction.list", move || {
+        crate::store::lines::stamp(&journal)
+    });
     feed
 }

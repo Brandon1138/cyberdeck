@@ -82,6 +82,27 @@ pub(super) fn install(
                     // as encoding, before write_all can suspend. I/O, locks and
                     // validation stay on the blocking worker.
                     match method {
+                        // Node answers this from memory on its only thread. A
+                        // blocking-pool round trip (plus a record clone the
+                        // reply never uses) cost Rust its p99/p999 here. Only
+                        // a large replay still encodes off the reactor.
+                        "session.snapshot" if params.get().len() <= 512 => {
+                            if let Some(core) = model.writers.as_ref().and_then(|w| w.live()) {
+                                let p = Schema::Snapshot.parse(params.as_ref())?;
+                                let replay = core.registry().snapshot(&p.id).map_err(core::rpc)?;
+                                use base64::{Engine, engine::general_purpose::STANDARD};
+                                let data = if replay.len() <= 64 * 1024 {
+                                    STANDARD.encode(&replay)
+                                } else {
+                                    tokio::task::spawn_blocking(move || STANDARD.encode(&replay))
+                                        .await
+                                        .map_err(|_| {
+                                            RpcError::new("INTERNAL_ERROR", "Request failed")
+                                        })?
+                                };
+                                return Ok(serde_json::json!({"data":data}));
+                            }
+                        }
                         "session.list" | "thread.list" => {
                             let snapshot = blocking(move || {
                                 model.sessions.list_snapshot().map_err(store_error)
@@ -111,6 +132,23 @@ pub(super) fn install(
                 }
             },
         );
+    }
+    // Preference reads are a pure fold of one broker-written journal. Answer an
+    // unchanged reply on the reactor instead of a blocking-pool round trip,
+    // which is where these sub-millisecond calls picked up their tail.
+    let preferences = stores.ctx.state_dir.join("ui/fleet-preferences.jsonl");
+    for method in [
+        "fleet.preferences",
+        "fleet.folderDispositions",
+        "fleet.nvimLayout",
+        "fleet.projects",
+    ] {
+        if include(method) {
+            let path = preferences.clone();
+            crate::methods::health::cache_read(registry, method, move || {
+                crate::store::lines::stamp(&path)
+            });
+        }
     }
     for method in [
         "execution.health",
