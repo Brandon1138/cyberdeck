@@ -141,6 +141,28 @@ impl StrigoiStore {
         );
         Ok(Some(canonical))
     }
+    /// A persisted attempt id fences another write even without a render receipt.
+    pub fn has_turn_intent(&self, instruction: &str, who: &Value) -> Result<bool> {
+        let id = string(who, "sessionId")?;
+        if self
+            .archived_turn_events(id)?
+            .iter()
+            .any(|e| e["data"]["instructionId"] == instruction)
+        {
+            return Ok(true);
+        }
+        let mut found = false;
+        visit_events(
+            self,
+            id,
+            "STRIGOI_TURN_EVIDENCE_REQUIRES_PAGED_READER",
+            |row| {
+                found |= row["data"]["instructionId"] == instruction;
+                Ok(())
+            },
+        )?;
+        Ok(found)
+    }
     /// Return unknown for a queued or ambiguous intent. Only a matching
     /// provider-native semantic receipt can establish completion.
     pub fn observe_turn(&self, instruction: &str, who: &Value) -> Result<Value> {

@@ -243,7 +243,7 @@ impl Context<'_> {
         recipient: Option<&Value>,
     ) -> MethodResult {
         if let Some(r) = self.receipt(m.id, m.op)? {
-            return replay(&r);
+            return self.replay_ownership(&r);
         }
         let prior =
             self.state().subjects.get(id).ok_or_else(|| {

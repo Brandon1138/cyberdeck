@@ -80,9 +80,6 @@ fn credential(cx: &mut Context<'_>, worker: &str) -> Result<(Value, String, u64)
         let session = cx.session(worker).expect("worker checked at channel entry");
         let input = registration(cx, session, worker)?;
         let result = cx.register(&input)?;
-        // P2-MERGE(p2-orch): after registration fsync and before event auth, share
-        // this process-local (controllerId,workerId)->(leaseToken,leaseVersion)
-        // entry with control and instruction authority. Never restore on restart.
         cx.cache(
             text(&input["controller"]["controllerId"]),
             worker,
@@ -176,10 +173,15 @@ pub(super) fn submit(cx: &mut Context<'_>, p: &Value) -> MethodResult {
     };
     let mutation = format!("worker-event:{worker}:{id}:{suffix}");
     if let Some(receipt) = cx.receipt(&mutation, "event-submit")? {
-        return validation::ack(&receipt["result"]);
+        let ack = validation::ack(&receipt["result"])?;
+        if let Some(event) = previous {
+            cx.announce(event, &ack);
+        }
+        return Ok(ack);
     }
-    let (ack, changes) = if let Some(prior) = previous {
-        (retry(prior), json!({}))
+    let (event, ack, changes) = if let Some(prior) = previous {
+        let ack = retry(prior.clone());
+        (prior, ack, json!({}))
     } else {
         let history = cx.state().history(worker);
         let subject = &cx.state().subjects[worker];
@@ -191,16 +193,11 @@ pub(super) fn submit(cx: &mut Context<'_>, p: &Value) -> MethodResult {
             history.max_sequence + 1,
             cx.now(),
         );
-        evaluate(cx, &event, history, &owner, &token)
+        let (ack, changes) = evaluate(cx, &event, history, &owner, &token);
+        (event.into_value(), ack, changes)
     };
     cx.persist(&mutation, "event-submit", &ack, changes, None)?;
-    // P2-MERGE(p2-startup): after coordination fsync, project the committed
-    // transaction's events in order with the updated subjects (worker.report
-    // received keyed by workerId and SHA-256(eventId), then resolution if any).
-    // P2-MERGE(p2-notify): after activity, publish original unmerged WorkerEvent
-    // and accepted/superseded ack once per eventId (4096-ID FIFO), mark workerId
-    // changed for attention, and queue producer.event for inbox and notices.
-    // Observer failures cannot change the committed acknowledgement.
+    cx.announce(event, &ack);
     validation::ack(&ack)
 }
 

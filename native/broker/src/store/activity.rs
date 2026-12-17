@@ -123,11 +123,16 @@ pub struct AgentActivityStore {
     cap: u64,
     pub sequence: u64,
     last: u64,
+    // Rebuilt alongside the index. Capacity probes never publish counters.
+    retained: u64,
+    index_bytes: u64,
+    sealed_bytes: u64,
     active_bytes: u64,
     active_hash: Sha256,
     retired_hash: Sha256,
     dropped: u64,
     staged: Vec<Value>,
+    instance: uuid::Uuid,
     generation: u64,
     uncertain: bool,
 }
@@ -232,12 +237,16 @@ impl AgentActivityStore {
                 .collect(),
             sequence: through,
             last: 0,
+            retained: 0,
+            index_bytes: 0,
+            sealed_bytes: 0,
             active_bytes: 0,
             active_hash: Sha256::new(),
             retired_hash: Sha256::new(),
             dropped: number(&manifest, "dropped"),
             staged: Vec::new(),
             manifest,
+            instance: uuid::Uuid::new_v4(),
             generation: 1,
             uncertain: false,
         };
@@ -276,6 +285,8 @@ impl AgentActivityStore {
         store.check_layout(false)?;
         store.verify_stamps()?;
         store.index.commit_rebuild()?;
+        store.index_bytes = store.index.bytes()?;
+        store.refresh_sealed_bytes();
         Ok(store)
     }
 
@@ -476,6 +487,8 @@ impl Stage {
 }
 mod pins;
 mod projection;
+mod recorder;
+pub(crate) use recorder::ActivityRecorder;
 mod read;
 mod repair;
 mod write;

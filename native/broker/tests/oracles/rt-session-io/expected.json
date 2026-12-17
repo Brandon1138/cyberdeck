@@ -1,0 +1,396 @@
+{
+  "io": {
+    "attached": "{\"session\":{\"provider\":\"codex\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"workerMode\":\"normal\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"id\":\"@UUID@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"active\",\"attachmentState\":\"controlled\",\"pid\":43210,\"exitCode\":null,\"childIds\":[],\"meaningfulUpdatedAt\":\"@TIME@\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@UUID@\",\"sessionId\":\"@UUID@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"recoveryProcessGroup\":43210,\"launchRecord\":{\"mode\":\"launch\",\"transport\":\"pty\",\"resolvedAt\":\"@TIME@\",\"executable\":\"/bin/sh\",\"args\":[\"@SCRIPT@\"],\"cwd\":\"@ROOT@\",\"cyberdeckEnv\":{},\"inheritedEnvCount\":0,\"truncated\":false}},\"data\":\"Rml4dHVyZSByZWFkeQ0K\"}",
+    "watched": "{\"session\":{\"provider\":\"codex\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"workerMode\":\"normal\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"id\":\"@UUID@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"active\",\"attachmentState\":\"controlled\",\"pid\":43210,\"exitCode\":null,\"childIds\":[],\"meaningfulUpdatedAt\":\"@TIME@\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@UUID@\",\"sessionId\":\"@UUID@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"recoveryProcessGroup\":43210,\"launchRecord\":{\"mode\":\"launch\",\"transport\":\"pty\",\"resolvedAt\":\"@TIME@\",\"executable\":\"/bin/sh\",\"args\":[\"@SCRIPT@\"],\"cwd\":\"@ROOT@\",\"cyberdeckEnv\":{},\"inheritedEnvCount\":0,\"truncated\":false}},\"data\":\"Rml4dHVyZSByZWFkeQ0K\"}",
+    "busy": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"SESSION_ALREADY_CONTROLLED\",\"message\":\"Session already has a controller\"}}\n",
+    "refused": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"NOT_SESSION_CONTROLLER\",\"message\":\"Another client controls this session\"}}\n",
+    "readOnly": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"NOT_SESSION_CONTROLLER\",\"message\":\"Watch clients are read-only\"}}\n",
+    "sent": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"sent\":true}}\n",
+    "submitted": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"submitted\":true}}\n",
+    "detached": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"detached\":true}}\n",
+    "stopped": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"schemaVersion\":1,\"action\":\"stop\",\"workerId\":\"@UUID@\",\"mutationId\":\"stop\",\"status\":\"accepted\",\"revision\":null}}\n",
+    "fleetAck": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"subscribed\":true}}\n",
+    "invalidation": "{\"type\":\"fleet-invalidated\"}\n",
+    "localAck": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"schemaVersion\":1,\"cursor\":0,\"generatedAt\":\"@TIME@\",\"workers\":[]}}\n",
+    "telemetry": "{\"type\":\"local-worker-telemetry\",\"snapshot\":{\"schemaVersion\":1,\"cursor\":1,\"generatedAt\":\"@TIME@\",\"workers\":[]}}\n",
+    "burst": [
+      "{\"type\":\"local-worker-telemetry\",\"snapshot\":{\"schemaVersion\":1,\"cursor\":2,\"generatedAt\":\"@TIME@\",\"workers\":[]}}\n",
+      "{\"type\":\"local-worker-telemetry\",\"snapshot\":{\"schemaVersion\":1,\"cursor\":5,\"generatedAt\":\"@TIME@\",\"workers\":[]}}\n"
+    ],
+    "pushes": [
+      "{\"type\":\"output\",\"sessionId\":\"@UUID@\",\"data\":\"aGVsbG8=\"}\n",
+      "{\"type\":\"output\",\"sessionId\":\"@UUID@\",\"data\":\"G1syMDB+U3RhbmRieS4bWzIwMX4bWzEzdQ==\"}\n",
+      "{\"type\":\"session-ended\",\"sessionId\":\"@UUID@\",\"exitCode\":0}\n"
+    ],
+    "detach": [
+      "{\"recordType\":\"fleet.detach\",\"eventId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"identity\":\"user\",\"sessionId\":\"@UUID@\"}"
+    ],
+    "events": [
+      "{\"id\":\"@UUID@\",\"type\":\"session.attached\",\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"data\":{\"clientId\":\"@UUID@\",\"mode\":\"control\"}}",
+      "{\"id\":\"@UUID@\",\"type\":\"session.attached\",\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"data\":{\"clientId\":\"@UUID@\",\"mode\":\"watch\"}}",
+      "{\"id\":\"@UUID@\",\"type\":\"session.input\",\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"data\":{\"bytes\":5}}",
+      "{\"id\":\"@UUID@\",\"type\":\"session.input\",\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"data\":{\"bytes\":25}}",
+      "{\"id\":\"@UUID@\",\"type\":\"session.detached\",\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"data\":{\"clientId\":\"@UUID@\"}}",
+      "{\"id\":\"@UUID@\",\"type\":\"session.detached\",\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"data\":{\"clientId\":\"@UUID@\"}}",
+      "{\"id\":\"@UUID@\",\"type\":\"session.attached\",\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"data\":{\"clientId\":\"@UUID@\",\"mode\":\"watch\"}}"
+    ],
+    "prompts": [
+      "{\"id\":\"@UUID@\",\"cursor\":2,\"sessionId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"kind\":\"prompt\",\"source\":\"human\",\"text\":\"Standby.\",\"data\":{}}"
+    ]
+  },
+  "bad": [
+    {
+      "method": "session.attach",
+      "params": {
+        "sessionId": "x",
+        "detachIdentity": " \t "
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_format\\\",\\n    \\\"format\\\": \\\"uuid\\\",\\n    \\\"pattern\\\": \\\"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid UUID\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 1,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"detachIdentity\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected string to have >=1 characters\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "session.watch",
+      "params": {
+        "sessionId": 2,
+        "detachIdentity": false
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received number\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"detachIdentity\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received boolean\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "session.watch",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000123",
+        "detachIdentity": "𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀𐀀"
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"too_big\\\",\\n    \\\"maximum\\\": 200,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"detachIdentity\\\"\\n    ],\\n    \\\"message\\\": \\\"Too big: expected string to have <=200 characters\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "session.detach",
+      "params": null,
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"object\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Invalid input: expected object, received null\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "session.submit",
+      "params": {
+        "message": ""
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 1,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"message\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected string to have >=1 characters\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "session.send",
+      "params": {},
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"sessionId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"data\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "session.send",
+      "params": {
+        "sessionId": "00000000-0000-4000-8000-000000000123",
+        "data": null
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"data\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received null\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "modal.answers",
+      "params": {
+        "root": "",
+        "enabled": 42
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 1,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"root\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected string to have >=1 characters\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"boolean\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"enabled\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected boolean, received number\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "modal.answers",
+      "params": false,
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"expected\\\": \\\"object\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Invalid input: expected object, received boolean\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "local.worker.v1.subscribe",
+      "params": {
+        "schemaVersion": 2,
+        "unknown": true
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_value\\\",\\n    \\\"values\\\": [\\n      1\\n    ],\\n    \\\"path\\\": [\\n      \\\"schemaVersion\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected 1\\\"\\n  },\\n  {\\n    \\\"code\\\": \\\"unrecognized_keys\\\",\\n    \\\"keys\\\": [\\n      \\\"unknown\\\"\\n    ],\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Unrecognized key: \\\\\\\"unknown\\\\\\\"\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "local.worker.v1.command",
+      "params": null,
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"expected\\\": \\\"object\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Invalid input: expected object, received null\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "local.worker.v1.command",
+      "params": {},
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_union\\\",\\n    \\\"errors\\\": [],\\n    \\\"note\\\": \\\"No matching discriminator\\\",\\n    \\\"discriminator\\\": \\\"action\\\",\\n    \\\"options\\\": [\\n      \\\"stop\\\",\\n      \\\"extend-budget\\\",\\n      \\\"reduce-budget\\\"\\n    ],\\n    \\\"path\\\": [\\n      \\\"action\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid discriminator value. Expected 'stop' | 'extend-budget' | 'reduce-budget'\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "local.worker.v1.command",
+      "params": {
+        "action": "stop",
+        "mutationId": "   ",
+        "extra": 1,
+        "amount": 7
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_value\\\",\\n    \\\"values\\\": [\\n      1\\n    ],\\n    \\\"path\\\": [\\n      \\\"schemaVersion\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected 1\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"workerId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"reason\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 1,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"mutationId\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected string to have >=1 characters\\\"\\n  },\\n  {\\n    \\\"code\\\": \\\"unrecognized_keys\\\",\\n    \\\"keys\\\": [\\n      \\\"extra\\\",\\n      \\\"amount\\\"\\n    ],\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"Unrecognized keys: \\\\\\\"extra\\\\\\\", \\\\\\\"amount\\\\\\\"\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "local.worker.v1.command",
+      "params": {
+        "action": "extend-budget",
+        "expectedRevision": 0.1,
+        "amount": 0
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_value\\\",\\n    \\\"values\\\": [\\n      1\\n    ],\\n    \\\"path\\\": [\\n      \\\"schemaVersion\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected 1\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"workerId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"reason\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"mutationId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"origin\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 0,\\n    \\\"inclusive\\\": false,\\n    \\\"path\\\": [\\n      \\\"amount\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected number to be >0\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"int\\\",\\n    \\\"format\\\": \\\"safeint\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"expectedRevision\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected int, received number\\\"\\n  }\\n]\"}}\n"
+    },
+    {
+      "method": "local.worker.v1.command",
+      "params": {
+        "action": "reduce-budget",
+        "expectedRevision": 100000000000000000,
+        "amount": "1"
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"[\\n  {\\n    \\\"code\\\": \\\"invalid_value\\\",\\n    \\\"values\\\": [\\n      1\\n    ],\\n    \\\"path\\\": [\\n      \\\"schemaVersion\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected 1\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"workerId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"reason\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"mutationId\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected string, received undefined\\\"\\n  },\\n  {\\n    \\\"expected\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"invalid_type\\\",\\n    \\\"path\\\": [\\n      \\\"amount\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid input: expected number, received string\\\"\\n  },\\n  {\\n    \\\"code\\\": \\\"too_big\\\",\\n    \\\"maximum\\\": 9007199254740991,\\n    \\\"note\\\": \\\"Integers must be within the safe integer range.\\\",\\n    \\\"origin\\\": \\\"int\\\",\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"expectedRevision\\\"\\n    ],\\n    \\\"message\\\": \\\"Too big: expected int to be <=9007199254740991\\\"\\n  }\\n]\"}}\n"
+    }
+  ],
+  "decode": [
+    [
+      "",
+      ""
+    ],
+    [
+      "aG Vs!bG8",
+      "68656c6c6f"
+    ],
+    [
+      "_/+!",
+      "ffff"
+    ],
+    [
+      "QUJD=Z",
+      "414243"
+    ],
+    [
+      "Q",
+      ""
+    ],
+    [
+      "QŁ+_- /",
+      "400fbffb"
+    ],
+    [
+      "Zg",
+      "66"
+    ],
+    [
+      "Zx==",
+      "67"
+    ],
+    [
+      "QQ😀ZZ",
+      "41"
+    ]
+  ],
+  "overlapping": [
+    [
+      "{\"type\":\"output\",\"sessionId\":\"@UUID@\",\"data\":\"QQo=\"}\n",
+      "{\"type\":\"output\",\"sessionId\":\"@UUID@\",\"data\":\"QQo=\"}\n"
+    ],
+    [
+      "{\"type\":\"output\",\"sessionId\":\"@UUID@\",\"data\":\"QQo=\"}\n"
+    ]
+  ],
+  "failure": [
+    "{\"type\":\"output\",\"sessionId\":\"@UUID@\",\"data\":\"QVBJIEVycm9yOiA0MDEgYXV0aGVudGljYXRpb25fZXJyb3IK\"}\n",
+    "{\"type\":\"session-failed\",\"sessionId\":\"@UUID@\",\"code\":\"SESSION_ERRORED\",\"message\":\"API Error: 401 authentication_error\"}\n"
+  ],
+  "modal": {
+    "grants": [
+      "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"root\":\"/project\",\"enabled\":false}}\n",
+      "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"root\":\"/project\",\"enabled\":true,\"grant\":{\"root\":\"/project\",\"authority\":\"operator\",\"grantedAt\":\"@TIME@\"}}}\n",
+      "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"root\":\"/project\",\"enabled\":true,\"grant\":{\"root\":\"/project\",\"authority\":\"operator\",\"grantedAt\":\"@TIME@\"}}}\n",
+      "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"root\":\"/project\",\"enabled\":false}}\n",
+      "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"root\":\"/project\",\"enabled\":false}}\n"
+    ],
+    "decisions": [
+      {
+        "kind": "login",
+        "decision": {
+          "allowed": false,
+          "reason": "Modal kind login is never answerable by policy; it stays with the operator"
+        }
+      },
+      {
+        "kind": "hook-review",
+        "decision": {
+          "allowed": false,
+          "reason": "A hook-review prompt is answerable only with continue-without-hooks, and this request named no answer to check"
+        }
+      },
+      {
+        "kind": "hook-review",
+        "answer": "trust-hooks",
+        "decision": {
+          "allowed": false,
+          "reason": "A hook-review prompt is answerable only with continue-without-hooks; every other answer stays with the operator"
+        }
+      },
+      {
+        "kind": "hook-review",
+        "answer": "continue-without-hooks",
+        "decision": {
+          "allowed": false,
+          "reason": "No operator modal-answer grant covers /project; grant one with `cyberdeck modal-answers on --root /project`",
+          "root": "/project"
+        }
+      },
+      {
+        "kind": "workspace-trust",
+        "answer": "trust",
+        "decision": {
+          "allowed": false,
+          "reason": "No operator modal-answer grant covers /project; grant one with `cyberdeck modal-answers on --root /project`",
+          "root": "/project"
+        }
+      },
+      {
+        "kind": "login",
+        "decision": {
+          "allowed": false,
+          "reason": "Modal kind login is never answerable by policy; it stays with the operator"
+        }
+      },
+      {
+        "kind": "hook-review",
+        "decision": {
+          "allowed": false,
+          "reason": "A hook-review prompt is answerable only with continue-without-hooks, and this request named no answer to check"
+        }
+      },
+      {
+        "kind": "hook-review",
+        "answer": "trust-hooks",
+        "decision": {
+          "allowed": false,
+          "reason": "A hook-review prompt is answerable only with continue-without-hooks; every other answer stays with the operator"
+        }
+      },
+      {
+        "kind": "hook-review",
+        "answer": "continue-without-hooks",
+        "decision": {
+          "allowed": true,
+          "reason": "Operator grant covers /project",
+          "root": "/project"
+        }
+      },
+      {
+        "kind": "workspace-trust",
+        "answer": "trust",
+        "decision": {
+          "allowed": true,
+          "reason": "Operator grant covers /project",
+          "root": "/project"
+        }
+      }
+    ],
+    "rows": [
+      "{\"recordType\":\"modal-answer.granted\",\"eventId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"root\":\"/project\",\"authority\":\"operator\"}",
+      "{\"recordType\":\"modal-answer.revoked\",\"eventId\":\"@UUID@\",\"occurredAt\":\"@TIME@\",\"root\":\"/project\",\"authority\":\"operator\"}"
+    ]
+  },
+  "seed": "{\"schemaVersion\":1,\"recordType\":\"worker-coordination.transaction\",\"transactionId\":\"10000000-0000-4000-8000-000000000508\",\"persistedAt\":\"2026-12-01T10:00:00.000Z\",\"subjects\":[{\"schemaVersion\":1,\"subjectId\":\"00000000-0000-4000-8000-000000000123\",\"subjectKind\":\"worker\",\"origin\":{\"creatorControllerId\":\"owner\",\"taskId\":\"00000000-0000-4000-8000-000000000123\",\"threadId\":\"00000000-0000-4000-8000-000000000123\",\"createdAt\":\"2026-12-01T10:00:00.000Z\"},\"lifecycle\":\"working\",\"resources\":{\"sessionId\":\"00000000-0000-4000-8000-000000000123\",\"eventStreamId\":\"stream\"},\"budget\":{\"schemaVersion\":1,\"declaration\":{\"schemaVersion\":1,\"resource\":\"weekly\",\"allocation\":{\"unit\":\"percent\",\"amount\":40},\"policy\":{\"softLimitRatio\":0.8,\"hardLimitRatio\":1,\"softAction\":\"wrap-up\",\"hardAction\":\"stop\"}},\"revision\":1,\"measurement\":{\"status\":\"unknown\",\"reason\":\"No compatible broker measurement has been observed\"},\"providerRemaining\":{\"status\":\"unavailable\",\"reason\":\"Provider-wide remaining usage is unavailable\"},\"enforcement\":{\"state\":\"active\"},\"createdAt\":\"2026-12-01T10:00:00.000Z\",\"updatedAt\":\"2026-12-01T10:00:00.000Z\"},\"lease\":{\"leaseId\":\"10000000-0000-4000-8000-000000000505\",\"version\":1,\"state\":\"orphaned\",\"issuedAt\":\"2026-12-01T10:00:00.000Z\",\"renewedAt\":\"2026-12-01T10:00:00.000Z\",\"expiresAt\":\"2026-12-01T10:00:00.000Z\",\"orphanedAt\":\"2026-12-01T10:00:00.000Z\",\"reason\":\"fixture\"},\"decisionGate\":{\"state\":\"none\"},\"updatedAt\":\"2026-12-01T10:00:00.000Z\"}],\"events\":[],\"checkpoints\":[],\"audits\":[{\"auditId\":\"10000000-0000-4000-8000-000000000506\",\"mutationId\":\"seed\",\"operation\":\"register\",\"subjectId\":\"00000000-0000-4000-8000-000000000123\",\"actor\":{\"controllerId\":\"owner\",\"familyId\":\"owner\",\"scope\":{\"kind\":\"fleet\",\"scopeId\":\"local\"}},\"occurredAt\":\"2026-12-01T10:00:00.000Z\",\"newLeaseState\":\"orphaned\",\"reason\":\"fixture\",\"outcome\":\"ORPHANED\"},{\"auditId\":\"10000000-0000-4000-8000-000000000507\",\"mutationId\":\"seed\",\"operation\":\"budget-declare\",\"subjectId\":\"00000000-0000-4000-8000-000000000123\",\"actor\":{\"controllerId\":\"cyberdeck-broker\",\"familyId\":\"cyberdeck-broker\",\"scope\":{\"kind\":\"fleet\",\"scopeId\":\"local-broker\"}},\"occurredAt\":\"2026-12-01T10:00:00.000Z\",\"priorLeaseState\":\"orphaned\",\"newLeaseState\":\"orphaned\",\"reason\":\"fixture\",\"outcome\":\"DECLARED_DURING_REGISTRATION\"}],\"liveness\":[],\"handoffs\":[],\"receipts\":[{\"mutationId\":\"seed\",\"operation\":\"register\",\"recordedAt\":\"2026-12-01T10:00:00.000Z\",\"requestHash\":\"490680b980a9813ca8c5b7487dbeb0c2e56f2fc5a5302001ff33fbe363314265\",\"result\":{\"mutationId\":\"seed\",\"operation\":\"register\",\"idempotentReplay\":false,\"outcomes\":[{\"subjectId\":\"00000000-0000-4000-8000-000000000123\",\"code\":\"ORPHANED\",\"leaseVersion\":1,\"leaseExpiresAt\":\"2026-12-01T10:00:00.000Z\"}]}}]}\n",
+  "commands": [
+    {
+      "params": {
+        "schemaVersion": 1,
+        "workerId": "00000000-0000-4000-8000-000000000123",
+        "reason": "  more  ",
+        "mutationId": " adjust ",
+        "expectedRevision": 1,
+        "action": "extend-budget",
+        "amount": 5.25
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"schemaVersion\":1,\"action\":\"extend-budget\",\"workerId\":\"00000000-0000-4000-8000-000000000123\",\"mutationId\":\"adjust\",\"status\":\"updated\",\"revision\":2}}\n"
+    },
+    {
+      "params": {
+        "schemaVersion": 1,
+        "workerId": "00000000-0000-4000-8000-000000000123",
+        "reason": "  more  ",
+        "mutationId": " adjust ",
+        "expectedRevision": 1,
+        "action": "extend-budget",
+        "amount": 5.25
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"schemaVersion\":1,\"action\":\"extend-budget\",\"workerId\":\"00000000-0000-4000-8000-000000000123\",\"mutationId\":\"adjust\",\"status\":\"idempotent\",\"revision\":2}}\n"
+    },
+    {
+      "params": {
+        "schemaVersion": 1,
+        "workerId": "00000000-0000-4000-8000-000000000123",
+        "reason": "  more  ",
+        "mutationId": " adjust ",
+        "expectedRevision": 1,
+        "action": "extend-budget",
+        "amount": 1
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"MUTATION_ID_COLLISION\",\"message\":\"mutation adjust already used for a different budget-adjust request\"}}\n"
+    },
+    {
+      "params": {
+        "schemaVersion": 1,
+        "workerId": "00000000-0000-4000-8000-000000000123",
+        "reason": "  more  ",
+        "mutationId": "conflict",
+        "expectedRevision": 1,
+        "action": "extend-budget",
+        "amount": 5.25
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"BUDGET_REVISION_CONFLICT\",\"message\":\"Budget revision 2 does not match expected revision 1\"}}\n"
+    },
+    {
+      "params": {
+        "schemaVersion": 1,
+        "workerId": "00000000-0000-4000-8000-000000000123",
+        "reason": "  more  ",
+        "mutationId": "high",
+        "expectedRevision": 2,
+        "action": "extend-budget",
+        "amount": 99
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"BUDGET_ADJUSTMENT_INVALID\",\"message\":\"Cannot extend percent budget by 99: ✖ percent budget allocation cannot exceed 100\\n  → at amount\"}}\n"
+    },
+    {
+      "params": {
+        "schemaVersion": 1,
+        "workerId": "00000000-0000-4000-8000-000000000123",
+        "reason": "  more  ",
+        "mutationId": "low",
+        "expectedRevision": 2,
+        "action": "reduce-budget",
+        "amount": 50
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":false,\"error\":{\"code\":\"BUDGET_ADJUSTMENT_INVALID\",\"message\":\"Cannot reduce percent budget by 50: ✖ Too small: expected number to be >0\\n  → at amount\"}}\n"
+    },
+    {
+      "params": {
+        "schemaVersion": 1,
+        "workerId": "00000000-0000-4000-8000-000000000123",
+        "reason": "  more  ",
+        "mutationId": "reduce",
+        "expectedRevision": 2,
+        "action": "reduce-budget",
+        "amount": 10
+      },
+      "frame": "{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"schemaVersion\":1,\"action\":\"reduce-budget\",\"workerId\":\"00000000-0000-4000-8000-000000000123\",\"mutationId\":\"reduce\",\"status\":\"updated\",\"revision\":3}}\n"
+    }
+  ],
+  "ledger": [
+    "{\"schemaVersion\":1,\"recordType\":\"worker-coordination.transaction\",\"transactionId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"subjects\":[{\"schemaVersion\":1,\"subjectId\":\"@UUID@\",\"subjectKind\":\"worker\",\"origin\":{\"creatorControllerId\":\"owner\",\"taskId\":\"@UUID@\",\"threadId\":\"@UUID@\",\"createdAt\":\"@TIME@\"},\"lifecycle\":\"working\",\"resources\":{\"sessionId\":\"@UUID@\",\"eventStreamId\":\"stream\"},\"budget\":{\"schemaVersion\":1,\"declaration\":{\"schemaVersion\":1,\"resource\":\"weekly\",\"allocation\":{\"unit\":\"percent\",\"amount\":45.25},\"policy\":{\"softLimitRatio\":0.8,\"hardLimitRatio\":1,\"softAction\":\"wrap-up\",\"hardAction\":\"stop\"}},\"revision\":2,\"measurement\":{\"status\":\"unknown\",\"reason\":\"No compatible broker measurement has been observed\"},\"providerRemaining\":{\"status\":\"unavailable\",\"reason\":\"Provider-wide remaining usage is unavailable\"},\"enforcement\":{\"state\":\"active\"},\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\"},\"lease\":{\"leaseId\":\"@UUID@\",\"version\":1,\"state\":\"orphaned\",\"issuedAt\":\"@TIME@\",\"renewedAt\":\"@TIME@\",\"expiresAt\":\"@TIME@\",\"orphanedAt\":\"@TIME@\",\"reason\":\"fixture\"},\"decisionGate\":{\"state\":\"none\"},\"updatedAt\":\"@TIME@\"}],\"events\":[],\"checkpoints\":[],\"audits\":[{\"auditId\":\"@UUID@\",\"mutationId\":\"adjust\",\"operation\":\"budget-adjust\",\"subjectId\":\"@UUID@\",\"actor\":{\"controllerId\":\"cyberdeck-broker\",\"familyId\":\"cyberdeck-broker\",\"scope\":{\"kind\":\"fleet\",\"scopeId\":\"local-broker\"}},\"occurredAt\":\"@TIME@\",\"priorLeaseState\":\"orphaned\",\"newLeaseState\":\"orphaned\",\"reason\":\"more\",\"outcome\":\"EXTEND\"}],\"liveness\":[],\"handoffs\":[],\"receipts\":[{\"mutationId\":\"adjust\",\"operation\":\"budget-adjust\",\"recordedAt\":\"@TIME@\",\"requestHash\":\"98074472e57ffd5f0b45b6d29f76c9d89f37696eec5dfd367f7709f20716d71c\",\"result\":{\"mutationId\":\"adjust\",\"operation\":\"budget-adjust\",\"subjectId\":\"@UUID@\",\"revision\":2,\"changed\":true,\"idempotentReplay\":false,\"budget\":{\"schemaVersion\":1,\"declaration\":{\"schemaVersion\":1,\"resource\":\"weekly\",\"allocation\":{\"unit\":\"percent\",\"amount\":45.25},\"policy\":{\"softLimitRatio\":0.8,\"hardLimitRatio\":1,\"softAction\":\"wrap-up\",\"hardAction\":\"stop\"}},\"revision\":2,\"measurement\":{\"status\":\"unknown\",\"reason\":\"No compatible broker measurement has been observed\"},\"providerRemaining\":{\"status\":\"unavailable\",\"reason\":\"Provider-wide remaining usage is unavailable\"},\"enforcement\":{\"state\":\"active\"},\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\"}}}]}",
+    "{\"schemaVersion\":1,\"recordType\":\"worker-coordination.transaction\",\"transactionId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"subjects\":[{\"schemaVersion\":1,\"subjectId\":\"@UUID@\",\"subjectKind\":\"worker\",\"origin\":{\"creatorControllerId\":\"owner\",\"taskId\":\"@UUID@\",\"threadId\":\"@UUID@\",\"createdAt\":\"@TIME@\"},\"lifecycle\":\"working\",\"resources\":{\"sessionId\":\"@UUID@\",\"eventStreamId\":\"stream\"},\"budget\":{\"schemaVersion\":1,\"declaration\":{\"schemaVersion\":1,\"resource\":\"weekly\",\"allocation\":{\"unit\":\"percent\",\"amount\":35.25},\"policy\":{\"softLimitRatio\":0.8,\"hardLimitRatio\":1,\"softAction\":\"wrap-up\",\"hardAction\":\"stop\"}},\"revision\":3,\"measurement\":{\"status\":\"unknown\",\"reason\":\"No compatible broker measurement has been observed\"},\"providerRemaining\":{\"status\":\"unavailable\",\"reason\":\"Provider-wide remaining usage is unavailable\"},\"enforcement\":{\"state\":\"active\"},\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\"},\"lease\":{\"leaseId\":\"@UUID@\",\"version\":1,\"state\":\"orphaned\",\"issuedAt\":\"@TIME@\",\"renewedAt\":\"@TIME@\",\"expiresAt\":\"@TIME@\",\"orphanedAt\":\"@TIME@\",\"reason\":\"fixture\"},\"decisionGate\":{\"state\":\"none\"},\"updatedAt\":\"@TIME@\"}],\"events\":[],\"checkpoints\":[],\"audits\":[{\"auditId\":\"@UUID@\",\"mutationId\":\"reduce\",\"operation\":\"budget-adjust\",\"subjectId\":\"@UUID@\",\"actor\":{\"controllerId\":\"cyberdeck-broker\",\"familyId\":\"cyberdeck-broker\",\"scope\":{\"kind\":\"fleet\",\"scopeId\":\"local-broker\"}},\"occurredAt\":\"@TIME@\",\"priorLeaseState\":\"orphaned\",\"newLeaseState\":\"orphaned\",\"reason\":\"more\",\"outcome\":\"REDUCE\"}],\"liveness\":[],\"handoffs\":[],\"receipts\":[{\"mutationId\":\"reduce\",\"operation\":\"budget-adjust\",\"recordedAt\":\"@TIME@\",\"requestHash\":\"e3b1d84c812cf4e7286dc232b173a71dfa89d98b439039d4d2b1003cf73e9f87\",\"result\":{\"mutationId\":\"reduce\",\"operation\":\"budget-adjust\",\"subjectId\":\"@UUID@\",\"revision\":3,\"changed\":true,\"idempotentReplay\":false,\"budget\":{\"schemaVersion\":1,\"declaration\":{\"schemaVersion\":1,\"resource\":\"weekly\",\"allocation\":{\"unit\":\"percent\",\"amount\":35.25},\"policy\":{\"softLimitRatio\":0.8,\"hardLimitRatio\":1,\"softAction\":\"wrap-up\",\"hardAction\":\"stop\"}},\"revision\":3,\"measurement\":{\"status\":\"unknown\",\"reason\":\"No compatible broker measurement has been observed\"},\"providerRemaining\":{\"status\":\"unavailable\",\"reason\":\"Provider-wide remaining usage is unavailable\"},\"enforcement\":{\"state\":\"active\"},\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\"}}}]}"
+  ],
+  "modes": {
+    "events.jsonl": "600",
+    "ui": "700",
+    "ui/fleet-detaches.jsonl": "600",
+    "orchestration": "700",
+    "orchestration/modal-answer-grants.jsonl": "600",
+    "orchestration/worker-coordination-v1.jsonl": "600"
+  }
+}

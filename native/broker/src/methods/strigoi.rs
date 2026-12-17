@@ -2,6 +2,17 @@
 //! callers see the committed intent, not the result of a later launch.
 pub(super) mod admission;
 mod continuity;
+mod deadlines;
+mod launch;
+mod legacy;
+mod lifecycle;
+mod recovery;
+mod runtime;
+mod succession;
+mod turns;
+pub use legacy::probe as probe_legacy_retirement;
+use lifecycle::{num, terminal};
+pub use runtime::{Activation, Boundary, LaunchOutcome, LaunchReservation, SessionStarter};
 mod params;
 
 use super::RequestParams;
@@ -23,7 +34,11 @@ use admission::Admission;
 use serde_json::{Value, json, value::RawValue};
 use std::{collections::HashSet, path::Path, sync::Arc};
 type Result<T> = std::result::Result<T, RpcError>;
-const METHODS: [&str; 8] = [
+const METHODS: [&str; 12] = [
+    "strigoi.configure",
+    "strigoi.submit",
+    "strigoi.inspect",
+    "strigoi.legacyRetirementConfirm",
     "strigoi.disable",
     "strigoi.suspend",
     "strigoi.resume",
@@ -34,13 +49,48 @@ const METHODS: [&str; 8] = [
     "strigoi.legacyRetirementInspect",
 ];
 
-/// Phase 3 replaces this with the owned runtime, never an RPC-supplied flag.
+/// Retained-only callers cannot infer process ownership from a durable PID.
 pub trait Runtime: Send + Sync {
+    fn sessions(&self) -> Option<&dyn SessionStarter> {
+        None
+    }
+    fn environment(&self) -> Arc<dyn Environment> {
+        Arc::new(System)
+    }
+    fn alfred_skill_path(&self) -> std::path::PathBuf {
+        std::env::home_dir()
+            .unwrap_or_default()
+            .join(".local/share/strigoi/skills/alfred/SKILL.md")
+    }
+    fn validate_selection(&self, p: &Value) -> Result<()> {
+        if matches!(text(&p["model"]), "gpt-5.6-sol" | "gpt-5.6-terra") {
+            return Ok(());
+        }
+        Err(RpcError::new(
+            "ORCHESTRATOR_SELECTION_UNSUPPORTED",
+            format!(
+                "Unsupported orchestrator selection: codex:{}",
+                text(&p["model"])
+            ),
+        ))
+    }
     fn owns(&self, _session: &str) -> bool {
         false
     }
     fn wake_succession(&self) {}
-    fn stop_owned(&self, _state: &Value) -> Result<()> {
+    fn stop_owned(&self, state: &Value) -> Result<()> {
+        if let Some(reg) = self.sessions() {
+            for who in [&identity(state), &state["transition"]["successor"]] {
+                if let Some(id) = who["sessionId"].as_str()
+                    && self.owns(id)
+                    && reg
+                        .get(id)?
+                        .is_some_and(|r| r["generation"] == who["generation"])
+                {
+                    reg.stop(who)?;
+                }
+            }
+        }
         Ok(())
     }
     fn legacy_probe(&self, _state: &Value, _record: &Value) -> MethodResult {
@@ -56,8 +106,18 @@ pub struct Control {
     env: Arc<dyn Environment>,
     runtime: Arc<dyn Runtime>,
     admission: Arc<Admission>,
+    lifecycle: lifecycle::Lifecycle,
+    deadlines: deadlines::Deadlines,
+    instructions: std::sync::OnceLock<parking_lot::Mutex<crate::store::InstructionStore>>,
 }
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
+    register_with(registry, ctx, Arc::new(runtime::Broker));
+}
+pub fn register_with(
+    registry: &mut MethodRegistry,
+    ctx: Arc<ReadContext>,
+    runtime: Arc<dyn Runtime>,
+) -> std::sync::Weak<Control> {
     // The writable registry installs the feed first. Both services must
     // see exactly the same active permits and frozen resident generations.
     let admission = registry
@@ -67,26 +127,45 @@ pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>) {
         .unwrap_or_default();
     let service = Arc::new(Control::from_shared(
         registry.reads(ctx),
-        Arc::new(System),
-        Arc::new(Offline),
+        runtime.environment(),
+        runtime,
         admission,
     ));
+    if let Some(feed) = &registry.feed {
+        let _ = feed.resident.set(Arc::downgrade(&service));
+    }
     for method in METHODS {
         let service = service.clone();
-        registry.register(method, move |_, params: Box<RawValue>| {
+        let handler = move |_: crate::server::Connection, params: Box<RawValue>| {
             let service = service.clone();
             async move {
                 crate::server::writers::spawn(move || {
-                    service
-                        .execute(method, params.as_ref())
-                        .map(jsjson::Document)
+                    let result = service.execute(method, params.as_ref())?;
+                    if matches!(
+                        method,
+                        "strigoi.configure"
+                            | "strigoi.submit"
+                            | "strigoi.resume"
+                            | "strigoi.renew"
+                            | "agent.strigoi.renew"
+                            | "agent.strigoi.acknowledge"
+                    ) {
+                        service.wake();
+                    }
+                    Ok(jsjson::Document(result))
                 })
                 .await
                 .map_err(internal)?
                 .map(jsjson::Document::into_value)
             }
-        });
+        };
+        if method == "strigoi.inspect" {
+            registry.wrap_read(method, move |_| Box::new(handler));
+        } else {
+            registry.register(method, handler);
+        }
     }
+    Arc::downgrade(&service)
 }
 fn code(name: &str) -> RpcError {
     RpcError::new(name, name)
@@ -151,12 +230,19 @@ impl Control {
             env,
             runtime,
             admission,
+            lifecycle: Default::default(),
+            deadlines: Default::default(),
+            instructions: Default::default(),
         }
     }
     pub fn execute(&self, method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
         let p = params::parse(method, raw)?;
-        if method == "strigoi.legacyRetirementInspect" {
-            return self.legacy();
+        match method {
+            "strigoi.inspect" => return self.inspect(),
+            "strigoi.legacyRetirementInspect" => return self.legacy(),
+            "strigoi.legacyRetirementConfirm" => return self.confirm_legacy(&p),
+            "strigoi.submit" => return self.submit(&p),
+            _ => {}
         }
         let generated;
         let id = if let Some(id) = p["mutationId"].as_str() {
@@ -167,6 +253,7 @@ impl Control {
             &generated
         };
         match method {
+            "strigoi.configure" => self.configure(p.clone(), id),
             "strigoi.disable" => self.desired("disabled", id),
             "strigoi.suspend" => self.desired("suspended", id),
             "strigoi.resume" => self.desired("enabled", id),
@@ -202,7 +289,10 @@ impl Control {
         Agents::new(self.shared.clone())
     }
     fn read(&self) -> MethodResult {
-        self.store.read().map_err(store_error)
+        self.store
+            .read()
+            .inspect(|s| self.lifecycle.observe(s))
+            .map_err(store_error)
     }
     fn actor(&self, actor: &str, expected: Option<&Value>) -> Result<(Value, Value, String)> {
         let state = self.read()?;
@@ -229,10 +319,25 @@ impl Control {
         // The post-sync hook invalidates the catalog when retention pins change.
         self.store
             .compare_and_swap(revision, id, &next)
+            .inspect(|s| self.lifecycle.observe(s))
             .map_err(store_error)
     }
     fn desired(&self, desired: &str, id: &str) -> MethodResult {
+        self.set_desired(desired, id, None)
+    }
+    fn set_desired(&self, desired: &str, id: &str, expected: Option<&str>) -> MethodResult {
+        self.lifecycle.fence();
+        let validate = |s: &Value| {
+            if let Some(target) = expected
+                && s["activeBinding"]["sessionId"] != target
+                && s["transition"]["successor"]["sessionId"] != target
+            {
+                return Err(code("STRIGOI_STALE_INCARNATION"));
+            }
+            Ok(())
+        };
         let before = self.read()?;
+        validate(&before)?;
         if before.get("activeBinding").is_some() {
             self.admission.freeze(&identity(&before))
         }
@@ -248,6 +353,7 @@ impl Control {
         }
         let state = self.store.with_authority(|| {
             let mut state = self.read()?;
+            validate(&state)?;
             if desired == "enabled" && state.get("selection").is_none() {
                 return Err(code("STRIGOI_NOT_CONFIGURED"));
             }
@@ -282,7 +388,7 @@ impl Control {
         } else {
             self.runtime.stop_owned(&state)?
         }
-        self.agents().resident(&Value::Null)
+        self.inspect()
     }
     fn renew(&self, expected: &Value, reason: &str, id: &str, who: Option<&Value>) -> MethodResult {
         if blank(id) || blank(reason) {
@@ -356,47 +462,6 @@ impl Control {
             Ok(transition)
         })
     }
-    fn legacy(&self) -> MethodResult {
-        let state = self.read()?;
-        let t = &state["transition"];
-        if t["successor"].is_null()
-            || t["successor"] != identity(&state)
-            || !matches!(text(&t["phase"]), "committed" | "adopting" | "reconciling")
-        {
-            return Err(code("STRIGOI_LEGACY_TARGET_REQUIRED"));
-        }
-        let view = self.agents().resident(&Value::Null)?;
-        let id = text(&t["successor"]["sessionId"]);
-        let r = view.get("runtime").ok_or_else(|| {
-            RpcError::new("SESSION_NOT_FOUND", format!("Session {id} was not found"))
-        })?;
-        let launch = &r["launchRecord"];
-        let args = array(&launch["args"]);
-        if r["provider"] != "codex"
-            || r["kind"] != "orchestrator"
-            || r["executor"] != "host"
-            || r["codexActorMarker"] != true
-            || r.get("recoveryProcessGroup").is_some()
-            || r["exitCode"] != -1
-            || !matches!(
-                text(&r["executionState"]),
-                "cancelled" | "exited" | "failed"
-            )
-            || r["pid"].as_u64().unwrap_or_default() <= 1
-            || launch["mode"] != "launch"
-            || launch["transport"] != "pty"
-            || args.len() < 3
-            || !text(&args[0]).ends_with("/providers/codex/remote-mcp-launch.js")
-            || args[1] != "--actor-session"
-            || args[2] != id
-            || !args
-                .windows(2)
-                .any(|p| p[0] == "--remote" && p[1] == "unix://")
-            || r["generation"] != state["activeGeneration"]
-            || self.runtime.owns(id)
-        {
-            return Err(code("STRIGOI_LEGACY_RUNTIME_NOT_RECONCILABLE"));
-        }
-        self.runtime.legacy_probe(&state, r)
-    }
 }
+#[cfg(test)]
+mod tests;

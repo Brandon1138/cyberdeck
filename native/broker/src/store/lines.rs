@@ -27,6 +27,23 @@ pub(crate) fn version(path: &Path) -> Result<Option<Version>> {
     Ok(optional(path.metadata())?.map(Version::from))
 }
 
+/// Cheap cache generation for a broker-written journal: any append, replace or
+/// chmod changes it. `None` (uncacheable) when the path cannot be stat'ed for
+/// any reason other than absence.
+pub(crate) fn stamp(path: &Path) -> Option<[u64; 2]> {
+    use std::hash::{Hash, Hasher};
+    match path.metadata() {
+        Ok(m) => {
+            let v = Version::from(m);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (v.dev, v.ino, v.mtime_ns, v.ctime_ns).hash(&mut h);
+            Some([v.size, h.finish()])
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some([u64::MAX, 0]),
+        Err(_) => None,
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Boundary {
     /// Original byte position immediately after the final LF. Repair only here.

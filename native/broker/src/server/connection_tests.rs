@@ -366,3 +366,81 @@ async fn malformed_frame_then_rejected_routes_then_ready_results() {
     assert_eq!(replies[2]["id"], 3);
     assert_eq!(replies[3]["id"], 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_frames_are_silent_only_for_the_attached_controller() {
+    use crate::{
+        jsjson,
+        methods::session_io::tests::{registry, start},
+    };
+    for live in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry(home.path(), live));
+        let (control, _rx) = Connection::new();
+        let id = if live {
+            start(home.path(), &reg, &control).await
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let (client, server) = duplex(16 * 1024);
+        let (tx, _shutdown) = mpsc::channel(1);
+        let (_drain, rx) = watch::channel(());
+        let task = tokio::spawn(serve(server, reg.clone(), tx, rx));
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+        let send = |frame: Value| jsjson::stringify(&frame).unwrap() + "\n";
+        let input = send(json!({"type":"input","sessionId":id,"data":"aGk="}));
+        let resize = send(json!({"type":"resize","sessionId":id,"cols":99,"rows":35}));
+        let detach = send(json!({"type":"detach","sessionId":id}));
+        let status = send(json!({"type":"request","id":9,"method":"broker.status","params":{}}));
+        timeout(Duration::from_secs(8), async {
+            macro_rules! next {
+                () => {
+                    jsjson::parse(&lines.next_line().await.unwrap().unwrap()).unwrap()
+                };
+            }
+            let refused = json!({"type":"protocol-error","code":"INVALID_FRAME",
+                "message":"Watch clients are read-only"});
+            for raw in [&input, &resize] {
+                writer.write_all(raw.as_bytes()).await.unwrap();
+                assert_eq!(next!(), refused);
+            }
+            if live {
+                let attach = send(json!({"type":"request","id":1,"method":"session.attach",
+                    "params":{"sessionId":id,"detachIdentity":"operator"}}));
+                writer.write_all(attach.as_bytes()).await.unwrap();
+                assert_eq!(next!()["ok"], true);
+                writer
+                    .write_all(format!("{resize}{input}").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    next!(),
+                    json!({"type":"output","sessionId":id,"data":"aGk="})
+                );
+                writer
+                    .write_all(format!("{detach}{input}{status}").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(next!(), refused);
+                assert!(!home.path().join("ui/fleet-detaches.jsonl").exists());
+            } else {
+                writer
+                    .write_all(format!("{detach}{status}").as_bytes())
+                    .await
+                    .unwrap();
+                let missing = json!({"type":"protocol-error","code":"SESSION_NOT_FOUND",
+                    "message":format!("Session {id} was not found")});
+                assert_eq!(next!(), missing);
+            }
+            assert_eq!(next!()["id"], 9);
+            writer.shutdown().await.unwrap();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        if let Some(core) = reg.sessions() {
+            core.shutdown().await.unwrap();
+        }
+    }
+}

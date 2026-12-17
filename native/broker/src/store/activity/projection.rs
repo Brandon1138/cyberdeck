@@ -1,8 +1,10 @@
 //! Durable post-commit backfill, following activity-coordination-store.ts.
 //! Skip an authority prefix only after both the capture chain and the
 //! independent audit/report/handoff fingerprints have been verified.
+mod rows;
 use super::*;
 use crate::{jsjson::node_utf8, store::WorkerCoordinationState};
+use rows::{CoordinationSource, Rows};
 use time::{OffsetDateTime, macros::format_description};
 
 fn text(v: &Value) -> &str {
@@ -18,21 +20,6 @@ fn timestamp() -> String {
         ))
         .unwrap_or_default()
 }
-fn boundary(
-    rows: &[Value],
-    prior: &Value,
-    fields: impl Fn(&Value) -> Value,
-) -> Result<(usize, Value)> {
-    let mut hash = Sha256::new();
-    let mut skip = 0;
-    for (i, row) in rows.iter().enumerate() {
-        hash.update(wire::line(&fields(row))?);
-        if prior["count"] == i + 1 && prior["hash"] == checksum(&hash) {
-            skip = i + 1;
-        }
-    }
-    Ok((skip, json!({"count":rows.len(),"hash":checksum(&hash)})))
-}
 fn valid_prefix(p: &Value) -> bool {
     p["version"] == 2
         && ["audits", "events", "handoffs"].iter().all(|key| {
@@ -42,31 +29,23 @@ fn valid_prefix(p: &Value) -> bool {
 }
 
 impl AgentActivityStore {
-    pub fn reconcile(&mut self, state: &WorkerCoordinationState) {
-        self.reconcile_startup(state, &mut false);
+    pub fn reconcile(&mut self, source: &impl CoordinationSource) {
+        source.reconcile_into(self);
     }
 
-    // Migration 0001 adds registration audits, never reports. Its second
-    // snapshot must still capture those audits without counting the same
-    // malformed report a second time during one TS service initialization.
-    pub(crate) fn reconcile_startup(
+    fn reconcile_startup(
         &mut self,
         state: &WorkerCoordinationState,
-        uri_gap: &mut bool,
+        audits: Rows<'_>,
+        events: Rows<'_>,
     ) {
         if !self.writable {
             return;
         }
         for _ in 0..3 {
-            match self.project(state) {
+            match self.project(state, audits, events) {
                 Ok(true) => return,
                 Ok(false) => continue,
-                Err(StoreError::Invalid("URI malformed")) => {
-                    if !*uri_gap {
-                        *uri_gap = self.note_gap(None).is_ok();
-                    }
-                    return;
-                }
                 Err(_) => break,
             }
         }
@@ -94,7 +73,12 @@ impl AgentActivityStore {
         self.set_gap(false)?;
         Ok(true)
     }
-    fn project(&mut self, state: &WorkerCoordinationState) -> Result<bool> {
+    fn project(
+        &mut self,
+        state: &WorkerCoordinationState,
+        audit_rows: Rows<'_>,
+        event_rows: Rows<'_>,
+    ) -> Result<bool> {
         let restored = self.restore_projection()?;
         let generation = self.generation;
         let prior = crate::jsjson::document(text(&restored["prefix"]))
@@ -111,7 +95,7 @@ impl AgentActivityStore {
             let s = subject(v);
             json!([s["subjectKind"], s["resources"]["sessionId"]])
         };
-        let (audit_start, audits) = boundary(&state.audits, &prior["audits"], |a| {
+        let (audit_start, audits) = audit_rows.boundary(&prior["audits"], |a| {
             json!([
                 a["auditId"],
                 a["subjectId"],
@@ -122,7 +106,7 @@ impl AgentActivityStore {
                 subject(&a["subjectId"])["budget"]["declaration"]["allocation"]["unit"]
             ])
         })?;
-        let (event_start, events) = boundary(&state.events, &prior["events"], |e| {
+        let (event_start, events) = event_rows.boundary(&prior["events"], |e| {
             json!([
                 e["eventId"],
                 e["workerId"],
@@ -135,27 +119,56 @@ impl AgentActivityStore {
                 mapping(&e["workerId"])
             ])
         })?;
-        let (handoff_start, handoffs) = boundary(&state.handoffs, &prior["handoffs"], |h| {
-            json!([
-                h["handoffId"],
-                h["issuedBy"],
-                h["recipient"],
-                h["issuedAt"],
-                h["state"],
-                h["acknowledgedAt"],
-                h["consumedAt"],
-                rows(&h["manifest"])
-                    .iter()
-                    .map(|w| json!([w["workerId"], mapping(&w["workerId"])]))
-                    .collect::<Vec<_>>()
-            ])
-        })?;
+        let (handoff_start, handoffs) =
+            Rows::Slice(&state.handoffs).boundary(&prior["handoffs"], |h| {
+                json!([
+                    h["handoffId"],
+                    h["issuedBy"],
+                    h["recipient"],
+                    h["issuedAt"],
+                    h["state"],
+                    h["acknowledgedAt"],
+                    h["consumedAt"],
+                    rows(&h["manifest"])
+                        .iter()
+                        .map(|w| json!([w["workerId"], mapping(&w["workerId"])]))
+                        .collect::<Vec<_>>()
+                ])
+            })?;
         let prefix = wire::stringify(
             &json!({"version":2,"audits":audits,"events":events,"handoffs":handoffs}),
         )?;
+        let complete = Self::emit_rows(
+            |key, event| self.emit(key, event),
+            (audit_rows, audit_start),
+            (event_rows, event_start),
+            &state.handoffs[handoff_start..],
+            |id| subjects.get(id).copied(),
+        )?;
+        if complete {
+            self.save_projection(prefix, generation)
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn emit(&mut self, key: &str, event: Value) -> Result<bool> {
+        if event["sessionId"].is_null() {
+            self.note_gap(Some(key)).map(|_| true)
+        } else {
+            self.capture_projection(event)
+        }
+    }
+    fn emit_rows<'a>(
+        mut output: impl FnMut(&str, Value) -> Result<bool>,
+        (audits, audit_start): (Rows<'_>, usize),
+        (events, event_start): (Rows<'_>, usize),
+        handoffs: &[Value],
+        lookup: impl Fn(&str) -> Option<&'a Value>,
+    ) -> Result<bool> {
         let mut complete = true;
         let mut emit = |id: &str, key: &str, fields: Value, coord: Value| -> Result<bool> {
-            let subject = subjects.get(id).copied().unwrap_or(&Value::Null);
+            let subject = lookup(id).unwrap_or(&Value::Null);
             if subject["subjectKind"] == "orchestrator" {
                 return Ok(true);
             }
@@ -184,24 +197,20 @@ impl AgentActivityStore {
                 }
             }
             event["coordination"] = coord;
-            let result = if event["sessionId"].is_null() {
-                self.note_gap(Some(key)).map(|_| true)
-            } else {
-                self.capture_projection(event)
-            };
+            let result = output(key, event);
             if result.is_err() {
                 complete = false;
                 return Ok(false);
             }
             Ok(true)
         };
-        for a in &state.audits[audit_start..] {
+        audits.visit(audit_start, |a| {
             let id = text(&a["subjectId"]);
-            let subject = subjects.get(id).copied().unwrap_or(&Value::Null);
+            let subject = lookup(id).unwrap_or(&Value::Null);
             if a["operation"] == "budget-observe"
                 && subject["budget"]["declaration"]["allocation"]["unit"] == "wall-clock-ms"
             {
-                continue;
+                return Ok(());
             }
             let audit = text(&a["auditId"]);
             let lifecycle = a["operation"] == "lifecycle";
@@ -214,8 +223,9 @@ impl AgentActivityStore {
             "payloadRef":format!("orchestration/worker-coordination-v1.jsonl#audit={audit}")}),
                 json!({"auditId":audit,"operation":a["operation"],"actor":a["actor"]}),
             )?;
-        }
-        for e in &state.events[event_start..] {
+            Ok(())
+        })?;
+        events.visit(event_start, |e| {
             let worker = text(&e["workerId"]);
             let report = text(&e["eventId"]);
             let key = format!("coordination:report:{worker}:{}:received", digest(report));
@@ -243,8 +253,9 @@ impl AgentActivityStore {
                     coord,
                 )?;
             }
-        }
-        for h in &state.handoffs[handoff_start..] {
+            Ok(())
+        })?;
+        for h in handoffs {
             let handoff = text(&h["handoffId"]);
             for entry in rows(&h["manifest"]) {
                 let worker = text(&entry["workerId"]);
@@ -268,10 +279,67 @@ impl AgentActivityStore {
                 }
             }
         }
-        if complete {
-            self.save_projection(prefix, generation)
+        Ok(complete)
+    }
+}
+
+impl ActivityRecorder {
+    fn emit(&mut self, key: &str, event: Value) -> Result<bool> {
+        if event["sessionId"].is_null() {
+            self.note_gap(Some(key)).map(|_| true)
         } else {
-            Ok(true)
+            self.capture_projection(event)
+        }
+    }
+    pub(crate) fn reconcile(
+        &mut self,
+        history: &Option<
+            std::sync::Arc<parking_lot::Mutex<crate::projection::sessions::history::History>>,
+        >,
+    ) {
+        if let Self::Available(store) = self {
+            return store.reconcile(history);
+        }
+        // A disabled recorder has no checkpoint capability. Count the same
+        // attempts as a fresh projection, streaming from the validated fold.
+        if let Some(history) = history {
+            let history = history.lock();
+            let subjects: HashMap<_, _> = history
+                .state
+                .subjects
+                .iter()
+                .map(|s| (text(&s["subjectId"]), s))
+                .collect();
+            let result = AgentActivityStore::emit_rows(
+                |key, event| self.emit(key, event),
+                (Rows::Audits(&history), 0),
+                (Rows::Events(&history), 0),
+                &history.state.handoffs,
+                |id| subjects.get(id).copied(),
+            );
+            if result.is_ok() {
+                return;
+            }
+        }
+        let _ = self.note_gap(None);
+    }
+    /// The live projection never checkpoints a prefix. Only replay has the
+    /// entire ordered authority snapshot needed to prove that watermark.
+    pub(crate) fn committed(&mut self, row: &Value, prior: &indexmap::IndexMap<String, Value>) {
+        let changed: HashMap<_, _> = rows(&row["subjects"])
+            .iter()
+            .map(|s| (text(&s["subjectId"]), s))
+            .collect();
+        if AgentActivityStore::emit_rows(
+            |key, event| self.emit(key, event),
+            (Rows::Slice(rows(&row["audits"])), 0),
+            (Rows::Slice(rows(&row["events"])), 0),
+            rows(&row["handoffs"]),
+            |id| changed.get(id).copied().or_else(|| prior.get(id)),
+        )
+        .is_err()
+        {
+            let _ = self.note_gap(None);
         }
     }
 }
@@ -307,5 +375,55 @@ impl AgentActivityStore {
             }
         }
         Ok(out)
+    }
+}
+
+impl ActivityRecorder {
+    /// activity-instruction-store.ts. A failed observer cannot reject a receipt.
+    pub(crate) fn instruction(&mut self, record: &Value, target: &str, worker: Option<&Value>) {
+        let id = text(&record["id"]);
+        let status = text(&record["status"]);
+        let updated = text(&record["updatedAt"]);
+        let run = record.get("workflowRunId").unwrap_or(&record["id"]);
+        let accepted = status == "accepted";
+        let kind = if status == "completed" {
+            "settled"
+        } else {
+            status
+        };
+        let mut frame = json!({
+            "schemaVersion":1, "sequence":0,
+            "eventId":if accepted { id.to_owned() } else { uuid::Uuid::new_v4().to_string() },
+            "sourceKey":format!("instruction:{id}:{status}:{updated}"),
+            "runId":run,"workerId":target,"sessionId":target,"instructionId":id,
+            "kind":format!("instruction.{kind}"),"operation":"instruction","provenance":"broker",
+            "coverage":if worker.is_some() {"complete-for-source"} else {"partial"},
+            "occurredAt":updated, "observedAt":timestamp(), "outcome":"observed"
+        });
+        if !accepted {
+            frame["parentEventId"] = id.into();
+        }
+        if let Some(cause) = record.get("causationId") {
+            frame["causationId"] = cause.clone();
+        }
+        if let Some(session) = worker {
+            if let Some(generation) = session.get("generation") {
+                frame["generation"] = generation.clone();
+            }
+            if let Some(execution) = session["execution"].get("executionId") {
+                frame["executionId"] = execution.clone();
+            }
+        }
+        let _ = self.capture_projection(frame);
+        let container = worker.is_some_and(|s| s["executor"] == "orbstack-container");
+        if accepted && !container {
+            let _ = self.capture_projection(json!({
+                "schemaVersion":1,"sequence":0,"eventId":uuid::Uuid::new_v4().to_string(),
+                "sourceKey":format!("native-capture-unwired:{id}"),"runId":run,
+                "workerId":target,"sessionId":target,"instructionId":id,
+                "observedAt":timestamp(),"kind":"capture.gap","operation":"capture",
+                "provenance":"broker","coverage":"unavailable","outcome":"unknown","gap":"unsupported-source"
+            }));
+        }
     }
 }

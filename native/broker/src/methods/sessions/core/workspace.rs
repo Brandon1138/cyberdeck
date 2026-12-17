@@ -1,0 +1,327 @@
+use super::*;
+use crate::providers::commands::{CommandRequest, CommandRunner, HostCommandRunner};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use std::path::Component;
+
+type Capture = Shared<BoxFuture<'static, Result<String>>>;
+#[derive(Default)]
+pub(super) struct Captures(Mutex<HashMap<String, Capture>>);
+impl Captures {
+    #[cfg(test)]
+    pub(super) fn ready(&self, cwd: &str, hash: String) {
+        self.0.lock().insert(
+            cwd.into(),
+            futures::future::ready(Ok(hash)).boxed().shared(),
+        );
+    }
+    pub async fn read(&self, cwd: &str) -> Result<String> {
+        let capture = self
+            .0
+            .lock()
+            .entry(cwd.to_owned())
+            .or_insert_with(|| {
+                let path = PathBuf::from(cwd);
+                async move {
+                    providers::cursor::workspace_state::capture_scout_workspace_state_hash(&path)
+                        .await
+                        .map_err(Error::from)
+                }
+                .boxed()
+                .shared()
+            })
+            .clone();
+        let result = capture.clone().await;
+        let mut pending = self.0.lock();
+        if pending
+            .get(cwd)
+            .is_some_and(|active| active.ptr_eq(&capture))
+        {
+            pending.remove(cwd);
+        }
+        result
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            component => out.push(component),
+        }
+    }
+    out
+}
+pub(super) fn verify(request: &Value) -> Result<()> {
+    let cwd = text(&request["cwd"]);
+    if request["profile"] == "scout" {
+        let invalid = |reason: &str| Error::new("INVALID_WORKER_PROFILE", reason);
+        if request.get("brief").is_none() {
+            return Err(invalid("Scout profile requires a structured brief"));
+        }
+        if request["kind"] == "orchestrator" {
+            return Err(invalid("Scout profile can only use worker lifecycle"));
+        }
+        if request["provider"] != "cursor"
+            || request["model"] != "composer"
+            || request["sandbox"] != "read-only"
+            || request["approvalMode"] != "auto"
+            || request["workerMode"] == "caveman"
+        {
+            return Err(invalid(
+                "Scout profile requires Cursor Composer, read-only sandbox, auto approval, and normal worker mode",
+            ));
+        }
+        let root = normalize(Path::new(cwd));
+        for pattern in request["brief"]["scope"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if pattern.starts_with(['/', '!']) {
+                return Err(invalid(&format!(
+                    "Scout scope must be a relative path/glob allowlist entry: {pattern}"
+                )));
+            }
+            if !normalize(&root.join(pattern)).starts_with(&root) {
+                return Err(invalid(&format!(
+                    "Scout scope escapes worker cwd: {pattern}"
+                )));
+            }
+        }
+    }
+    if !Path::new(jsjson::node_utf8(cwd).as_ref())
+        .canonicalize()
+        .is_ok_and(|p| p.is_dir())
+    {
+        return Err(Error::new(
+            "INVALID_SESSION_CWD",
+            format!("Session cwd is not an accessible directory: {cwd}"),
+        ));
+    }
+    Ok(())
+}
+
+fn git(cwd: &str, args: &[&str]) -> std::result::Result<String, String> {
+    let command = HostCommandRunner(tokio::runtime::Handle::current());
+    let env = providers::Environment::from_iter([
+        ("PATH".into(), "/usr/bin:/bin:/opt/homebrew/bin".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("LC_ALL".into(), "C".into()),
+    ]);
+    let mut argv = vec![
+        "--no-optional-locks",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.allow=never",
+    ];
+    argv.extend_from_slice(args);
+    command
+        .run(CommandRequest {
+            executable: "git",
+            args: &argv,
+            cwd,
+            env: Some(&env),
+            timeout_ms: 30_000,
+            max_buffer: 1024 * 1024,
+        })
+        .map(|s| s.trim().into())
+        .map_err(|e| {
+            jsjson::utf16_slice(
+                if e.stderr.is_empty() {
+                    &e.message
+                } else {
+                    e.stderr.trim()
+                },
+                0,
+                Some(2000),
+            )
+        })
+}
+
+pub(super) fn granted(root: &Path, cwd: &str) -> bool {
+    let grants = root.join("orchestration/modal-answer-grants.jsonl");
+    if !grants.is_file() {
+        return false;
+    }
+    let Ok(common) = git(cwd, &["rev-parse", "--git-common-dir"]) else {
+        return false;
+    };
+    if common.is_empty() {
+        return false;
+    }
+    let common = Path::new(cwd).join(common);
+    let primary = if common.ends_with(".git") {
+        common.parent().map(PathBuf::from)
+    } else {
+        git(cwd, &["worktree", "list", "--porcelain"])
+            .ok()
+            .and_then(|v| {
+                v.lines()
+                    .next()?
+                    .strip_prefix("worktree ")
+                    .map(PathBuf::from)
+            })
+    };
+    let Some(primary) = primary.and_then(|p| p.canonicalize().ok()) else {
+        return false;
+    };
+    let mut allowed = false;
+    let valid = store::complete_jsonl_lines(&grants, |line, _| {
+        if line.trim().is_empty() {
+            return Ok(());
+        }
+        let row = jsjson::document(line)?;
+        if row["authority"] != "operator"
+            || !crate::projection::sessions::valid_uuid(text(&row["eventId"]))
+            || jsjson::date_parse_ms(text(&row["occurredAt"])).is_none()
+            || text(&row["root"]).is_empty()
+            || !matches!(
+                text(&row["recordType"]),
+                "modal-answer.granted" | "modal-answer.revoked"
+            )
+        {
+            return Err(StoreError::Invalid("Invalid modal answer grant"));
+        }
+        if Path::new(text(&row["root"])) == primary {
+            allowed = row["recordType"] == "modal-answer.granted"
+        }
+        Ok(())
+    });
+    valid.is_ok() && allowed
+}
+
+fn provision_error(message: impl Into<String>) -> Error {
+    Error::new("WORKSPACE_PROVISION_FAILED", message)
+}
+fn create(mut workspace: Value, cwd: &str, id: &str) -> Result<(Value, Value)> {
+    let repo = match workspace["repositoryPath"].as_str() {
+        Some(root) => root.to_owned(),
+        None => git(cwd, &["rev-parse", "--show-toplevel"]).map_err(|_| {
+            provision_error(format!(
+                "{cwd} is not inside a git repository, so no worktree can be cut from it"
+            ))
+        })?,
+    };
+    let branch = text(&workspace["branch"]);
+    let base = text(&workspace["baseRef"]);
+    let target = workspace["worktreePath"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let leaf = branch
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            let slug = leaf
+                .to_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let slug = if slug.is_empty() {
+                "worktree"
+            } else {
+                slug[..slug.len().min(48)].trim_end_matches('-')
+            };
+            let path = Path::new(&repo);
+            path.with_file_name(format!(
+                "{}-{slug}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        });
+    let target = normalize(&target);
+    let dir = target.to_string_lossy();
+    let commit=git(&repo,&["rev-parse","--verify","--quiet",&format!("{base}^{{commit}}")])
+        .map_err(|_|provision_error(format!("Base ref {base} does not name a commit in {repo}, so there is nothing to cut a worktree from")))?;
+    std::fs::create_dir_all(target.parent().unwrap_or(Path::new("/")))
+        .map_err(|e| provision_error(e.to_string()))?;
+    git(&repo, &["worktree", "add", "-b", branch, &dir, &commit]).map_err(|e| {
+        provision_error(format!(
+            "Could not create worktree {dir} for branch {branch} from {base} ({commit}): {e}"
+        ))
+    })?;
+    if let Ok(admin) = git(&dir, &["rev-parse", "--absolute-git-dir"]) {
+        let row = json!({"version":1,"sessionId":id,"branch":branch,"baseRef":base,"baseCommit":commit,"repositoryPath":repo,"worktreePath":dir,"createdAt":now()});
+        if let Ok(pretty) = jsjson::pretty(&[row]) {
+            let body = pretty
+                .lines()
+                .skip(1)
+                .take_while(|line| *line != "]")
+                .map(|line| line.strip_prefix("  ").unwrap_or(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // The Git admin directory is shared. Only create a new provenance
+            // file here, without changing permissions on its parent.
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let path = Path::new(&admin).join("cyberdeck-provenance.json");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                && file.write_all((body + "\n").as_bytes()).is_ok()
+                && store::files::sync_and_close(file).is_ok()
+            {
+                let _ = store::files::sync_private_file(&path);
+            }
+        }
+    }
+    let modules = Path::new(&repo).join("node_modules");
+    let mut warnings = Vec::new();
+    if modules.is_dir() && !target.join("node_modules").is_dir() {
+        warnings.push(format!("{dir} has no node_modules: Cyberdeck provisions git state only and never runs a package manager. Install inside the worktree if the task needs dependencies; do not link {} into it, because a package manager run from the worktree will try to delete what the link points at.",modules.display()));
+    }
+    let facts = json!({"worktreePath":dir,"repositoryPath":repo,"branch":branch,"baseRef":base,"baseCommit":commit,"warnings":warnings});
+    workspace["worktreePath"] = dir.into_owned().into();
+    workspace["repositoryPath"] = repo.into();
+    Ok((workspace, facts))
+}
+
+pub(super) async fn provision(core: &SessionCore, request: &mut Value, id: &str) -> Result<bool> {
+    if request["executor"] == "orbstack-container"
+        || request["workspace"]["provisioning"] != "cyberdeck-provisioned"
+    {
+        return Ok(false);
+    }
+    let workspace = request["workspace"].clone();
+    let cwd = text(&request["cwd"]).to_owned();
+    let session = id.to_owned();
+    let (workspace, facts) = blocking(move || create(workspace, &cwd, &session)).await?;
+    request["cwd"] = workspace["worktreePath"].clone();
+    request["workspace"] = workspace;
+    if let Err(e) = core
+        .registry()
+        .event(id, "workspace.provisioned", facts)
+        .await
+    {
+        discard(request).await;
+        return Err(provision_error(format!(
+            "Worktree {} was created and then given back because its provisioning could not be journaled: {e}",
+            text(&request["cwd"])
+        )));
+    }
+    Ok(true)
+}
+pub(super) async fn discard(request: &Value) {
+    let ws = request["workspace"].clone();
+    let _ = blocking(move || {
+        let repo = text(&ws["repositoryPath"]);
+        let _ = git(repo, &["worktree", "remove", text(&ws["worktreePath"])]);
+        let _ = git(repo, &["branch", "-d", text(&ws["branch"])]);
+        Ok(())
+    })
+    .await;
+}

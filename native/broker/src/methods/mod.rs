@@ -3,9 +3,12 @@
 pub mod activity;
 pub mod agents;
 pub mod control;
+pub mod fleet_projects;
+pub(crate) mod health;
 pub mod leases;
 pub mod notify;
 pub mod orchestrators;
+pub mod session_io;
 pub mod sessions;
 pub mod strigoi;
 

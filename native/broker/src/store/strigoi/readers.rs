@@ -10,7 +10,7 @@ use crate::projection::shared::Shared;
 pub(super) struct Readers {
     pub coordination: WorkerCoordinationStore,
     pub instructions: Mutex<InstructionStore>,
-    sessions: Mutex<SessionStore>,
+    pub(super) sessions: Mutex<SessionStore>,
     transcript: Mutex<Option<(Stamp, ThreadTranscriptStore)>>,
     registry: Mutex<Weak<Shared>>,
     #[cfg(test)]

@@ -1,8 +1,11 @@
 //! Fleet grant controls and the separate agent peer-creation policy.
 mod directory;
+pub(crate) mod manager;
+mod observers;
 mod params;
 mod peer;
 mod replay;
+mod stop;
 
 use super::RequestParams;
 use crate::{
@@ -70,7 +73,10 @@ async fn dispatch(
 
 pub fn register(registry: &mut MethodRegistry, ctx: Arc<ReadContext>, sessions: Arc<Sessions>) {
     let model = Arc::new(Orchestrators::from_shared(registry.reads(ctx), sessions));
-    for name in METHODS {
+    for name in METHODS
+        .into_iter()
+        .filter(|name| *name != "agent.orchestrator.create")
+    {
         let model = model.clone();
         registry.register(name, move |_, params| dispatch(model.clone(), name, params));
     }
@@ -95,14 +101,21 @@ pub trait LaunchInstructions: Send + Sync {
 pub trait Runtime: Send + Sync {
     fn session(&self, id: &str) -> Result<Option<Arc<Value>>, RpcError>;
 
-    // P2-MERGE(p2-strigoi): use the shared draining barrier's permit in
-    // resident_admission. A frozen identity takes precedence over suspension.
+    fn launch_peer(
+        &self,
+        _p: &Value,
+        _depth: u64,
+        _instruction: Option<&str>,
+    ) -> Option<Result<(Value, Value), RpcError>> {
+        None
+    }
+
+    // Optional additional fence for injected runtime adapters.
     fn resident_frozen(&self, _actor: &str, _incarnation: u64, _generation: u64) -> bool {
         false
     }
 
     fn instructions(&self) -> Option<&dyn LaunchInstructions> {
-        // P2-MERGE(p2-notify): supply the shared InstructionQueue here.
         None
     }
 
@@ -132,6 +145,10 @@ pub trait Runtime: Send + Sync {
 }
 
 impl Runtime for Arc<Sessions> {
+    fn instructions(&self) -> Option<&dyn LaunchInstructions> {
+        observers::feed(&self.shared).map(|_| self as &dyn LaunchInstructions)
+    }
+
     fn session(&self, id: &str) -> Result<Option<Arc<Value>>, RpcError> {
         self.binding_record(id).map_err(store_error)
     }
@@ -181,7 +198,7 @@ impl<R: Runtime> Orchestrators<R> {
         let p = params::parse(method, raw)?;
         match method {
             "orchestrator.cavemanWorkers" => self.caveman(&p),
-            "orchestrator.reset" => self.reset(&p, false, |_| Ok(())),
+            "orchestrator.reset" => self.reset(&p, false, |b| self.removed(b)),
             "orchestrator.fableWorkers" => self.toggle(&p, "worker.start.fable"),
             "orchestrator.peerCreate" => self.toggle(&p, "orchestrator.create"),
             "agent.orchestrator.create" => self.create(&p),
@@ -205,11 +222,10 @@ impl<R: Runtime> Orchestrators<R> {
     }
 
     fn toggle(&self, p: &Value, capability: &str) -> MethodResult {
-        self.shared
-            .bindings
-            .lock()
-            .with_authority(|store| self.toggle_locked(store, p, capability))
-            .map_err(store_error)?
+        OrchestratorStore::with_binding_authority(&self.shared.ctx.state_dir, || {
+            self.toggle_locked(&mut self.shared.bindings.lock(), p, capability)
+        })
+        .map_err(store_error)?
     }
 
     fn toggle_locked(
@@ -262,20 +278,16 @@ impl<R: Runtime> Orchestrators<R> {
         Ok(json!({"key":key,"configured":true,"enabled":enabled,"sessionId":binding["sessionId"]}))
     }
 
-    fn resident_grant(
-        &self,
-        _expected: u64,
-        _mutation: &str,
-        _next: &Value,
-    ) -> Result<(), RpcError> {
-        // P2-MERGE(p2-strigoi): CAS(expected, mutation, next) under the current
-        // binding authority. Wait for file and parent sync before returning Ok.
-        Err(internal("STRIGOI_UNAVAILABLE"))
+    fn resident_grant(&self, expected: u64, mutation: &str, next: &Value) -> Result<(), RpcError> {
+        crate::store::strigoi::StrigoiStore::new(&self.shared.ctx.state_dir)
+            .compare_and_swap(expected, mutation, next)
+            .map(drop)
+            .map_err(store_error)
     }
 
     /// Final ordinary binding step in session.delete, after its terminal check.
     pub fn reset_session_binding(&self, session_id: &str) -> MethodResult {
-        self.reset_session_binding_observed(session_id, |_| Ok(()))
+        self.reset_session_binding_observed(session_id, |b| self.removed(b))
     }
 
     pub(crate) fn reset_session_binding_observed(
@@ -292,6 +304,8 @@ impl<R: Runtime> Orchestrators<R> {
         deleting: bool,
         removed: impl FnOnce(&Value) -> Result<(), RpcError>,
     ) -> MethodResult {
+        let gate = OrchestratorStore::authority(&self.shared.ctx.state_dir).map_err(store_error)?;
+        let _owner = gate.lock();
         let mut store = self.shared.bindings.lock();
         let (key, binding) = target(&mut store, p, deleting)?;
         let Some(binding) = binding else {
@@ -325,9 +339,6 @@ impl<R: Runtime> Orchestrators<R> {
         drop(store);
         self.shared.invalidate(Cache::Catalog);
         removed(&binding)?;
-        // P2-MERGE(p2-notify): use the same observer for standalone orchestrator.reset.
-        // P2-MERGE(p2-coord): then await orchestratorLiveness.bindingRemoved(binding)
-        // and invalidate Cache::Replay after its durable append.
         Ok(if deleting {
             json!({"reset":true,"key":key})
         } else {

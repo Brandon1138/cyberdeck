@@ -1,5 +1,6 @@
 //! Workflow records have no envelope. Ignore the final fragment on read,
 //! but never repair it on append (WorkflowStore uses openPrivateAppendFile).
+use super::strigoi::StrigoiStore;
 use super::{
     Result, StoreError, files,
     jobs::{Sources, error, schema},
@@ -9,17 +10,20 @@ use crate::jsjson;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::{fs::File, io::Write};
 
 pub struct WorkflowStore {
     dir: PathBuf,
     sources: Sources,
+    evidence: OnceLock<Arc<StrigoiStore>>,
 }
 impl WorkflowStore {
     pub fn new(root: &Path, sources: Sources) -> Self {
         Self {
             dir: root.join("orchestration"),
             sources,
+            evidence: Default::default(),
         }
     }
     fn read(
@@ -65,17 +69,33 @@ impl WorkflowStore {
     }
     pub fn put_run(&self, run: &Value) -> Result<()> {
         let parsed = schema::parse("run", run)?;
-        // P2-MERGE(p2-strigoi): guard [ownerSessionId, ...participantSessionIds] through append and capture.
-        append_synced(&self.dir.join("workflow-runs.jsonl"), &parsed)?;
-        // P2-MERGE(p2-strigoi): capture parsed workflow run in sources after file fsync, before guard release.
-        Ok(())
+        let ids = std::iter::once(&parsed["ownerSessionId"])
+            .chain(super::list(&parsed, "participantSessionIds"))
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        self.publish("workflow-runs.jsonl", &parsed, &ids)
     }
     pub fn put_message(&self, message: &Value) -> Result<()> {
         let parsed = schema::parse("message", message)?;
-        // P2-MERGE(p2-strigoi): guard [fromSessionId, toSessionId] through append and capture.
-        append_synced(&self.dir.join("workflow-messages.jsonl"), &parsed)?;
-        // P2-MERGE(p2-strigoi): capture parsed message after file fsync, before guard release.
-        Ok(())
+        let ids = [
+            string(&parsed, "fromSessionId")?.to_owned(),
+            string(&parsed, "toSessionId")?.to_owned(),
+        ];
+        self.publish("workflow-messages.jsonl", &parsed, &ids)
+    }
+    pub(crate) fn with_evidence(self, evidence: Arc<StrigoiStore>) -> Self {
+        let _ = self.evidence.set(evidence);
+        self
+    }
+    fn publish(&self, file: &str, parsed: &Value, ids: &[String]) -> Result<()> {
+        let evidence = self
+            .evidence
+            .get_or_init(|| Arc::new(StrigoiStore::new(self.dir.parent().expect("workflow root"))));
+        evidence.publishing(ids, |controller| {
+            append_synced(&self.dir.join(file), parsed)?;
+            evidence.record("workflow", string(parsed, "id")?, parsed, ids, controller)
+        })
     }
     /// Input has passed CreateWorkflowParamsSchema. Check the actor as a
     /// session too, but only other participants require workflow.run.

@@ -40,7 +40,7 @@ impl Feed {
             .list_unsettled()
             .map_err(instruction_error)
     }
-    pub(super) fn mailbox(&self, actor: &str) -> Result<Vec<Value>> {
+    pub(in crate::methods) fn mailbox(&self, actor: &str) -> Result<Vec<Value>> {
         self.instruction_list(Some(actor))
     }
 
@@ -48,10 +48,11 @@ impl Feed {
         let record = self
             .instructions
             .lock()
-            .put(row)
+            .put(row, &self.evidence)
             .map_err(instruction_error)?;
-        // P2-MERGE(p2-startup): record instruction activity for the parsed snapshot
-        // after append fsync, before notifying the producer. Ignore activity failures.
+        let sources = self.sources();
+        let worker = sources.model.feed_session(target(&record)).ok();
+        self.committed_instruction(&record, worker);
         self.observe_instruction(&record);
         Ok(record)
     }
@@ -197,8 +198,10 @@ impl Feed {
     pub fn enqueue_instruction(&self, input: &Value) -> MethodResult {
         let p = params::parse_writable("agent.thread.enqueue", input)?;
         let id = text(&p["targetSessionId"]);
-        let row = self.serialized(|| self.accept(&p, None))?;
-        // P2-MERGE(p2-strigoi): defer flush until nested admission is released.
+        let row = self.with_sender(&p, || self.serialized(|| self.accept(&p, None)))?;
+        if self.defer(id) {
+            return Ok(row);
+        }
         self.flush_instructions(id)?;
         Ok(self.instruction(text(&row["id"]))?.unwrap_or(row))
     }
@@ -218,7 +221,9 @@ impl Feed {
                 "actorSessionId":actor,"targetSessionId":worker["id"],"message":message,"messageId":id
             }),
         )?;
-        self.serialized(|| self.accept(&p, Some((worker, native))))
+        self.admitted(actor, || {
+            self.serialized(|| self.accept(&p, Some((worker, native))))
+        })
     }
 
     fn accept(&self, p: &Value, launch: Option<(&Value, bool)>) -> MethodResult {

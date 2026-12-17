@@ -58,8 +58,18 @@ where
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: build the writable composition without the production executor.
+    pub(crate) static SKIP_EXECUTION_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct MethodRegistry {
     reads: Option<Arc<Shared>>,
+    pub(crate) session_core: Option<Arc<crate::methods::sessions::core::SessionCore>>,
+    /// Writable mode only: owner of raw input/resize/detach frames for live attachments.
+    session_io: Option<Arc<crate::methods::session_io::SessionIo>>,
+
     pub(super) job_order: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub(crate) fleet_clients: crate::methods::sessions::Clients,
     methods: HashMap<&'static str, Box<dyn Method>>,
@@ -91,14 +101,43 @@ impl MethodRegistry {
         ceiling: Option<u64>,
         writable: bool,
     ) -> Result<Self, BrokerError> {
+        let owner = if writable {
+            let mut catalog = crate::store::SessionStore::new(&paths.app_state_directory);
+            let records = catalog.load()?;
+            Some((catalog, records))
+        } else {
+            None
+        };
+        Self::for_catalog(paths, ceiling, owner, None, None)
+    }
+
+    pub fn runtime(&self) -> Option<crate::runtime::RegistryHandle> {
+        self.session_core.as_ref().map(|s| s.registry().clone())
+    }
+    pub fn sessions(&self) -> Option<Arc<crate::methods::sessions::core::SessionCore>> {
+        self.session_core.clone()
+    }
+    pub fn nvim(&self) -> Option<Arc<crate::nvim::NvimBindingService>> {
+        self.session_core.as_ref()?.nvim()
+    }
+    pub(crate) fn for_catalog(
+        paths: &AppPaths,
+        ceiling: Option<u64>,
+        owner: Option<(crate::store::SessionStore, Vec<serde_json::Value>)>,
+        config: Option<serde_json::Value>,
+        recorder: Option<crate::store::ActivityRecorder>,
+    ) -> Result<Self, BrokerError> {
         let ctx = Arc::new(ReadContext {
             state_dir: paths.app_state_directory.clone(),
         });
+        let writable = owner.is_some();
         let sessions = Arc::new(
-            if writable {
-                crate::projection::sessions::Sessions::open_writable(ctx.clone())
-            } else {
-                crate::projection::sessions::Sessions::open(ctx.clone())
+            match &owner {
+                Some((_, records)) => crate::projection::sessions::Sessions::from_retained(
+                    ctx.clone(),
+                    records.clone(),
+                ),
+                None => crate::projection::sessions::Sessions::open(ctx.clone()),
             }
             .map_err(std::io::Error::other)?,
         );
@@ -108,25 +147,48 @@ impl MethodRegistry {
         if writable {
             crate::methods::orchestrators::register(&mut registry, ctx.clone(), sessions.clone());
         }
-        if writable {
-            registry.feed = Some(crate::methods::agents::register_with_feed(
+        if let Some((catalog, records)) = owner {
+            crate::methods::sessions::core::register(
                 &mut registry,
-                ctx.clone(),
+                sessions.clone(),
+                catalog,
+                records,
+                ceiling,
+            )?;
+            registry.session_io = Some(crate::methods::session_io::register(
+                &mut registry,
+                sessions,
             ));
-            crate::methods::sessions::register_loaded(&mut registry, sessions);
         } else {
             crate::methods::sessions::register_loaded_shadow(&mut registry, sessions);
         }
         if writable {
-            crate::methods::control::register(&mut registry, ctx.clone());
-            crate::methods::strigoi::register(&mut registry, ctx.clone());
-        }
-        if !writable {
-            crate::methods::agents::register_shadow(&mut registry, ctx);
-        }
-        if writable {
+            use crate::methods::{control, leases, strigoi};
+            let shared = registry.reads(ctx.clone());
+            *shared.coordination.activity.lock() = recorder;
+            let plane = control::register(&mut registry, ctx.clone());
+            let core = registry.sessions().expect("writable sessions");
+            let runtime = strigoi::Control::live(core, shared);
+            strigoi::register_with(&mut registry, ctx.clone(), runtime);
+            let nvim = registry.nvim();
+            control::register_runtime(&mut registry, ctx.clone(), nvim);
+            crate::methods::agents::live::register(&mut registry, ctx.clone());
             // Replaces agent.worker.events with the ACK-capable handler.
-            crate::methods::leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
+            leases::register(&mut registry, paths, |r, k| r.methods.remove(k));
+            let config = match config {
+                Some(config) => config,
+                None => crate::lifecycle::resolved_config(paths)?,
+            };
+            // Session-core timing tests install their own fake executor.
+            #[cfg(test)]
+            let skip = SKIP_EXECUTION_INSTALL.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let skip = false;
+            if !skip {
+                plane.install_execution(&mut registry, config)?;
+            }
+        } else {
+            crate::methods::agents::register_shadow(&mut registry, ctx);
         }
         Ok(registry)
     }
@@ -140,6 +202,8 @@ impl MethodRegistry {
         let mut registry = Self {
             methods: HashMap::new(),
             reads: None,
+            session_core: None,
+            session_io: None,
             job_order: Default::default(),
             fleet_clients: Default::default(),
             feed: None,
@@ -167,8 +231,32 @@ impl MethodRegistry {
         );
     }
 
+    /// Decorate an installed read without changing the shadow or standalone
+    /// method families. A cold read still uses the original blocking handler.
+    pub(crate) fn wrap_read(
+        &mut self,
+        name: &'static str,
+        wrap: impl FnOnce(Arc<dyn Method>) -> Box<dyn Method>,
+    ) {
+        if let Some(handler) = self.methods.remove(name) {
+            self.methods.insert(name, wrap(handler.into()));
+        }
+    }
+
     pub(super) fn contains(&self, name: &str) -> bool {
         self.methods.contains_key(name)
+    }
+
+    /// Raw (uncorrelated) frames. Writable brokers route them to the live attachment owner,
+    /// which answers only on refusal; shadow keeps the read-only protocol errors.
+    pub async fn control(&self, context: &Connection, frame: ClientFrame) -> Option<ServerFrame> {
+        match (&self.session_io, &frame) {
+            (
+                Some(io),
+                ClientFrame::Input { .. } | ClientFrame::Resize { .. } | ClientFrame::Detach { .. },
+            ) => io.control_frame(context, frame).await,
+            _ => Some(self.dispatch(context, frame).await),
+        }
     }
 
     pub async fn dispatch(&self, context: &Connection, frame: ClientFrame) -> ServerFrame {
@@ -181,6 +269,11 @@ impl MethodRegistry {
                         format!("Unknown method {}", request.method),
                     )),
                 };
+                if request.method == "orchestrator.get"
+                    && matches!(outcome, Ok(serde_json::Value::Null))
+                {
+                    return ServerFrame::OmittedResult(request.id);
+                }
                 ServerFrame::Response {
                     id: request.id,
                     outcome,
@@ -382,6 +475,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_missing_orchestrator_omits_result() {
+        let mut registry = MethodRegistry::broker(None, || 0);
+        let (client, _rx) = Connection::new();
+        for (name, suffix) in [("orchestrator.get", ""), ("other", r#","result":null"#)] {
+            registry.register(name, |_, _| async { Ok(serde_json::Value::Null) });
+            let reply = registry.dispatch(&client, request(name)).await;
+            let expected = format!("{{\"type\":\"response\",\"id\":1,\"ok\":true{suffix}}}\n");
+            assert_eq!(encode_frame(&reply).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[tokio::test]
     async fn broker_queries_ignore_params_and_keep_worker_capacity_shape() {
         let registry = MethodRegistry::broker(None, || 3);
         let (context, _rx) = Connection::new();
@@ -396,39 +501,6 @@ mod tests {
         assert_eq!(
             encode_frame(&reply).unwrap(),
             b"{\"type\":\"response\",\"id\":1,\"ok\":true,\"result\":{\"shuttingDown\":true}}\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn no_control_input_before_attach() {
-        let registry = MethodRegistry::broker(Some(64), || 0);
-        let (context, _rx) = Connection::new();
-        let id = Uuid::new_v4().to_string();
-        for frame in [
-            ClientFrame::Input {
-                session_id: id.clone(),
-                data: "QQ==".into(),
-            },
-            ClientFrame::Resize {
-                session_id: id.clone(),
-                cols: 80,
-                rows: 24,
-            },
-        ] {
-            assert_eq!(
-                registry.dispatch(&context, frame).await,
-                ServerFrame::ProtocolError(RpcError::invalid_frame("Watch clients are read-only"))
-            );
-        }
-        let detach = ClientFrame::Detach {
-            session_id: id.clone(),
-        };
-        assert_eq!(
-            registry.dispatch(&context, detach).await,
-            ServerFrame::ProtocolError(RpcError::new(
-                "SESSION_NOT_FOUND",
-                format!("Session {id} was not found")
-            ))
         );
     }
 }

@@ -1,3 +1,8 @@
+mod allocator;
+
+#[global_allocator]
+static ALLOCATOR: allocator::Heap = allocator::Heap;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use cyberdeck_broker::{

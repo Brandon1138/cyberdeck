@@ -1,0 +1,15 @@
+{
+"before":[],
+"calls":[
+{"method":"fleet.project.add","params":{"path":"relative"},"error":{"code":"INVALID_REQUEST","message":"[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"starts_with\",\n    \"prefix\": \"/\",\n    \"path\": [\n      \"path\"\n    ],\n    \"message\": \"Invalid string: must start with \\\"/\\\"\"\n  }\n]"}},
+{"method":"fleet.project.add","params":{"path":"/bad"},"error":{"code":"INVALID_REQUEST","message":"Not a Git repository: /bad"}},
+{"method":"fleet.project.add","params":{"path":"/linked"},"result":{"status":"worktree","root":"/repo","toplevel":"/linked"}},
+{"method":"fleet.project.add","params":{"path":"/linked","acceptParent":true},"result":{"status":"registered","root":"/repo","toplevel":"/linked","alreadyRegistered":false}},
+{"method":"fleet.project.add","params":{"path":"/repo"},"result":{"status":"registered","root":"/repo","toplevel":"/repo","alreadyRegistered":true}},
+{"method":"fleet.project.remove","params":{"path":"/linked"},"result":{"removed":true,"root":"/repo"}},
+{"method":"fleet.project.remove","params":{"path":"/bad"},"result":{"removed":false,"root":"/bad"}},
+{"method":"fleet.project.add","params":{"path":"/repo"},"result":{"status":"registered","root":"/repo","toplevel":"/repo","alreadyRegistered":false}},
+{"method":"fleet.project.remove","params":{"path":"/repo"},"result":{"removed":true,"root":"/repo"}}
+],
+"after":[{"path":"ui","mode":448},{"path":"ui/fleet-preferences.jsonl","mode":384,"body":"{\"recordType\":\"fleet.project\",\"eventId\":\"10000000-0000-4000-8000-000000000100\",\"persistedAt\":\"2026-12-15T00:00:00.123Z\",\"root\":\"/repo\",\"registered\":true}\n{\"recordType\":\"fleet.project\",\"eventId\":\"10000000-0000-4000-8000-000000000101\",\"persistedAt\":\"2026-12-15T00:00:00.123Z\",\"root\":\"/repo\",\"registered\":false}\n{\"recordType\":\"fleet.project\",\"eventId\":\"10000000-0000-4000-8000-000000000102\",\"persistedAt\":\"2026-12-15T00:00:00.123Z\",\"root\":\"/repo\",\"registered\":true}\n{\"recordType\":\"fleet.project\",\"eventId\":\"10000000-0000-4000-8000-000000000103\",\"persistedAt\":\"2026-12-15T00:00:00.123Z\",\"root\":\"/repo\",\"registered\":false}\n"}]
+}

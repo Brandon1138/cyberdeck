@@ -1,0 +1,103 @@
+{
+  "refusals": [
+    {
+      "method": "session.start",
+      "params": {},
+      "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"provider\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"cwd\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"detached\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"read-only\",\n      \"workspace-write\"\n    ],\n    \"path\": [\n      \"sandbox\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"read-only\\\"|\\\"workspace-write\\\"\"\n  }\n]"
+    },
+    {
+      "method": "session.start",
+      "params": {
+        "provider": "Bad",
+        "cwd": "relative",
+        "parentSessionId": "no",
+        "projectRoot": "none",
+        "imageAttachments": [
+          "./a"
+        ]
+      },
+      "message": "[\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"projectRoot\"\n    ],\n    \"message\": \"projectRoot must be an absolute path\"\n  },\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^[a-z][a-z0-9-]*$/\",\n    \"path\": [\n      \"provider\"\n    ],\n    \"message\": \"provider id must be a lowercase slug\"\n  },\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"cwd\"\n    ],\n    \"message\": \"cwd must be an absolute path\"\n  },\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"detached\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received undefined\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"read-only\",\n      \"workspace-write\"\n    ],\n    \"path\": [\n      \"sandbox\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"read-only\\\"|\\\"workspace-write\\\"\"\n  },\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"uuid\",\n    \"pattern\": \"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\",\n    \"path\": [\n      \"parentSessionId\"\n    ],\n    \"message\": \"Invalid UUID\"\n  },\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"imageAttachments\",\n      0\n    ],\n    \"message\": \"image attachment must be an absolute path\"\n  }\n]"
+    },
+    {
+      "method": "session.start",
+      "params": {
+        "provider": "claude",
+        "cwd": "/tmp",
+        "sandbox": "wrong",
+        "detached": 2,
+        "workspace": {
+          "provisioning": "external",
+          "branch": "-wrong..",
+          "baseRef": "-bad name"
+        }
+      },
+      "message": "[\n  {\n    \"expected\": \"boolean\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"detached\"\n    ],\n    \"message\": \"Invalid input: expected boolean, received number\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"read-only\",\n      \"workspace-write\"\n    ],\n    \"path\": [\n      \"sandbox\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"read-only\\\"|\\\"workspace-write\\\"\"\n  },\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"workspace\",\n      \"branch\"\n    ],\n    \"message\": \"ref must not start with '-'\"\n  },\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"workspace\",\n      \"branch\"\n    ],\n    \"message\": \"ref must not contain '..'\"\n  },\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"workspace\",\n      \"baseRef\"\n    ],\n    \"message\": \"ref must not start with '-'\"\n  },\n  {\n    \"code\": \"custom\",\n    \"path\": [\n      \"workspace\",\n      \"baseRef\"\n    ],\n    \"message\": \"ref must not contain whitespace or git glob characters\"\n  },\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"pre-provisioned\",\n      \"worker-provisioned\",\n      \"cyberdeck-provisioned\"\n    ],\n    \"path\": [\n      \"workspace\",\n      \"provisioning\"\n    ],\n    \"message\": \"Invalid option: expected one of \\\"pre-provisioned\\\"|\\\"worker-provisioned\\\"|\\\"cyberdeck-provisioned\\\"\"\n  }\n]"
+    },
+    {
+      "method": "session.startWithPrompt",
+      "params": {
+        "provider": "claude",
+        "cwd": "/tmp",
+        "detached": true,
+        "sandbox": "read-only",
+        "initialPrompt": ""
+      },
+      "message": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"too_small\",\n    \"minimum\": 1,\n    \"inclusive\": true,\n    \"path\": [\n      \"initialPrompt\"\n    ],\n    \"message\": \"Too small: expected string to have >=1 characters\"\n  }\n]"
+    },
+    {
+      "method": "session.stopOne",
+      "params": {
+        "sessionId": "not-a-uuid"
+      },
+      "message": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"uuid\",\n    \"pattern\": \"/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/\",\n    \"path\": [\n      \"sessionId\"\n    ],\n    \"message\": \"Invalid UUID\"\n  }\n]"
+    },
+    {
+      "method": "session.stop",
+      "params": {
+        "sessionId": 42
+      },
+      "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"sessionId\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
+    },
+    {
+      "method": "session.resume",
+      "params": {},
+      "message": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"sessionId\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"
+    }
+  ],
+  "modes": {
+    "sessions": "700",
+    "sessions/catalog.jsonl": "600",
+    "events.jsonl": "600",
+    "threads": "700",
+    "threads/semantic-transcript.jsonl": "600",
+    "threads/turn-ledgers": "700",
+    "threads/turn-ledgers/@SESSION@.json": "600"
+  },
+  "catalog": [
+    "{\"schemaVersion\":2,\"recordType\":\"session.snapshot\",\"eventId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"snapshot\":{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"workerMode\":\"normal\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"active\",\"attachmentState\":\"detached\",\"pid\":12345,\"recoveryProcessGroup\":12345,\"exitCode\":null,\"childIds\":[],\"meaningfulUpdatedAt\":\"@TIME@\",\"launchRecord\":{\"mode\":\"launch\",\"transport\":\"pty\",\"resolvedAt\":\"@TIME@\",\"executable\":\"/bin/sh\",\"args\":[\"@SCRIPT@\"],\"cwd\":\"@ROOT@\",\"cyberdeckEnv\":{},\"inheritedEnvCount\":1,\"truncated\":false}}}",
+    "{\"schemaVersion\":2,\"recordType\":\"session.snapshot\",\"eventId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"snapshot\":{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"workerMode\":\"normal\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"active\",\"attachmentState\":\"detached\",\"pid\":12345,\"recoveryProcessGroup\":12345,\"exitCode\":null,\"childIds\":[],\"latestPreview\":\"Local fixture answer\",\"latestPreviewKind\":\"assistant\",\"meaningfulUpdatedAt\":\"@TIME@\",\"launchRecord\":{\"sha256\":\"@LAUNCH_HASH@\"}}}",
+    "{\"schemaVersion\":2,\"recordType\":\"session.snapshot\",\"eventId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"snapshot\":{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"workerMode\":\"normal\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"active\",\"attachmentState\":\"detached\",\"pid\":12345,\"recoveryProcessGroup\":12345,\"exitCode\":null,\"childIds\":[],\"attentionState\":\"done\",\"latestPreview\":\"Local fixture answer\",\"latestPreviewKind\":\"assistant\",\"meaningfulUpdatedAt\":\"@TIME@\",\"launchRecord\":{\"sha256\":\"@LAUNCH_HASH@\"}}}",
+    "{\"schemaVersion\":2,\"recordType\":\"session.snapshot\",\"eventId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"snapshot\":{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"workerMode\":\"normal\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"cancelled\",\"attachmentState\":\"detached\",\"pid\":12345,\"recoveryProcessGroup\":12345,\"exitCode\":null,\"childIds\":[],\"attentionState\":\"stopping\",\"latestPreview\":\"Local fixture answer\",\"latestPreviewKind\":\"assistant\",\"meaningfulUpdatedAt\":\"@TIME@\",\"launchRecord\":{\"sha256\":\"@LAUNCH_HASH@\"}}}",
+    "{\"schemaVersion\":2,\"recordType\":\"session.snapshot\",\"eventId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"snapshot\":{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"workerMode\":\"normal\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"cancelled\",\"attachmentState\":\"detached\",\"pid\":12345,\"recoveryProcessGroup\":12345,\"exitCode\":0,\"childIds\":[],\"attentionState\":\"stopped\",\"latestPreview\":\"Local fixture answer\",\"latestPreviewKind\":\"assistant\",\"meaningfulUpdatedAt\":\"@TIME@\",\"launchRecord\":{\"sha256\":\"@LAUNCH_HASH@\"}}}"
+  ],
+  "started": "{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"workerMode\":\"normal\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"active\",\"attachmentState\":\"detached\",\"pid\":12345,\"exitCode\":null,\"childIds\":[],\"meaningfulUpdatedAt\":\"@TIME@\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"recoveryProcessGroup\":12345,\"launchRecord\":{\"mode\":\"launch\",\"transport\":\"pty\",\"resolvedAt\":\"@TIME@\",\"executable\":\"/bin/sh\",\"args\":[\"@SCRIPT@\"],\"cwd\":\"@ROOT@\",\"cyberdeckEnv\":{},\"inheritedEnvCount\":1,\"truncated\":false}}",
+  "stopped": "{\"rootSessionId\":\"@SESSION@\",\"rootKind\":\"worker\",\"childCount\":0,\"total\":1,\"active\":0,\"stopping\":1,\"terminal\":0}",
+  "first": "{\"schemaVersion\":2,\"recordType\":\"session.snapshot\",\"eventId\":\"@UUID@\",\"persistedAt\":\"@TIME@\",\"snapshot\":{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"workerMode\":\"normal\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"active\",\"attachmentState\":\"detached\",\"pid\":12345,\"recoveryProcessGroup\":12345,\"exitCode\":null,\"childIds\":[],\"meaningfulUpdatedAt\":\"@TIME@\",\"launchRecord\":{\"mode\":\"launch\",\"transport\":\"pty\",\"resolvedAt\":\"@TIME@\",\"executable\":\"/bin/sh\",\"args\":[\"@SCRIPT@\"],\"cwd\":\"@ROOT@\",\"cyberdeckEnv\":{},\"inheritedEnvCount\":1,\"truncated\":false}}}",
+  "final": "{\"provider\":\"claude\",\"cwd\":\"@ROOT@\",\"detached\":true,\"sandbox\":\"read-only\",\"executor\":\"host\",\"executionProfile\":\"host-compatible\",\"kind\":\"worker\",\"workerMode\":\"normal\",\"execution\":{\"brokerId\":\"@UUID@\",\"executionId\":\"@UUID@\",\"workerId\":\"@SESSION@\",\"sessionId\":\"@SESSION@\",\"generation\":1,\"executor\":\"host\",\"workspaceId\":\"@ROOT@\"},\"id\":\"@SESSION@\",\"generation\":1,\"createdAt\":\"@TIME@\",\"updatedAt\":\"@TIME@\",\"executionState\":\"cancelled\",\"attachmentState\":\"detached\",\"pid\":12345,\"recoveryProcessGroup\":12345,\"exitCode\":0,\"childIds\":[],\"attentionState\":\"stopped\",\"latestPreview\":\"Local fixture answer\",\"latestPreviewKind\":\"assistant\",\"meaningfulUpdatedAt\":\"@TIME@\",\"launchRecord\":{\"mode\":\"launch\",\"transport\":\"pty\",\"resolvedAt\":\"@TIME@\",\"executable\":\"/bin/sh\",\"args\":[\"@SCRIPT@\"],\"cwd\":\"@ROOT@\",\"cyberdeckEnv\":{},\"inheritedEnvCount\":1,\"truncated\":false}}",
+  "events": [
+    "{\"id\":\"@UUID@\",\"type\":\"session.created\",\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"data\":{\"provider\":\"claude\",\"model\":null,\"role\":null,\"parentSessionId\":null,\"pid\":12345,\"executionState\":\"active\"}}",
+    "{\"id\":\"@UUID@\",\"type\":\"session.turn_reconciled\",\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"data\":{\"provider\":\"claude\",\"completionTarget\":1,\"turns\":1}}",
+    "{\"id\":\"@UUID@\",\"type\":\"session.stopped\",\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"data\":{\"phase\":\"requested\"}}",
+    "{\"id\":\"@UUID@\",\"type\":\"session.exited\",\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"data\":{\"exitCode\":0,\"signal\":0}}"
+  ],
+  "thread": [
+    "{\"id\":\"@UUID@\",\"cursor\":1,\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"kind\":\"lifecycle\",\"source\":\"broker\",\"text\":\"session created\",\"data\":{\"provider\":\"claude\",\"model\":null,\"executionState\":\"active\"}}",
+    "{\"id\":\"@UUID@\",\"cursor\":2,\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"kind\":\"turn\",\"source\":\"provider\",\"text\":\"Local fixture answer\",\"data\":{\"semantic\":true,\"semanticTurnId\":\"claude:msg_demo\",\"provider\":\"claude\",\"transport\":\"provider-native\",\"originalLength\":20,\"turnNumber\":1,\"providerOccurredAt\":\"@TIME@\",\"canonicalTurns\":1,\"nativeSessionId\":\"@SESSION@\"}}",
+    "{\"id\":\"@UUID@\",\"cursor\":3,\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"kind\":\"lifecycle\",\"source\":\"broker\",\"text\":\"turn recorded from the provider transcript; the terminal never reported it finishing\",\"data\":{\"provider\":\"claude\",\"completionTarget\":1}}",
+    "{\"id\":\"@UUID@\",\"cursor\":4,\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"kind\":\"lifecycle\",\"source\":\"broker\",\"text\":\"session stop requested\",\"data\":{\"phase\":\"requested\"}}",
+    "{\"id\":\"@UUID@\",\"cursor\":5,\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"kind\":\"lifecycle\",\"source\":\"broker\",\"text\":\"session exited\",\"data\":{\"exitCode\":0,\"signal\":0}}"
+  ],
+  "ledger": [
+    "{\"sessionId\":\"@SESSION@\",\"completedTurns\":1,\"canonicalTurns\":1,\"providerOccurredThrough\":\"@TIME@\",\"turns\":[{\"id\":\"@UUID@\",\"cursor\":2,\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"kind\":\"turn\",\"source\":\"provider\",\"text\":\"Local fixture answer\",\"data\":{\"semantic\":true,\"semanticTurnId\":\"claude:msg_demo\",\"provider\":\"claude\",\"transport\":\"provider-native\",\"originalLength\":20,\"turnNumber\":1,\"providerOccurredAt\":\"@TIME@\",\"canonicalTurns\":1,\"nativeSessionId\":\"@SESSION@\"}}],\"lastNativeTurn\":{\"id\":\"@UUID@\",\"cursor\":2,\"sessionId\":\"@SESSION@\",\"occurredAt\":\"@TIME@\",\"kind\":\"turn\",\"source\":\"provider\",\"text\":\"Local fixture answer\",\"data\":{\"semantic\":true,\"semanticTurnId\":\"claude:msg_demo\",\"provider\":\"claude\",\"transport\":\"provider-native\",\"originalLength\":20,\"turnNumber\":1,\"providerOccurredAt\":\"@TIME@\",\"canonicalTurns\":1,\"nativeSessionId\":\"@SESSION@\"}},\"instructionTargets\":[]}"
+  ]
+}

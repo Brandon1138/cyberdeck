@@ -27,7 +27,9 @@ impl Service {
     }
 
     pub(super) fn resolve(&self, result: Receiver<MethodResult>) -> MethodResult {
+        let gate = store::attention::authority(&self.shared.ctx.state_dir).map_err(store_error)?;
         loop {
+            let _owner = gate.lock();
             let mut local = self.local.lock();
             // The previous lock holder may have completed this request. Only
             // receive under this mutex so delivery cannot precede lock release.
@@ -41,8 +43,6 @@ impl Service {
             let Some(first) = self.queue.lock().pop_front() else {
                 return Err(internal("Missing coordination request"));
             };
-            // P2-MERGE(p2-orch): hold canonical binding authority across lookup,
-            // Strigoi admission and the complete mutation before releasing the permit.
             let selected = self.shared.coordination.locked(
                 &self.shared.ctx.state_dir,
                 &self.shared,
@@ -62,6 +62,11 @@ impl Service {
                 },
             );
             let reply = selected.unwrap_or_else(|e| Err(journal_error(e)));
+            let effects = std::mem::take(&mut local.effects);
+            drop(local);
+            // Readers in the producer may take the publication barrier. Release
+            // SQLite first, keeping writer order through the final callbacks.
+            observers::publish(&self.shared, effects);
             let _ = first.reply.send(reply);
         }
     }

@@ -298,6 +298,25 @@ impl SessionStore {
         }
         self.index.take().ok_or(CHANGED)
     }
+    /// Keep fingerprints, reference-chain proofs and sync/backoff state.
+    /// Startup retention and evidence need no second copy of launch data.
+    pub(super) fn release_records(&mut self) {
+        self.journal.release_projection();
+    }
+
+    pub(super) fn visible_ids(&mut self) -> Result<std::collections::HashSet<String>> {
+        self.run(|s| {
+            s.read(false)?;
+            Ok(s.index
+                .as_ref()
+                .ok_or(CHANGED)?
+                .entries
+                .keys()
+                .cloned()
+                .collect())
+        })
+    }
+
     pub fn load(&mut self) -> Result<Vec<Value>> {
         self.run(|s| s.read(true))
     }

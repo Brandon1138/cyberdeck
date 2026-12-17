@@ -30,6 +30,16 @@ impl Drop for Guard {
     }
 }
 
+/// Acquire before spawn so the asynchronous gaps between blocking writes
+/// cannot be mistaken for an idle broker during shutdown.
+pub(crate) fn track<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let guard = Guard::enter();
+    async move {
+        let _guard = guard;
+        work.await
+    }
+}
+
 /// `spawn_blocking` for work that may write broker state.
 pub fn spawn<F, R>(work: F) -> JoinHandle<R>
 where

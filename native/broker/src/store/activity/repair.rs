@@ -42,6 +42,7 @@ impl AgentActivityStore {
         let file = self.directory.join(HEALTH);
         let stamp = publish_health(&file, self.stamps[&file], &next)?;
         self.manifest = next;
+        self.refresh_sealed_bytes();
         self.stamps.insert(file, stamp);
         Ok(())
     }
@@ -174,6 +175,7 @@ impl AgentActivityStore {
                     if let Some(proof) = self.index.add(&row, segment, at, &line)? {
                         self.chain.update(Some(&proof));
                     }
+                    self.retained += 1;
                     self.sequence = seq;
                 }
             }

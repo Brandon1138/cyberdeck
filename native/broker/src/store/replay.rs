@@ -151,6 +151,24 @@ pub(crate) struct CoordinationCursor {
 }
 
 impl CoordinationCursor {
+    /// The startup writer has already validated this transaction. Keep a
+    /// separate ID set so the two folds can advance independently thereafter.
+    pub(crate) fn observe(&mut self, row: &Value) -> Result<()> {
+        if !self.seen.insert(string(row, "transactionId")?)? {
+            return Err(super::corrupt());
+        }
+        self.lines += 1;
+        Ok(())
+    }
+
+    pub(crate) fn seal(&mut self, snapshot: &super::JournalSnapshot, digest: Option<Sha256>) {
+        if let Some(hash) = digest {
+            self.hash = hash;
+            self.stamp = snapshot.version();
+            self.torn = snapshot.has_tail();
+        }
+    }
+
     fn resumes(&self, file: &File, before: Version) -> Result<bool> {
         let Some(old) = self.stamp else {
             return Ok(false);

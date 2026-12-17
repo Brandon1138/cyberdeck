@@ -91,6 +91,29 @@ fn valid_attention(wait: &Value) -> bool {
     }
     true
 }
+/// Revalidate sealed inventory with the same validators used by the live
+/// stores. No packet text may confer worker or attention authority by itself.
+pub(crate) fn sealed_record(attention: bool, value: &Value) -> Result<Value> {
+    if attention {
+        let wait = schema::parse("attention", value)?;
+        if !valid_attention(&wait) {
+            return Err(plain("STRIGOI_ATTENTION_SOURCE_INVALID"));
+        }
+        return Ok(wait);
+    }
+    // The ownership schema is nested under the coordination transaction.
+    // Validate its existing row without constructing or publishing a journal.
+    let mut row = wire::parse(
+        "coordination",
+        &json!({
+            "schemaVersion":1, "recordType":"worker-coordination.transaction",
+            "transactionId":"00000000-0000-0000-0000-000000000000",
+            "persistedAt":value["updatedAt"], "subjects":[value]
+        }),
+    )?;
+    Ok(row["subjects"][0].take())
+}
+
 pub(super) fn attention(root: &Path) -> Result<Vec<Value>> {
     let Some(entries) = files::optional(fs::read_dir(root.join("orchestration/attention-v1")))?
     else {
@@ -157,11 +180,47 @@ impl StrigoiStore {
         let controller = controller.ok_or_else(|| plain("AUTHORITY_UNAVAILABLE"))?;
         self.ownership(ids, controller, live)
     }
-    /// P2-MERGE(p2-notify): reserve actor, target, sender and continuation
-    /// IDs before appending an instruction, or actor and targets for attention.
-    /// P2-MERGE(p2-jobs): reserve owner and participants for a workflow run,
-    /// sender and recipient for a message. Keep the guard through the canonical
-    /// write and post-sync record(). Isolated corruption must never release pins.
+    /// Reuse validated resident, source and ownership views across mutations.
+    pub(crate) fn for_writes(shared: &Arc<crate::projection::shared::Shared>) -> Arc<Self> {
+        let catalog = Arc::downgrade(shared);
+        let store = Self::new(&shared.ctx.state_dir).on_pins_changed(move || {
+            if let Some(shared) = catalog.upgrade() {
+                shared.invalidate(crate::projection::shared::Cache::Catalog);
+            }
+        });
+        #[cfg(test)]
+        let store = {
+            let mut store = store;
+            if let Some(env) = NEXT_WRITER_ENV.take() {
+                store.env = env;
+            }
+            store
+        };
+        store.attach_relevance(shared);
+        Arc::new(store)
+    }
+
+    /// Keep reference reservation, canonical publication and post-sync source
+    /// capture under one authority. A corrupt resident isolates only that shard.
+    pub(crate) fn publishing<T>(
+        &self,
+        ids: &[String],
+        work: impl FnOnce(Option<&str>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_authority(|| {
+            let controller = if self.held() { None } else {
+                self.isolate_corruption(|| {
+                    let state = self.read()?;
+                    Ok(state.get("activeBinding").map(|binding| {
+                        crate::projection::coordination_authority::controller(binding)["controllerId"]
+                            .as_str().expect("total controller identity").to_owned()
+                    }))
+                }, None)?
+            };
+            self.with_references(ids, controller.as_deref(), || work(controller.as_deref()))
+        })
+    }
+
     pub fn with_references<T>(
         &self,
         ids: &[String],
@@ -179,7 +238,7 @@ impl StrigoiStore {
             commit()
         })
     }
-    /// P2-MERGE(p2-notify): record the old attention snapshot before replacing
+    /// Record the old attention snapshot before replacing
     /// it, then the new one after file and directory sync.
     pub fn record(
         &self,

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn parse_thread_event(line: &str) -> Option<Value> {
     wire::parse("thread", &*crate::jsjson::document(line).ok()?).ok()
@@ -178,6 +179,10 @@ struct Metadata {
     hydrated: HashMap<String, jsjson::Document>,
     initial: HashMap<String, Value>,
     // TS refreshes the insertion order of a duplicate semantic id.
+    // A native ordinal stays claimed even if a duplicate semantic id
+    // prevents its turn from changing the completion ledger.
+    native_ordinals: HashSet<Arc<str>>,
+    native_order: VecDeque<Arc<str>>,
     seen: HashMap<String, u64>,
     order: BTreeMap<u64, String>,
     index: u64,
@@ -204,6 +209,20 @@ impl Metadata {
             }
             self.initial.insert(session.into(), initial);
         }
+        if data["transport"] == "provider-native"
+            && let Some(provider) = data["provider"].as_str()
+            && let Some(ordinal) = data["turnNumber"].as_u64()
+        {
+            let key: Arc<str> = format!("{session}:{provider}:{ordinal}").into();
+            if self.native_ordinals.insert(key.clone()) {
+                self.native_order.push_back(key);
+                if self.native_order.len() > 100_000
+                    && let Some(first) = self.native_order.pop_front()
+                {
+                    self.native_ordinals.remove(&first);
+                }
+            }
+        }
         if let Some(id) = data["semanticTurnId"].as_str() {
             let key = format!("{session}:{id}");
             if row["kind"] == "turn"
@@ -226,6 +245,9 @@ impl Metadata {
         Ok(())
     }
 }
+
+#[path = "../methods/sessions/receipts.rs"]
+mod receipts;
 
 pub struct ThreadTranscriptStore {
     paths: Vec<PathBuf>,
@@ -377,5 +399,41 @@ impl Metadata {
         ledgers.rebuild(id, &stored, &result)?;
         self.hydrated.insert(id.into(), result);
         Ok(())
+    }
+}
+
+impl ThreadTranscriptStore {
+    // Called under the canonical writer. Release the transcript cache before
+    // evidence capture, which can invalidate catalog and transcript readers.
+    pub(crate) fn reserve_cursor(&mut self) -> Result<u64> {
+        let cursor = self.latest_cursor()? + 1;
+        if cursor > jsjson::MAX_SAFE_INTEGER {
+            return Err(StoreError::Invalid("Invalid transcript cursor"));
+        }
+        self.metadata.as_mut().expect("initialized").cursor = cursor;
+        Ok(cursor)
+    }
+
+    pub(crate) fn append_lifecycle(&mut self, event: &Value) -> Result<()> {
+        use super::files;
+        use std::{fs, io::Write};
+        const MAX: u64 = 16 * 1024 * 1024;
+        let mut body = jsjson::stringify(event)?;
+        body.push('\n');
+        if body.len() as u64 > MAX {
+            return Err(StoreError::Invalid(
+                "Semantic transcript event exceeds 16777216 byte segment limit",
+            ));
+        }
+        let path = self.paths.last().expect("active segment");
+        if files::optional(path.metadata())?.is_some_and(|m| m.len() + body.len() as u64 > MAX) {
+            files::optional(fs::remove_file(&self.paths[0]))?;
+            for pair in self.paths.windows(2) {
+                files::optional(fs::rename(&pair[1], &pair[0]))?;
+            }
+        }
+        let mut file = files::open_private_append_file(path)?;
+        file.write_all(body.as_bytes())?;
+        files::close(file)
     }
 }

@@ -28,10 +28,11 @@ static SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
                         | "agent.worker.wait"
                         | "fleet.instruction.withdraw"
                 )
-            ) || e["phase"] == 1
-                && ["agent.", "job.", "strigoi."]
-                    .iter()
-                    .any(|prefix| e["name"].as_str().is_some_and(|s| s.starts_with(prefix)))
+            ) || super::live::METHODS.contains(&e["name"].as_str().unwrap_or_default())
+                || e["phase"] == 1
+                    && ["agent.", "job.", "strigoi."]
+                        .iter()
+                        .any(|prefix| e["name"].as_str().is_some_and(|s| s.starts_with(prefix)))
         })
         .map(|e| {
             (
@@ -62,12 +63,18 @@ pub(super) fn parse(method: &str, raw: &(impl RequestParams + ?Sized)) -> Method
 }
 
 pub(crate) fn parse_writable(method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
-    let Some(schema) = SCHEMAS.get(method).filter(|s| s["type"] == "object") else {
+    let Some(schema) = SCHEMAS
+        .get(method)
+        .filter(|s| s["type"] == "object" || s["anyOf"].is_array())
+    else {
         return Ok(Value::Null);
     };
     let input = raw.decode()?;
     let mut issues = Vec::new();
     let result = validate(schema, Some(&input), &mut Vec::new(), &mut issues);
+    if method == "agent.worker.control" {
+        super::validator::control(&result, &mut issues)
+    }
     let epoch = result.get("attentionEpoch").is_some();
     let receipt = result.get("attentionReceiptId").is_some();
     let ack = result.get("acknowledgeThrough").is_some();
@@ -97,13 +104,16 @@ fn kind(v: Option<&Value>) -> &'static str {
     }
 }
 
-fn validate(
+pub(super) fn validate(
     schema: &Value,
     input: Option<&Value>,
     path: &mut Vec<Value>,
     issues: &mut Vec<Value>,
 ) -> Value {
     let value = input.unwrap_or(&Value::Null);
+    if let Some(result) = super::validator::special(schema, input, path, issues) {
+        return result;
+    }
     if let Some(options) = schema["enum"].as_array() {
         if !options.contains(value) {
             let choices = options
@@ -156,6 +166,15 @@ fn validate(
                     issues.push(json!({"code":"unrecognized_keys","keys":extras,"path":path,"message":format!("Unrecognized key{plural}: {keys}")}));
                 }
             }
+            if path.last().is_some_and(|k| k == "workspace")
+                && let Some(kind) = out["provisioning"].as_str()
+                && kind != "cyberdeck-provisioned"
+                && out.get("worktreePath").is_none()
+            {
+                path.push("worktreePath".into());
+                issues.push(json!({"code":"custom","path":path,"message":format!("worktreePath is required for provisioning {kind}")}));
+                path.pop();
+            }
             return out;
         }
         Value::Array(items) => {
@@ -193,7 +212,15 @@ fn validate(
                 s
             };
             if let Some(pattern) = schema["pattern"].as_str() {
-                if schema["format"] == "uuid" {
+                if pattern == "^[a-z][a-z0-9-]*$" {
+                    if !s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                        || !s
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                    {
+                        issues.push(json!({"origin":"string","code":"invalid_format","format":"regex","pattern":format!("/{pattern}/"),"path":path,"message":"provider id must be a lowercase slug"}));
+                    }
+                } else if schema["format"] == "uuid" {
                     let valid = s.len() == 36
                         && Uuid::parse_str(s).is_ok_and(|id| {
                             id.is_nil()

@@ -4,7 +4,7 @@ mod activity;
 mod backfill;
 pub(super) mod coordination;
 mod fleet;
-pub(super) mod history;
+pub(crate) mod history;
 mod pins;
 pub(super) mod registry;
 mod scout;
@@ -18,6 +18,7 @@ use crate::store::{FleetDetachStore, FleetPreferenceStore, FleetPreferences, Res
 use activity::Activity;
 use coordination::Coordination;
 use fleet::Fleet;
+pub(crate) use fleet::FleetReply;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -72,9 +73,11 @@ struct Session {
 pub struct Sessions {
     pub(crate) shared: Arc<Shared>,
     current: Mutex<Arc<View>>,
+    pub(crate) observe: OnceLock<Box<Observation>>,
+    live: Mutex<Option<Arc<LiveRows>>>,
     preferences: Mutex<FleetPreferenceStore>,
     fleet: Mutex<Fleet>,
-    activity: Mutex<Option<(Generation, Activity)>>,
+    activity: Mutex<Option<((Generation, u64), Activity)>>,
     pub(crate) fleet_readers: tokio::sync::Semaphore,
     updates: tokio::sync::watch::Sender<u64>,
 }
@@ -94,6 +97,36 @@ struct View {
     started_at: String,
 }
 
+/// One immutable catalog generation. Cloning the Arc lets an unpolled
+/// connection wait without a private copy of every launch payload.
+pub(crate) struct SessionList(Arc<View>, Arc<LiveRows>);
+
+// Pin membership and durable history first. Overlay only the same generation's
+// live rows, without invalidating the transcript projection at PTY frame rate.
+type Observation = dyn Fn(&str, &Value) -> Option<(Value, Value)> + Send + Sync;
+struct LiveRows {
+    generation: [u64; 2],
+    revision: (u64, i64),
+    rows: IndexMap<String, Session>,
+}
+
+impl SessionList {
+    fn rows(&self) -> impl Iterator<Item = (&String, &Session)> {
+        self.0
+            .catalog
+            .iter()
+            .map(|(id, row)| (id, self.1.rows.get(id).unwrap_or(row)))
+    }
+    /// CPU only. Resolve the generation and do all store I/O in list_snapshot.
+    pub(crate) fn into_value(self) -> Value {
+        Value::Array(
+            self.rows()
+                .map(|(_, s)| s.record.as_ref().clone())
+                .collect(),
+        )
+    }
+}
+
 impl Sessions {
     pub fn open(ctx: Arc<ReadContext>) -> Result<Self> {
         Self::from_shared(Shared::new(ctx))
@@ -102,6 +135,8 @@ impl Sessions {
     pub(crate) fn from_shared(shared: Arc<Shared>) -> Result<Self> {
         Ok(Self {
             current: Mutex::new(View::load(&shared)?),
+            observe: Default::default(),
+            live: Default::default(),
             preferences: Mutex::new(FleetPreferenceStore::new(&shared.ctx.state_dir)),
             fleet: Mutex::default(),
             activity: Mutex::default(),
@@ -141,7 +176,44 @@ impl Sessions {
     }
 
     pub fn list(&self) -> Result<Value> {
-        Ok(self.view()?.list())
+        self.list_snapshot().map(SessionList::into_value)
+    }
+
+    pub(crate) fn list_snapshot(&self) -> Result<SessionList> {
+        let view = self.view()?;
+        let cursor = self.cursor();
+        let second = now_ms() / 1000;
+        let mut cache = self.live.lock();
+        if let Some(active) = &*cache
+            && active.generation == view.generation
+            && active.revision.0 == cursor
+            && (active.rows.is_empty() || active.revision.1 == second)
+        {
+            return Ok(SessionList(view, active.clone()));
+        }
+        let mut rows = IndexMap::new();
+        if let Some(observe) = self.observe.get() {
+            for (id, session) in &view.catalog {
+                if session.record["exitCode"].is_null()
+                    && let Some((record, truth)) = observe(id, &session.record)
+                {
+                    rows.insert(
+                        id.clone(),
+                        Session {
+                            record: Arc::new(record),
+                            truth,
+                        },
+                    );
+                }
+            }
+        }
+        let live = Arc::new(LiveRows {
+            generation: view.generation,
+            revision: (cursor, second),
+            rows,
+        });
+        *cache = Some(live.clone());
+        Ok(SessionList(view, live))
     }
 
     pub fn record_arc(&self, id: &str) -> Result<Option<Arc<Value>>> {
@@ -184,24 +256,41 @@ impl Sessions {
         version: Option<&str>,
         retained: &mut Option<String>,
     ) -> Result<Value> {
+        self.fleet_reply(version, retained)
+            .map(FleetReply::into_value)
+    }
+
+    pub(crate) fn fleet_reply(
+        &self,
+        version: Option<&str>,
+        retained: &mut Option<String>,
+    ) -> Result<FleetReply> {
         let mut fleet = self.fleet.lock();
-        let view = self.view()?;
+        let view = self.list_snapshot()?;
         let projects = self.preferences(|p| json!(p.list_projects()))?;
         fleet.read(&view, projects, version, retained, now_ms)
     }
 
     pub fn local_snapshot(&self, cursor: u64) -> Result<Value> {
-        self.view()?.local_snapshot(cursor)
+        Ok(self.local_reply(cursor)?())
+    }
+
+    pub(crate) fn local_reply(&self, cursor: u64) -> Result<impl FnOnce() -> Value + use<>> {
+        self.list_snapshot()?.local_reply(cursor)
     }
 
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
         let mut cache = self.activity.lock();
+        let revision = self.shared.generation(Cache::Activity);
         let view = self.view()?;
         let mut generation = Generation {
             catalog: view.generation,
             replay: self.shared.generation(Cache::Replay),
         };
-        if cache.as_ref().is_none_or(|(g, _)| *g != generation) {
+        if cache
+            .as_ref()
+            .is_none_or(|(g, _)| *g != (generation, revision))
+        {
             // Keep the last published cursor map even if this refresh fails.
             let prior = cache.as_ref().map(|(_, activity)| activity);
             let reader = self.shared.with_replay(|history, replay| {
@@ -209,7 +298,7 @@ impl Sessions {
                 coordination::migrate(&view, &mut history.state)?;
                 Activity::open(&view, history, prior)
             })?;
-            *cache = Some((generation, reader));
+            *cache = Some(((generation, revision), reader));
         }
         cache.as_mut().expect("initialized above").1.read(query)
     }
@@ -224,15 +313,6 @@ impl Sessions {
 }
 
 impl View {
-    fn list(&self) -> Value {
-        Value::Array(
-            self.catalog
-                .values()
-                .map(|s| s.record.as_ref().clone())
-                .collect(),
-        )
-    }
-
     fn record(&self, id: &str) -> Option<&Value> {
         self.catalog.get(id).map(|s| s.record.as_ref())
     }
@@ -337,11 +417,15 @@ mod view {
                 started_at,
             }))
         }
-
-        pub(super) fn local_snapshot(&self, cursor: u64) -> Result<Value> {
-            local::snapshot(self, cursor)
+    }
+    impl SessionList {
+        pub(super) fn local_reply(self, cursor: u64) -> Result<impl FnOnce() -> Value + use<>> {
+            let custody = self.0.custody()?;
+            let generated = Value::String(timestamp());
+            Ok(move || local::snapshot(&self, &custody, cursor, generated))
         }
-
+    }
+    impl View {
         pub(super) fn execution_health(&self) -> Result<Value> {
             if let Some(value) = self.execution.get() {
                 return Ok(value.clone());

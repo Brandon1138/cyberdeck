@@ -1,18 +1,49 @@
-use super::{Result, View as Sessions, number, rows, text};
+use super::{Result, SessionList as Sessions, number, rows, text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 const VALIDATE_MS: i64 = 2_000;
 
 struct Published {
     version: String,
-    snapshot: Value,
-    delta: Option<Value>,
+    snapshot: Arc<Value>,
+    delta: Option<Arc<Value>>,
+}
+
+// Keep publication and clock selection under the Fleet lock. Readers waiting
+// to send a reply share its large immutable body, never its connection state.
+pub(crate) struct FleetReply {
+    body: Body,
+    validate_in_ms: i64,
+}
+
+enum Body {
+    Unchanged(String),
+    Delta(Arc<Value>),
+    Full(String, Arc<Value>),
+}
+
+impl FleetReply {
+    pub(crate) fn into_value(self) -> Value {
+        let mut reply = match self.body {
+            Body::Unchanged(version) => json!({"kind":"unchanged","version":version}),
+            Body::Delta(delta) => Arc::unwrap_or_clone(delta),
+            Body::Full(version, snapshot) => {
+                let mut out = json!({"kind":"full","version":version});
+                out["snapshot"] = Arc::unwrap_or_clone(snapshot);
+                out
+            }
+        };
+        reply["validateInMs"] = self.validate_in_ms.into();
+        reply
+    }
 }
 
 pub(super) struct Fleet {
     generation: Option<crate::projection::shared::Generation>,
+    live: Option<(u64, i64)>,
     epoch: Uuid,
     revision: u64,
     current: Option<Published>,
@@ -24,6 +55,7 @@ impl Default for Fleet {
     fn default() -> Self {
         Self {
             generation: None,
+            live: None,
             epoch: Uuid::new_v4(),
             revision: 0,
             current: None,
@@ -41,19 +73,22 @@ impl Fleet {
         base: Option<&str>,
         retained: &mut Option<String>,
         clock: impl Fn() -> i64,
-    ) -> Result<Value> {
+    ) -> Result<FleetReply> {
         let matched = base.is_some() && base == retained.as_deref();
         let generation = crate::projection::shared::Generation {
-            catalog: model.generation,
+            catalog: model.0.generation,
             replay: model
+                .0
                 .shared
                 .generation(crate::projection::shared::Cache::Replay),
         };
-        let custody = model.custody()?;
+        let custody = model.0.custody()?;
+        let live = (!model.1.rows.is_empty()).then_some(model.1.revision);
         let now = clock();
         let validate = self.generation != Some(generation) || !matched || now >= self.validate_at;
         let renew = validate && self.lease_deadline.is_some_and(|t| now >= t);
         if self.generation != Some(generation)
+            || self.live != live
             || self.current.is_none()
             || renew
             || self
@@ -62,10 +97,15 @@ impl Fleet {
                 .is_some_and(|c| c.snapshot["projects"] != projects)
         {
             self.generation = Some(generation);
+            self.live = live;
             let views = custody.views(now);
             self.lease_deadline = custody.next_deadline(now);
             let snapshot = snapshot(model, views, projects);
-            if self.current.as_ref().is_none_or(|c| c.snapshot != snapshot) {
+            if self
+                .current
+                .as_ref()
+                .is_none_or(|c| *c.snapshot != snapshot)
+            {
                 self.revision += 1;
                 let version = format!("{}:{}", self.epoch, self.revision);
                 let delta = self
@@ -74,8 +114,8 @@ impl Fleet {
                     .and_then(|old| delta(old, &version, &snapshot));
                 self.current = Some(Published {
                     version,
-                    snapshot,
-                    delta,
+                    snapshot: Arc::new(snapshot),
+                    delta: delta.map(Arc::new),
                 });
             }
         }
@@ -83,19 +123,22 @@ impl Fleet {
             self.validate_at = now + VALIDATE_MS;
         }
         let current = self.current.as_ref().expect("published on first read");
-        let mut reply = if matched && base == Some(&current.version) {
-            json!({"kind":"unchanged","version":current.version})
+        let body = if matched && base == Some(&current.version) {
+            Body::Unchanged(current.version.clone())
         } else if matched
             && let Some(delta) = &current.delta
             && delta["baseVersion"].as_str() == base
         {
-            delta.clone()
+            Body::Delta(delta.clone())
         } else {
-            json!({"kind":"full","version":current.version,"snapshot":current.snapshot})
+            Body::Full(current.version.clone(), current.snapshot.clone())
         };
-        reply["validateInMs"] = (self.validate_at - clock()).max(0).into();
+        let validate_in_ms = (self.validate_at - clock()).max(0);
         *retained = Some(current.version.clone());
-        Ok(reply)
+        Ok(FleetReply {
+            body,
+            validate_in_ms,
+        })
     }
 }
 
@@ -149,7 +192,7 @@ fn delta(old: &Published, version: &str, snapshot: &Value) -> Option<Value> {
 }
 
 fn snapshot(model: &Sessions, views: Vec<Value>, projects: Value) -> Value {
-    let owners = model.ownership();
+    let owners = model.0.ownership();
     let owners: HashMap<_, _> = rows(&owners)
         .iter()
         .map(|o| (text(&o["sessionId"]), o))
@@ -160,8 +203,7 @@ fn snapshot(model: &Sessions, views: Vec<Value>, projects: Value) -> Value {
         .collect();
     let mut codex = false;
     let threads: Vec<_> = model
-        .catalog
-        .iter()
+        .rows()
         .map(|(id, s)| {
             codex |= s.record["provider"] == "codex";
             let compact: Value = s
@@ -178,14 +220,16 @@ fn snapshot(model: &Sessions, views: Vec<Value>, projects: Value) -> Value {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let mut thread = json!({"record":compact});
-            if let Some(view) = resident_view(&model.resident, id) {
+            if let Some(view) = resident_view(&model.0.resident, id) {
                 if view["canonical"] == true {
                     thread["record"]["name"] = format!("Strigoi #{}", view["incarnation"]).into();
                 }
                 thread["strigoi"] = view;
             }
             thread["workerTruth"] = s.truth.clone();
-            thread["runtimePresence"] = if s.record["exitCode"].is_null() {
+            thread["runtimePresence"] = if model.1.rows.contains_key(id) {
+                "present"
+            } else if s.record["exitCode"].is_null() {
                 "unknown"
             } else {
                 "absent"
@@ -324,19 +368,31 @@ mod tests {
         let mut retained = None;
         let mut poll = |at| {
             let base = retained.clone();
-            let view = sessions.view().unwrap();
+            let view = sessions.list_snapshot().unwrap();
             fleet
                 .read(&view, json!([]), base.as_deref(), &mut retained, || at)
                 .unwrap()
         };
-        assert_eq!(poll(0)["kind"], "full");
+        // A slow reader may render after multiple subsequent publications.
+        // Neither the selected version nor its delta or deadline may drift.
+        let full = poll(0);
+        let local = sessions.local_reply(42).unwrap();
         sessions.shared.committed_record(&key(3), None);
         let removed = poll(2001);
         for n in [1, 0] {
             sessions.shared.committed_record(&key(n), None);
             insert(&key(n));
         }
-        let reordered = poll(4002);
+        let reordered = poll(4002).into_value();
+        let removed = removed.into_value();
+        let full = full.into_value();
+        assert_eq!(full["kind"], "full");
+        assert_eq!(full["version"], removed["baseVersion"]);
+        assert_eq!(full["snapshot"]["threads"].as_array().unwrap().len(), 4);
+        assert_eq!(full["validateInMs"], VALIDATE_MS);
+        let workers = local();
+        assert_eq!(workers["cursor"], 42);
+        assert_eq!(workers["workers"].as_array().unwrap().len(), 4);
         let bytes = jsjson::stringify(&json!([removed, reordered]))
             .unwrap()
             .replace(&epoch, "<epoch>");
@@ -348,7 +404,9 @@ mod tests {
         let threads = json!([{"record":{"id":"a"}},{"record":{"id":"b"}}]);
         let old = Published {
             version: "base".into(),
-            snapshot: json!({"threads":threads, "projects":[], "nativeAgentNotice":"old"}),
+            snapshot: Arc::new(
+                json!({"threads":threads, "projects":[], "nativeAgentNotice":"old"}),
+            ),
             delta: None,
         };
         let update = |s: Value| delta(&old, "next", &s);

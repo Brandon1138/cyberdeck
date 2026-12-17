@@ -9,7 +9,7 @@ use crate::store::{
     orchestrator_grants::{launch_grant, peer_grant_capabilities, peer_orchestrator_key},
 };
 
-enum Admission {
+pub(super) enum Admission {
     Granted(Value),
     Refused(Value),
 }
@@ -63,7 +63,11 @@ impl<R: Runtime> Orchestrators<R> {
         }))
     }
 
-    fn admission(&self, store: &mut OrchestratorStore, p: &Value) -> Result<Admission, RpcError> {
+    pub(super) fn admission(
+        &self,
+        store: &mut OrchestratorStore,
+        p: &Value,
+    ) -> Result<Admission, RpcError> {
         let actor = text(&p["actorSessionId"]);
         let denied = |code: &str, reason: String| {
             Ok(Admission::Refused(
@@ -165,9 +169,12 @@ impl<R: Runtime> Orchestrators<R> {
 
     fn decide(&self, p: &Value) -> MethodResult {
         let actor = text(&p["actorSessionId"]);
-        // P2-MERGE(p2-strigoi): run mutate admission for actor before replay,
-        // under the creator serializer. No permit during provider preparation.
-        self.resident_admission(actor)?;
+        // A pre-replay admission check must not pin the resident during discovery.
+        if let Some(feed) = observers::feed(&self.shared) {
+            drop(feed.mutation_permit(actor)?);
+        } else {
+            self.resident_admission(actor)?;
+        }
         if let Some(result) = self.replay(p)? {
             return Ok(result);
         }
@@ -278,21 +285,26 @@ impl<R: Runtime> Orchestrators<R> {
                 jsjson::pretty(&[issue]).map_err(internal)?,
             ));
         }
+        if let Some(result) = self.runtime.launch_peer(p, depth, instruction) {
+            return result;
+        }
         validate_selection(p)?;
         let session = self.runtime.prepare(p)?;
         let actor = text(&p["actorSessionId"]);
-        // P2-MERGE(p2-strigoi): enclose final authority + activation + spawn
-        // in a fresh mutate permit, before taking the binding authority.
-        self.resident_admission(actor)?;
+        let feed = observers::feed(&self.shared);
         let mut prepared = false;
-        let binding = self
-            .shared
-            .bindings
-            .lock()
-            .with_authority(|store| {
-                self.activate(store, p, depth, &session, instruction, &mut prepared)
+        let mut activate = || {
+            OrchestratorStore::with_binding_authority(&self.shared.ctx.state_dir, || {
+                self.activate(p, depth, &session, instruction, &mut prepared)
             })
-            .map_err(store_error)?;
+            .map_err(store_error)?
+        };
+        let binding = if let Some(feed) = &feed {
+            feed.admitted(actor, activate)
+        } else {
+            self.resident_admission(actor)?;
+            activate()
+        };
         if binding.is_err()
             && prepared
             && let Some(queue) = self.runtime.instructions()
@@ -305,7 +317,6 @@ impl<R: Runtime> Orchestrators<R> {
 
     fn activate(
         &self,
-        store: &mut OrchestratorStore,
         p: &Value,
         depth: u64,
         session: &Value,
@@ -313,7 +324,7 @@ impl<R: Runtime> Orchestrators<R> {
         prepared: &mut bool,
     ) -> MethodResult {
         let actor = text(&p["actorSessionId"]);
-        let creator = match self.admission(store, p)? {
+        let creator = match self.admission(&mut self.shared.bindings.lock(), p)? {
             Admission::Granted(b) => b,
             Admission::Refused(r) => {
                 return Err(RpcError::new(
@@ -345,12 +356,15 @@ impl<R: Runtime> Orchestrators<R> {
         if let Some(id) = instruction {
             binding["initialInstructionId"] = id.into();
         }
-        let activated = store.put(&binding).map_err(store_error).and_then(|_| {
+        let published = self
+            .shared
+            .bindings
+            .lock()
+            .put(&binding)
+            .map_err(store_error);
+        let activated = published.and_then(|_| {
             self.shared.invalidate(Cache::Catalog);
-            // P2-MERGE(p2-notify): await attention.bindingChanged(binding) after sync.
-            // P2-MERGE(p2-coord): then observe bindingSession(binding, session).
-            // P2-MERGE(p2-notify): then prepareLaunch(actor, session, brief, id, native)
-            // before spawn. Use this transaction's store for nested checks.
+            self.binding_session(&binding, Some(session))?;
             if let Some(id) = instruction {
                 let queue = self
                     .runtime
@@ -361,17 +375,15 @@ impl<R: Runtime> Orchestrators<R> {
                     session,
                     text(&p["brief"]),
                     id,
-                    p["provider"] != "cursor",
+                    matches!(text(&p["provider"]), "claude" | "codex"),
                 )?;
                 *prepared = true;
             }
             self.runtime.spawn(session, &binding)
         });
         if let Err(error) = activated {
-            // P2-MERGE(p2-notify): await attention.bindingChanged(binding).
-            // P2-MERGE(p2-coord): observe bindingSession(binding, undefined)
-            // before restoring the missing peer via a synced tombstone.
-            if let Err(cleanup) = store.reset(&key, &self.runtime.now()) {
+            let observed = self.binding_session(&binding, None);
+            if let Err(cleanup) = self.shared.bindings.lock().reset(&key, &self.runtime.now()) {
                 // addCleanupContext throws a fresh plain Error, losing the
                 // original launch code even when that error was coded.
                 return Err(RpcError::new(
@@ -383,6 +395,7 @@ impl<R: Runtime> Orchestrators<R> {
             } else {
                 self.shared.invalidate(Cache::Catalog);
             }
+            observed?;
             return Err(error);
         }
         Ok(binding)

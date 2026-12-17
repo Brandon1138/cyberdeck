@@ -1,5 +1,13 @@
 //! Agent method routing. Parsing and projection run off the socket reactor.
+pub(crate) mod catalog;
+mod descriptor;
+pub(crate) mod launch;
+pub(crate) mod live;
+mod modal;
 pub(super) mod params;
+pub(crate) mod policy;
+mod validator;
+mod workspace;
 
 use crate::methods::RequestParams;
 use crate::projection::{agents::Agents, context::ReadContext};
@@ -25,14 +33,18 @@ macro_rules! methods {
             register_reads(registry, model, true);
         }
 
-        // P2-MERGE(p2-startup): retain this same Arc for recovery and coordination callbacks.
-        pub fn register_with_feed(
+        pub fn register_with_feed(registry: &mut MethodRegistry, ctx: Arc<ReadContext>)->Arc<super::notify::Feed>{
+            register_runtime(registry, ctx, None)
+        }
+
+        pub(crate) fn register_runtime(
             registry: &mut MethodRegistry,
             ctx: Arc<ReadContext>,
+            runtime: Option<Arc<dyn super::notify::Runtime>>,
         ) -> Arc<super::notify::Feed> {
             let reads = registry.reads(ctx);
             let model = Arc::new(Agents::new(reads.clone()));
-            let feed = super::notify::register(registry, reads, model.clone());
+            let feed = super::notify::register(registry, reads, model.clone(), runtime);
             register_reads(registry, model, false);
             feed
         }
@@ -90,3 +102,9 @@ methods! {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod parity;
+
+#[cfg(test)]
+mod runtime_tests;

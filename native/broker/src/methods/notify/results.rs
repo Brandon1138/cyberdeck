@@ -12,11 +12,22 @@ fn bounded(s: &str, n: usize) -> String {
 use super::terminal::preview;
 
 impl Feed {
+    pub(crate) fn worker_results(
+        &self,
+        targets: &[(String, u64)],
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let sources = self.sources();
+        targets
+            .iter()
+            .map(|(id, turn)| self.result(&sources.model, id, *turn, limit))
+            .collect()
+    }
     pub(super) fn result(&self, model: &Agents, id: &str, turn: u64, limit: usize) -> MethodResult {
-        let r = model.feed_session(id)?;
         if let Some(snapshot) = self.runtime.wait_snapshot(id, turn, limit) {
             return Ok(snapshot);
         }
+        let r = model.feed_session(id)?;
         let truth = self.observed_truth(r)?;
         let ledger = self.ledger(id)?;
         let turns = rows(&ledger["turns"]);
@@ -39,7 +50,15 @@ impl Feed {
             }
         } else if cancelled {
             "stopped"
-        } else if (receipt.is_some() || recovered) && turn <= done {
+        } else if (receipt.is_some() || recovered)
+            && turn <= done
+            && (turn > self.runtime.turns_before_input(id)
+                || self
+                    .delivered
+                    .lock()
+                    .get(id)
+                    .is_some_and(|seen| seen.contains(&turn)))
+        {
             "completed"
         } else {
             match text(&truth["state"]) {
@@ -74,9 +93,48 @@ impl Feed {
                 )
             }
         } else {
-            latest.map_or_else(|| preview(text(&r["latestPreview"])), str::to_owned)
+            self.runtime.live_result(id).unwrap_or_else(|| {
+                latest.map_or_else(|| preview(text(&r["latestPreview"])), str::to_owned)
+            })
         };
-        let mut out = json!({"sessionId":id});
+        let status = status.to_owned();
+        let mut out = Self::result_fields(r, truth, &body, limit);
+        if receipt.is_some() || recovered {
+            let provenance = match receipt.map(|t| text(&t["data"]["transport"])) {
+                Some("provider-native") => "provider-transcript",
+                Some("broker-lifecycle") => "broker-lifecycle",
+                _ => "terminal-replay",
+            };
+            out["provenance"] = json!(provenance);
+        }
+        if cancelled {
+            out["turnOutcome"] = json!("cancelled");
+        }
+        if out["truth"].get("providerLimit").is_some() {
+            out["providerLimit"] = out["truth"]["providerLimit"].clone();
+        }
+        out["status"] = json!(status);
+        if status == "completed" {
+            out["completedAt"] = if !self.runtime.recovered_session(id) {
+                receipt
+                    .and_then(|r| r.get("occurredAt"))
+                    .cloned()
+                    .unwrap_or_else(|| json!(Agents::feed_time(self.shared.started)))
+            } else {
+                json!(Agents::feed_time(self.shared.started))
+            };
+        } else if status == "stalled" {
+            out["stalledForSeconds"] = out["truth"]["stalledForSeconds"].clone();
+            out["stallReason"] = json!("no-observed-progress-while-turn-in-flight");
+            if let Some(tokens) = self.runtime.token_count(id) {
+                out["tokenCount"] = tokens.into();
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn result_fields(r: &Value, truth: Value, body: &str, limit: usize) -> Value {
+        let mut out = json!({"sessionId":r["id"]});
         extend(
             &mut out,
             r,
@@ -94,38 +152,13 @@ impl Feed {
             &r["scout"],
             &["reportPath", "reportState", "terminalState"],
         );
-        out["completedTurns"] = json!(done);
-        out["text"] = json!(bounded(&body, limit));
-        let status = status.to_owned();
+        out["completedTurns"] = truth["completedTurns"].clone();
+        out["text"] = json!(bounded(body, limit));
         out["truth"] = truth;
-        if receipt.is_some() || recovered {
-            let provenance = match receipt.map(|t| text(&t["data"]["transport"])) {
-                Some("provider-native") => "provider-transcript",
-                Some("broker-lifecycle") => "broker-lifecycle",
-                _ => "terminal-replay",
-            };
-            out["provenance"] = json!(provenance);
-        }
-        if cancelled {
-            out["turnOutcome"] = json!("cancelled");
-        }
-        if out["truth"].get("providerLimit").is_some() {
-            out["providerLimit"] = out["truth"]["providerLimit"].clone();
-        }
-        out["status"] = json!(status);
-        if status == "completed" {
-            out["completedAt"] = json!(Agents::feed_time(self.shared.started));
-        } else if status == "stalled" {
-            out["stalledForSeconds"] = out["truth"]["stalledForSeconds"].clone();
-            out["stallReason"] = json!("no-observed-progress-while-turn-in-flight");
-            if let Some(tokens) = out["truth"].get("tokenCount") {
-                out["tokenCount"] = tokens.clone();
-            }
-        }
-        Ok(out)
+        out
     }
 
-    pub(super) fn deliver(&self, result: &mut Value, turn: u64, first: &str) {
+    pub(crate) fn deliver(&self, result: &mut Value, turn: u64, first: &str) {
         if result["status"] == "completed" {
             let mut delivered = self.delivered.lock();
             let turns = delivered

@@ -50,7 +50,13 @@ const FEED_EVENT_FIELDS: [&str; 14] = [
     "state",
 ];
 
-pub(in crate::projection) struct History {
+// The fold maintains only counts per worker. Read the current maximum
+// through worker_order so replacing even the highest ordinal is exact.
+pub(crate) const SUMMARIES: &str =
+    "SELECT worker,(SELECT max(ordinal) FROM events WHERE worker=counts.worker),unresolved
+     FROM counts ORDER BY worker";
+
+pub(crate) struct History {
     pub state: WorkerCoordinationState,
     pub db: Connection,
     cursor: CoordinationCursor,
@@ -75,7 +81,7 @@ fn retain(row: &mut Value, keys: &[&str]) {
 }
 
 impl History {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let db = Connection::open("")?;
         db.execute_batch(
             "PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
@@ -85,6 +91,28 @@ impl History {
                 active INTEGER, pinned INTEGER, wave TEXT, kind TEXT, severity TEXT,
                 page TEXT, activity TEXT, feed TEXT);
             CREATE INDEX ordering ON events(ordinal);
+            CREATE INDEX worker_order ON events(worker,ordinal);
+            CREATE INDEX interventions ON events(worker,ordinal)
+                WHERE active=1 AND kind IN ('EXCEPTION','DECISION_REQUEST');
+            CREATE TABLE counts(worker TEXT PRIMARY KEY, total INTEGER, unresolved INTEGER) WITHOUT ROWID;
+            CREATE TRIGGER count_insert AFTER INSERT ON events BEGIN
+                INSERT INTO counts VALUES(new.worker,1,new.active AND new.pinned)
+                    ON CONFLICT(worker) DO UPDATE SET total=total+1,
+                    unresolved=unresolved+excluded.unresolved;
+            END;
+            CREATE TRIGGER count_update AFTER UPDATE ON events BEGIN
+                UPDATE counts SET total=total-1,unresolved=unresolved-(old.active AND old.pinned)
+                    WHERE worker=old.worker;
+                DELETE FROM counts WHERE worker=old.worker AND total=0;
+                INSERT INTO counts VALUES(new.worker,1,new.active AND new.pinned)
+                    ON CONFLICT(worker) DO UPDATE SET total=total+1,
+                    unresolved=unresolved+excluded.unresolved;
+            END;
+            CREATE TRIGGER count_delete AFTER DELETE ON events BEGIN
+                UPDATE counts SET total=total-1,unresolved=unresolved-(old.active AND old.pinned)
+                    WHERE worker=old.worker;
+                DELETE FROM counts WHERE worker=old.worker AND total=0;
+            END;
             CREATE TABLE pending(worker TEXT, correlation TEXT,
                 PRIMARY KEY(worker,correlation)) WITHOUT ROWID;
             BEGIN",
@@ -108,17 +136,28 @@ impl History {
         let store = WorkerCoordinationStore::new(root);
         let prior = prior.map(|mut history| (std::mem::take(&mut history.cursor), history));
         let (cursor, mut history) =
-            CoordinationCursor::refresh(&store.path, prior, Self::new, Self::fold)?;
+            CoordinationCursor::refresh(&store.path, prior, Self::new, |history, row| {
+                history.fold(&row)
+            })?;
         history.cursor = cursor;
         Ok(history)
     }
 
-    fn fold(&mut self, mut row: Value) -> Result<()> {
-        let mut take = |key: &str| match row[key].take() {
-            Value::Array(entries) => entries,
-            _ => Vec::new(), // validated defaults
-        };
-        for mut s in take("subjects") {
+    pub(crate) fn startup_row(&mut self, row: &Value) -> Result<()> {
+        self.cursor.observe(row)?;
+        self.fold(row)
+    }
+
+    pub(crate) fn seal(
+        &mut self,
+        snapshot: &crate::store::JournalSnapshot,
+        digest: Option<sha2::Sha256>,
+    ) {
+        self.cursor.seal(snapshot, digest);
+    }
+
+    fn fold(&mut self, row: &Value) -> Result<()> {
+        for mut s in super::rows(&row["subjects"]).iter().cloned() {
             retain(
                 &mut s,
                 &[
@@ -132,7 +171,10 @@ impl History {
                     "decisionGate",
                 ],
             );
-            retain(&mut s["lease"], &["controller", "state", "expiresAt"]);
+            retain(
+                &mut s["lease"],
+                &["controller", "state", "expiresAt", "version"],
+            );
             retain(&mut s["resources"], &["sessionId", "worktreePath"]);
             upsert(
                 &mut self.subjects,
@@ -141,7 +183,7 @@ impl History {
                 s,
             );
         }
-        for item in take("liveness") {
+        for item in super::rows(&row["liveness"]).iter().cloned() {
             upsert(
                 &mut self.live,
                 &mut self.state.liveness,
@@ -149,7 +191,7 @@ impl History {
                 item,
             );
         }
-        for mut item in take("handoffs") {
+        for mut item in super::rows(&row["handoffs"]).iter().cloned() {
             if item["state"] != "pending" {
                 retain(
                     &mut item,
@@ -177,7 +219,7 @@ impl History {
                 item,
             );
         }
-        for c in take("checkpoints") {
+        for c in super::rows(&row["checkpoints"]) {
             let sql = if c["state"] == "pending" {
                 "INSERT OR IGNORE INTO pending VALUES (?,?)"
             } else {
@@ -187,19 +229,21 @@ impl History {
                 .prepare_cached(sql)?
                 .execute([text(&c["workerId"]), text(&c["correlationId"])])?;
         }
-        for mut a in take("audits") {
-            retain(
-                &mut a,
-                &["auditId", "operation", "actor", "subjectId", "occurredAt"],
+        for audit in super::rows(&row["audits"]) {
+            let a = Value::Object(
+                ["auditId", "operation", "actor", "subjectId", "occurredAt"]
+                    .into_iter()
+                    .filter_map(|k| audit.get(k).map(|v| (k.to_owned(), v.clone())))
+                    .collect(),
             );
             self.db
                 .prepare_cached("INSERT INTO audits VALUES (?)")?
                 .execute([jsjson::stringify(&a)?])?;
         }
-        for e in take("events") {
+        for e in super::rows(&row["events"]) {
             // UPSERT preserves the first rowid even when the ordinal changes.
             // TS sorts a Map stably by latest ordinal, then first insertion.
-            let page = jsjson::stringify(&compact(&e))?;
+            let page = jsjson::stringify(&compact(e))?;
             // The notification feed (p2-notify) needs these uncompacted fields.
             let mut feed = serde_json::Map::new();
             for key in FEED_EVENT_FIELDS {
@@ -235,7 +279,7 @@ impl History {
                     e["ordinal"].as_u64(),
                     text(&e["workerId"]),
                     e["state"] == "active",
-                    pinned(&e),
+                    pinned(e),
                     e["waveId"].as_str(),
                     text(&e["kind"]),
                     text(&e["severity"]),
@@ -247,9 +291,14 @@ impl History {
         Ok(())
     }
 
-    fn visit(&self, sql: &str, mut visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
+    fn visit(
+        &self,
+        sql: &str,
+        start: usize,
+        mut visit: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<()> {
         let mut query = self.db.prepare(sql)?;
-        let mut rows = query.query([])?;
+        let mut rows = query.query([start])?;
         while let Some(row) = rows.next()? {
             let entry = jsjson::document(&row.get::<_, String>(0)?)?;
             visit(&entry)?;
@@ -257,258 +306,94 @@ impl History {
         Ok(())
     }
 
+    pub(crate) fn audits_from(
+        &self,
+        start: usize,
+        visit: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<()> {
+        self.visit(
+            "SELECT body FROM audits ORDER BY rowid LIMIT -1 OFFSET ?",
+            start,
+            visit,
+        )
+    }
+
     pub fn audits(&self, mut visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
-        self.visit("SELECT body FROM audits ORDER BY rowid", &mut visit)?;
+        self.audits_from(0, &mut visit)?;
         self.state.audits.iter().try_for_each(visit)
     }
 
-    pub fn events(&self, visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
-        self.visit("SELECT activity FROM events ORDER BY ordinal,rowid", visit)
+    pub(crate) fn events_from(
+        &self,
+        start: usize,
+        visit: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<()> {
+        self.visit(
+            "SELECT activity FROM events ORDER BY ordinal,rowid LIMIT -1 OFFSET ?",
+            start,
+            visit,
+        )
     }
 
-    /// Latest events with the fields the notification feed captures.
-    pub fn feed_events(&self, visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
-        self.visit("SELECT feed FROM events ORDER BY ordinal,rowid", visit)
+    pub fn events(&self, visit: impl FnMut(&Value) -> Result<()>) -> Result<()> {
+        self.events_from(0, visit)
+    }
+
+    /// TS advances by ordinal after each 50-row page. Ties within a
+    /// page follow first insertion (rowid), even after event replacement.
+    pub(crate) fn attention(
+        &self,
+        worker: &str,
+        mut cursor: u64,
+        last: u64,
+        mut visit: impl FnMut(&Value, bool),
+    ) -> Result<bool> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT ordinal,feed FROM events WHERE worker=? AND ordinal>? ORDER BY ordinal,rowid LIMIT 50"
+        )?;
+        for page in 0..20 {
+            if cursor >= last {
+                return Ok(false);
+            }
+            let mut rows = statement.query(params![worker, cursor])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                cursor = row.get(0)?;
+                let event = jsjson::document(&row.get::<_, String>(1)?)?;
+                visit(&event, page == 0);
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(cursor < last)
+    }
+
+    pub(crate) fn interventions(
+        &self,
+        workers: &std::collections::HashSet<&str>,
+    ) -> Result<Vec<Value>> {
+        if workers.is_empty() {
+            return Ok(vec![]);
+        }
+        let slots = std::iter::repeat_n("?", workers.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut query = self.db.prepare(&format!(
+            "SELECT feed FROM events WHERE rowid IN (
+             SELECT rowid FROM events WHERE worker IN ({slots}) AND active=1
+             AND kind IN ('EXCEPTION','DECISION_REQUEST') ORDER BY ordinal,rowid LIMIT 17)
+             ORDER BY ordinal,rowid"
+        ))?;
+        let mut rows = query.query(rusqlite::params_from_iter(workers.iter()))?;
+        let mut page = Vec::new();
+        while let Some(row) = rows.next()? {
+            page.push(jsjson::parse(&row.get::<_, String>(0)?)?);
+        }
+        Ok(page)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::jsjson::Js;
-    use crate::projection::sessions::activity::project;
-    use std::io::Write;
-
-    fn projected(history: &History) -> Vec<Value> {
-        let mut events = vec![];
-        project(history, |mut event| {
-            event["observedAt"] = Value::Null;
-            events.push(event);
-            Ok(true)
-        })
-        .unwrap();
-        events
-    }
-
-    #[test]
-    fn spill_preserves_audits_event_order_updates_and_error_location() {
-        let root = tempfile::tempdir().unwrap();
-        let store = WorkerCoordinationStore::new(root.path());
-        fs::create_dir(root.path().join("orchestration")).unwrap();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/store/ts/orchestration/worker-coordination-v1.jsonl");
-        let mut body = fs::read(path).unwrap();
-        // Repeated reports update in place. Preserve the torn suffix.
-        let end = body.iter().rposition(|b| *b == b'\n').unwrap() + 1;
-        let tail = body.split_off(end);
-        let committed = std::str::from_utf8(&body).unwrap().to_owned();
-        let mut deep = false;
-        for line in committed.lines().cycle().take(12) {
-            let mut row = jsjson::document(line).unwrap();
-            row["transactionId"] = Uuid::new_v4().to_string().into();
-            if !deep && row["receipts"][0].is_object() {
-                let body = format!("{}null{}", "[".repeat(8192), "]".repeat(8192));
-                row["receipts"][0]["result"] = jsjson::parse(&body).unwrap();
-                // Non-scalar UTF-16 must survive both identity extraction
-                // and the SQLite event body round trip.
-                row["events"][0]["eventId"] = jsjson::from_utf16([0xd800]).into();
-                deep = true;
-            }
-            if let Some(audit) = row
-                .get_mut("audits")
-                .and_then(Value::as_array_mut)
-                .and_then(|a| a.first_mut())
-            {
-                audit["auditId"] = Uuid::new_v4().to_string().into();
-            }
-            body.extend(jsjson::to_vec(&Js(&row)).unwrap());
-            body.push(b'\n');
-        }
-        assert!(deep);
-        body.extend(tail);
-        fs::write(&store.path, &body).unwrap();
-        let regular = History::open(root.path()).unwrap();
-        let mut full = store.replay_copy().unwrap();
-        full.discard_receipts();
-        let mut large = body.clone();
-        large.resize(4 * 1024 * 1024 + 1, b'x');
-        fs::write(&store.path, &large).unwrap();
-        let chunked = History::open(root.path()).unwrap();
-        assert!(regular.state.audits.is_empty());
-        assert!(regular.state.events.is_empty());
-        assert!(regular.state.receipts.is_empty());
-        assert!(
-            full.events
-                .iter()
-                .any(|e| e["eventId"] == jsjson::from_utf16([0xd800]))
-        );
-        assert_eq!(regular.state.subjects, chunked.state.subjects);
-        assert_eq!(regular.state.liveness, chunked.state.liveness);
-        assert_eq!(regular.state.handoffs, chunked.state.handoffs);
-        assert_eq!(regular.state.checkpoints, chunked.state.checkpoints);
-        let mut events = Vec::new();
-        chunked
-            .events(|e| {
-                events.push(e.clone());
-                Ok(())
-            })
-            .unwrap();
-        let ids = |rows: &[Value]| {
-            rows.iter()
-                .map(|r| r["eventId"].clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids(&full.events), ids(&events));
-        let mut query = chunked
-            .db
-            .prepare("SELECT page FROM events ORDER BY ordinal,rowid")
-            .unwrap();
-        let pages = query
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .map(|r| jsjson::parse(&r.unwrap()).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(pages, full.events.iter().map(compact).collect::<Vec<_>>());
-        let mut audits = vec![];
-        regular
-            .audits(|a| {
-                audits.push(a["auditId"].clone());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            audits,
-            full.audits
-                .iter()
-                .map(|a| a["auditId"].clone())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(projected(&regular), projected(&chunked));
-        let committed =
-            std::str::from_utf8(&body[..=body.iter().rposition(|b| *b == b'\n').unwrap()]).unwrap();
-        fs::write(
-            &store.path,
-            format!(
-                "{committed}{}\ninvalid\n{}",
-                committed.lines().next().unwrap(),
-                "x".repeat(4 * 1024 * 1024)
-            ),
-        )
-        .unwrap();
-        let expected = store.replay_copy().unwrap_err();
-        let err = History::open(root.path()).err().unwrap();
-        assert_eq!(err.to_string(), expected.to_string());
-        assert_eq!(err.code(), expected.code());
-        assert_eq!(err.line(), expected.line());
-        assert_eq!(err.code(), "DUPLICATE_TRANSACTION_ID");
-    }
-
-    fn transaction() -> String {
-        format!(
-            r#"{{"schemaVersion":1,"recordType":"worker-coordination.transaction","transactionId":"{}","persistedAt":"2026-01-01T00:00:00Z"}}"#,
-            Uuid::new_v4()
-        )
-    }
-
-    fn append(path: &Path, line: &str) {
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)
-            .unwrap();
-        writeln!(file, "{line}").unwrap();
-        file.sync_all().unwrap();
-    }
-
-    #[test]
-    fn suffix_requires_verified_prefix_and_keeps_absolute_lines_and_seen_ids() {
-        let root = tempfile::tempdir().unwrap();
-        let path = WorkerCoordinationStore::new(root.path()).path;
-        fs::create_dir(path.parent().unwrap()).unwrap();
-        let first = transaction();
-        append(&path, &first);
-        let history = History::open(root.path()).unwrap();
-        // This temporary table is a probe of actual reuse, independent of
-        // timings. A new full fold necessarily gets a new private database.
-        history
-            .db
-            .execute_batch("CREATE TABLE probe(id INTEGER)")
-            .unwrap();
-        append(&path, &transaction());
-        let history = History::refresh(root.path(), Some(history)).unwrap();
-        history.db.prepare("SELECT * FROM probe").unwrap();
-        append(&path, &first);
-        let err = History::refresh(root.path(), Some(history)).err().unwrap();
-        assert_eq!(err.line(), Some(3));
-        assert_eq!(err.code(), "DUPLICATE_TRANSACTION_ID");
-        let expected = WorkerCoordinationStore::new(root.path())
-            .replay_copy()
-            .unwrap_err();
-        assert_eq!(err.to_string(), expected.to_string());
-    }
-
-    #[test]
-    fn replacement_overwrite_and_torn_tail_cannot_reuse_prefix() {
-        let root = tempfile::tempdir().unwrap();
-        let path = WorkerCoordinationStore::new(root.path()).path;
-        fs::create_dir(path.parent().unwrap()).unwrap();
-        for case in ["inode", "overwrite", "torn", "same-size", "truncated"] {
-            let first = transaction();
-            let second = transaction();
-            let mut initial = format!("{first}\n");
-            if case == "torn" {
-                initial.push_str(&second)
-            }
-            fs::write(&path, &initial).unwrap();
-            let history = History::open(root.path()).unwrap();
-            history
-                .db
-                .execute_batch("CREATE TABLE probe(id INTEGER)")
-                .unwrap();
-            match case {
-                "inode" => {
-                    let replacement = root.path().join("replacement");
-                    fs::write(&replacement, format!("{first}\n{second}\n")).unwrap();
-                    fs::rename(replacement, &path).unwrap();
-                }
-                "overwrite" => fs::write(&path, format!("{second}\n{first}\n")).unwrap(),
-                "same-size" => fs::write(&path, format!("{second}\n")).unwrap(),
-                "truncated" => fs::write(&path, "").unwrap(),
-                _ => append(&path, ""),
-            }
-            let history = History::refresh(root.path(), Some(history)).unwrap();
-            assert!(history.db.prepare("SELECT * FROM probe").is_err(), "{case}");
-            append(&path, &second);
-            let result = History::refresh(root.path(), Some(history));
-            if case == "truncated" {
-                assert!(result.is_ok());
-                continue;
-            }
-            let e = result.err().unwrap();
-            assert_eq!(e.code(), "DUPLICATE_TRANSACTION_ID");
-            assert_eq!(e.line(), Some(if case == "same-size" { 2 } else { 3 }));
-        }
-    }
-
-    #[test]
-    fn rejected_suffix_uses_absolute_diagnostics_even_for_discarded_fields() {
-        let root = tempfile::tempdir().unwrap();
-        let store = WorkerCoordinationStore::new(root.path());
-        fs::create_dir(store.path.parent().unwrap()).unwrap();
-        for bad in [
-            " ",
-            "{bad",
-            r#"{"receipts":[{"result":{"schemaVersion":8}}]}"#,
-            r#"{"subjects":[]}"#,
-        ] {
-            fs::write(&store.path, format!("{}\n", transaction())).unwrap();
-            let history = History::open(root.path()).unwrap();
-            append(&store.path, bad);
-            let err = History::refresh(root.path(), Some(history)).err().unwrap();
-            let expected = store.replay_copy().unwrap_err();
-            assert_eq!(err.code(), expected.code());
-            assert_eq!(err.line(), Some(2));
-            assert_eq!(err.to_string(), expected.to_string());
-        }
-    }
-}
+mod tests;

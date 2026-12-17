@@ -3,11 +3,18 @@ mod admission;
 mod attention;
 mod capture;
 mod delivery;
+pub use delivery::Render;
+mod flush;
+pub use flush::{Preparation, Prepared};
 mod inbox;
 mod instructions;
 mod legacy;
+mod lifecycle;
+mod native;
+mod observation;
 mod producer;
 mod results;
+mod routing;
 mod schedule;
 mod settlement;
 mod succession;
@@ -116,12 +123,32 @@ pub trait Runtime: Send + Sync {
     fn worker_truth(&self, _id: &str) -> Option<Value> {
         None
     }
+    fn turns_before_input(&self, _id: &str) -> u64 {
+        0
+    }
+    fn token_count(&self, _id: &str) -> Option<u64> {
+        None
+    }
+    fn live_result(&self, _id: &str) -> Option<String> {
+        None
+    }
     fn wait_snapshot(&self, _id: &str, _turn: u64, _limit: usize) -> Option<Value> {
         None
     }
     fn changed(&self, _controller: &str) {}
     /// Called only after the durable attempt fence. Return the engine's delivery
     /// result or a coded refusal. None uses the recovered catalog boundary.
+    fn recovered_only(&self) -> bool {
+        false
+    }
+    fn recovered_session(&self, _id: &str) -> bool {
+        self.recovered_only()
+    }
+    /// Captures the live generation now and returns a one-shot render
+    /// operation after reconciliation outside the binding and writer gates.
+    fn prepare_delivery(&self, _id: &str) -> Option<Preparation> {
+        None
+    }
     fn submit(&self, _record: &Value, _source: &str) -> Option<MethodResult> {
         None
     }
@@ -134,26 +161,26 @@ pub trait Runtime: Send + Sync {
     }
     fn deadline(&self, _controller: &str, _at_ms: Option<i64>) {}
 }
-impl Runtime for System {}
+impl Runtime for System {
+    fn recovered_only(&self) -> bool {
+        true
+    }
+}
 
 struct Sources {
     model: Arc<Agents>,
     generations: [u64; 3],
-    events: OnceLock<Vec<Value>>,
 }
 impl Sources {
     fn generations(shared: &Shared) -> [u64; 3] {
         [Cache::Config, Cache::Catalog, Cache::Replay].map(|cache| shared.generation(cache))
     }
-    fn events(&self) -> Result<&[Value]> {
-        if self.events.get().is_none() {
-            let _ = self.events.set(self.model.feed_events()?);
-        }
-        Ok(self.events.get().map_or(&[], Vec::as_slice))
-    }
 }
 
 pub struct Feed {
+    pub(super) custody: Arc<Mutex<super::leases::Local>>,
+    pub(super) control: OnceLock<std::sync::Weak<super::control::ControlMethods>>,
+    pub(super) resident: OnceLock<std::sync::Weak<super::strigoi::Control>>,
     pub(super) admission: Arc<super::strigoi::admission::Admission>,
     shared: Arc<Shared>,
     sources: Mutex<Arc<Sources>>,
@@ -164,7 +191,11 @@ pub struct Feed {
     tickets: Mutex<HashMap<String, wait::Ticket>>,
     producer: Mutex<settlement::State>,
     announced: Mutex<producer::Announced>,
+    active: Mutex<indexmap::IndexMap<String, HashSet<String>>>,
+    evidence: Arc<store::strigoi::StrigoiStore>,
     instructions: Mutex<InstructionStore>,
+    flushes: Mutex<flush::Flights>,
+    native_cursor: Mutex<Option<crate::runtime::observe::NativeActivityCursor>>,
     inbox: Mutex<Option<Inbox>>,
     #[cfg(test)]
     replay_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -195,12 +226,18 @@ impl Feed {
         let sources = Sources {
             model,
             generations: Sources::generations(&shared),
-            events: OnceLock::new(),
         };
         Self {
             admission: Arc::default(),
+            flushes: Default::default(),
+            native_cursor: Default::default(),
+            custody: Default::default(),
+            control: Default::default(),
+            resident: Default::default(),
+            evidence: store::strigoi::StrigoiStore::for_writes(&shared),
             instructions: Mutex::new(InstructionStore::new(&shared.ctx.state_dir)),
             announced: Mutex::default(),
+            active: Mutex::default(),
             inbox: Mutex::default(),
             #[cfg(test)]
             replay_hook: Mutex::default(),
@@ -223,7 +260,6 @@ impl Feed {
             *sources = Arc::new(Sources {
                 model: Arc::new(Agents::new(self.shared.clone())),
                 generations,
-                events: OnceLock::new(),
             });
         }
         sources.clone()
@@ -457,28 +493,4 @@ impl Feed {
     }
 }
 
-pub(crate) fn register(
-    registry: &mut MethodRegistry,
-    shared: Arc<Shared>,
-    _reads: Arc<crate::projection::agents::Agents>,
-) -> Arc<Feed> {
-    let model = Arc::new(Agents::new(shared.clone()));
-    let feed = Arc::new(Feed::new(shared, model, Arc::new(System), Arc::new(System)));
-    for name in [
-        "agent.notifications.read",
-        "agent.notifications.peek",
-        "agent.notifications.configure",
-        "agent.notifications.notice",
-        "agent.attention.arm",
-        "agent.attention.cancel",
-        "agent.worker.wait",
-        "fleet.instruction.withdraw",
-        "agent.instruction.list",
-    ] {
-        let service = feed.clone();
-        registry.register(name, move |_, params| {
-            service.clone().dispatch(name, params)
-        });
-    }
-    feed
-}
+pub(crate) use lifecycle::register;

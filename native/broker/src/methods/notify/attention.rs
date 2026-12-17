@@ -33,8 +33,10 @@ impl Feed {
                 return Ok(next);
             }
             if let Some(record) =
-                records::publish(self.root(), cid, prior.as_ref(), &next).map_err(store_error)?
+                records::publish_observed(self.root(), cid, prior.as_ref(), &next, &self.evidence)
+                    .map_err(store_error)?
             {
+                self.remember(&record);
                 return Ok(record);
             }
         }

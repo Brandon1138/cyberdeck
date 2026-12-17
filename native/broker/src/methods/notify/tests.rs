@@ -77,6 +77,50 @@ async fn timed_out_during_final_replay_cannot_publish_or_ack_after_drain() {
 }
 
 #[test]
+fn published_subject_is_reused_only_for_the_selected_coordination_file() {
+    let dir = fixture();
+    let feed = Feed::open(dir.path());
+    let writer = &feed.shared.coordination;
+    writer.startup(&feed.shared).unwrap();
+    let selections = || {
+        feed.shared
+            .publication
+            .get()
+            .unwrap()
+            .selections
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let subject = feed.notification_subject(WORKER).unwrap();
+    assert_eq!(selections(), 1);
+    assert_eq!(subject["origin"]["taskId"], "a");
+    assert_eq!(subject["lease"]["controller"]["controllerId"], CID);
+    assert_eq!(subject["lease"].as_object().unwrap().len(), 1);
+    assert_eq!(writer.notification_subject("unknown"), Some(Value::Null));
+
+    let path = dir
+        .path()
+        .join("orchestration/worker-coordination-v1.jsonl");
+    let replacement = path.with_extension("replacement");
+    let body = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &replacement,
+        body.replace(r#""taskId":"a""#, r#""taskId":"b""#),
+    )
+    .unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(writer.notification_subject(WORKER).is_none());
+    assert_eq!(
+        feed.notification_subject(WORKER).unwrap()["origin"]["taskId"],
+        "b"
+    );
+    assert_eq!(selections(), 2);
+    assert_eq!(
+        writer.notification_subject(WORKER).unwrap()["origin"]["taskId"],
+        "b"
+    );
+}
+
+#[test]
 fn unchanged_inbox_is_retained_and_changed_log_is_replayed() {
     let dir = fixture();
     let feed = Feed::open(dir.path());
@@ -163,6 +207,41 @@ async fn writable_registry_freeze_drains_feed_and_blocks_mutations_while_enabled
             .await
             .unwrap_err();
         assert_eq!(err.code, "STRIGOI_FROZEN", "{step}");
+    }
+    for (method, params) in [
+        (
+            "agent.workflow.create",
+            json!({"actorSessionId":RESIDENT,"name":"freeze","participantSessionIds":[WORKER]}),
+        ),
+        (
+            "agent.lease.control",
+            json!({"actorSessionId":RESIDENT,"action":"acquire","scope":"worker","workerId":WORKER,
+            "reason":"Replay synthetic grant","mutationId":"parity-acquired"}),
+        ),
+        (
+            "agent.orchestrator.create",
+            json!({"actorSessionId":RESIDENT,"provider":"claude","cwd":"/work","reason":"review",
+            "model":"opus","effort":"max","name":"peer","mutationId":"try-1","projectRoot":null,
+            "approval":{"kind":"standing","quote":"yes","channel":"other","grantedAt":"2026-10-09T04:02:03+03:00"}}),
+        ),
+    ] {
+        let request = ClientFrame::Request(RequestFrame {
+            id: 2,
+            method: method.into(),
+            params: raw(&params),
+        });
+        let response = registry.dispatch(&Connection::new().0, request).await;
+        assert!(
+            matches!(&response, ServerFrame::Response {outcome:Err(e),..} if e.code=="STRIGOI_FROZEN"),
+            "{method}: {response:?}"
+        );
+    }
+    for (actor, sender) in [(RESIDENT, ACTOR), (ACTOR, RESIDENT)] {
+        let error = feed
+            .enqueue_instruction(&json!({"actorSessionId":actor,"senderSessionId":sender,
+            "targetSessionId":WORKER,"message":"freeze"}))
+            .unwrap_err();
+        assert_eq!(error.code, "STRIGOI_FROZEN");
     }
     assert_eq!(fs::read(root.join(LOG)).unwrap(), before);
     assert_eq!(
@@ -354,3 +433,7 @@ fn announcement_fifo_evicts_the_oldest_without_refreshing_replays() {
     assert!(seen.insert("0"));
     assert!(seen.insert("1"));
 }
+
+mod routing;
+
+mod stores;

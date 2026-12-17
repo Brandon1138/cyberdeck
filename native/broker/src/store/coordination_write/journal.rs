@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{
     jsjson::{self, Document},
-    projection::shared::{Cache, Shared},
+    projection::{
+        sessions::history::History,
+        shared::{Cache, Shared},
+    },
     store::{
         self, JournalFold, JournalSnapshot, StoreError, ValidatedJournal, files, lines,
         replay::Log, seen_ids::SeenIds, wire,
@@ -20,7 +23,10 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +45,7 @@ struct Current {
     ids: SeenIds,
     lines: usize,
     retained: u64,
+    startup: Option<store::Result<History>>,
 }
 
 impl Current {
@@ -52,7 +59,22 @@ impl Current {
     }
 }
 
-struct Fold(PathBuf);
+impl State {
+    pub(crate) fn notification_subject(&self, id: &str) -> Value {
+        let Some(row) = self.subjects.get(id) else {
+            return Value::Null;
+        };
+        let mut subject = projected(row, &["subjectId", "origin"]);
+        subject["resources"] = projected(&row["resources"], &["sessionId"]);
+        subject["lease"] = projected(&row["lease"], &["controller"]);
+        subject
+    }
+}
+
+struct Fold {
+    path: PathBuf,
+    loading: Arc<AtomicBool>,
+}
 impl JournalFold for Fold {
     type State = Arc<Mutex<Current>>;
 
@@ -66,20 +88,92 @@ impl JournalFold for Fold {
         if n <= current.lines {
             return Ok(());
         }
-        let row = Log::Coordination(&self.0).record(line, n, &mut current.ids)?;
-        current.apply(Document(row))
+        let row = Log::Coordination(&self.path).record(line, n, &mut current.ids)?;
+        let row = Document(row);
+        if self.loading.load(Ordering::Relaxed) {
+            let projection = current.startup.get_or_insert_with(History::new);
+            if let Ok(reader) = projection
+                && let Err(error) = reader.startup_row(&row)
+            {
+                // Never publish a partial reader. Keep validating the authority
+                // even if its disposable projection ran out of scratch space.
+                *projection = Err(error);
+            }
+        }
+        current.apply(row)
     }
 }
 
 struct Session {
     log: ValidatedJournal<Fold>,
     policy: checkpoint::Policy,
+    published: Option<(Option<lines::Version>, Arc<Mutex<Current>>)>,
 }
 
 #[derive(Default)]
-pub(crate) struct Writer(Mutex<Option<Session>>);
+pub(crate) struct Writer {
+    session: Mutex<Option<Session>>,
+    pub(crate) activity: Mutex<Option<store::ActivityRecorder>>,
+    pub(crate) feed: std::sync::OnceLock<std::sync::Weak<crate::methods::notify::Feed>>,
+}
+
+fn projected(row: &Value, fields: &[&str]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|&k| row.get(k).map(|v| (k.to_owned(), v.clone())))
+            .collect(),
+    )
+}
 
 impl Writer {
+    // The TS producer uses coordination.getSubject, not a second journal
+    // replay. Lend only routing data from the last successful selection.
+    // None requires ordinary replay. A validated missing id is Some(null).
+    pub(crate) fn notification_subject(&self, id: &str) -> Option<Value> {
+        let slot = self.session.lock();
+        let session = slot.as_ref()?;
+        let (stamp, state) = session.published.as_ref()?;
+        if lines::version(session.log.path()).ok()? != *stamp {
+            return None;
+        }
+        Some(state.lock().state.notification_subject(id))
+    }
+
+    // Build the reader's private SQLite projection during the validated
+    // startup scan. Discard a failed scan or replaced inode as one unit.
+    pub(crate) fn startup(&self, shared: &Shared) -> Result<Option<Arc<Mutex<History>>>, Error> {
+        let path = publication::path(shared);
+        let loading = Arc::new(AtomicBool::new(true));
+        *self.session.lock() = Some(Session {
+            log: ValidatedJournal::new(
+                &path,
+                Fold {
+                    path: path.clone(),
+                    loading: loading.clone(),
+                },
+            ),
+            policy: checkpoint::Policy::default(),
+            published: None,
+        });
+        self.locked(&shared.ctx.state_dir, shared, |journal| {
+            loading.store(false, Ordering::Relaxed);
+            let mut reader = match journal.current.startup.take().unwrap_or_else(History::new) {
+                Ok(reader) => reader,
+                Err(StoreError::Sqlite(_)) => {
+                    // Scratch failure must not prevent service initialization.
+                    // Backfill reports a gap and reads can retry from the log.
+                    shared.invalidate(Cache::Replay);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let snapshot = journal.first.as_ref().expect("initial selection");
+            reader.seal(snapshot, journal.session.log.validated_digest());
+            Ok(Some(shared.seed_replay(reader)))
+        })
+    }
+
     pub(crate) fn locked<T>(
         &self,
         state_dir: &Path,
@@ -88,7 +182,7 @@ impl Writer {
     ) -> Result<T, Error> {
         debug_assert_eq!(state_dir, shared.ctx.state_dir);
         let path = publication::path(shared);
-        let mut slot = self.0.lock();
+        let mut slot = self.session.lock();
         let publication = shared.publication.get_or_init(Publication::default);
         let mut pending = publication.pending.lock();
         files::with_journal_exclusivity(&path, || {
@@ -98,9 +192,19 @@ impl Writer {
                 .take()
                 .filter(|s| s.log.path() == path)
                 .unwrap_or_else(|| Session {
-                    log: ValidatedJournal::new(&path, Fold(path.clone())),
+                    log: ValidatedJournal::new(
+                        &path,
+                        Fold {
+                            path: path.clone(),
+                            loading: Default::default(),
+                        },
+                    ),
                     policy: checkpoint::Policy::default(),
+                    published: None,
                 });
+            // Fold::fold must regain exclusive access before validating or
+            // extending the cached selection. Never carry it past a failure.
+            session.published = None;
             let (mut current, mut snapshot) = session.log.read_snapshot(Arc::clone)?;
             let retained = current.lock().retained;
             if session.policy.consider(&path, retained)
@@ -130,10 +234,12 @@ impl Writer {
                 maintenance: false,
             };
             let result = operation(&mut journal);
+            journal.current.state.events.finish_batch();
             if !journal.failed {
                 if !journal.maintenance {
                     let version = journal.version;
                     publication.publish_ownership(ownership, version);
+                    session.published = Some((version, current.clone()));
                 }
                 *slot = Some(session);
             }
@@ -229,6 +335,11 @@ impl Journal<'_> {
         self.shared.invalidate(Cache::Replay);
         self.ownership
             .update(&self.current.state, store::list(&row, "subjects"));
+        // Only the canonical append path reaches here, after the durability
+        // barrier. Project this delta against incoming and unchanged subjects.
+        if let Some(recorder) = self.shared.coordination.activity.lock().as_mut() {
+            recorder.committed(&row, &self.current.state.subjects);
+        }
         self.current.apply(row)?;
         self.failed = false;
         // A maintenance failure cannot undo the just-fsynced mutation.

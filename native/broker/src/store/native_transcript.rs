@@ -316,25 +316,12 @@ fn check_frame(source: &BoundSource, frame: &Value) -> Result<()> {
     {
         return Err(StoreError::Invalid("NATIVE_BINDING_CONFLICT"));
     }
-    if source.provider == "claude" && clear(frame) {
+    if source.provider == "claude" && super::observation::is_claude_clear_frame(frame) {
         return Err(StoreError::Invalid("NATIVE_CONVERSATION_CLEARED"));
     }
     Ok(())
 }
 
-fn clear(frame: &Value) -> bool {
-    if frame["type"] != "user" || frame.get("toolUseResult").is_some() {
-        return false;
-    }
-    let m = &frame["message"];
-    let text = m["content"].as_str().map(str::to_owned).unwrap_or_else(|| {
-        list(m, "content")
-            .iter()
-            .filter_map(|v| v["text"].as_str())
-            .collect()
-    });
-    wire::trim(&text).starts_with("<command-name>/clear</command-name>")
-}
 fn message(frame: &Value, codex: bool) -> Option<Value> {
     let block = if codex {
         &frame["payload"]

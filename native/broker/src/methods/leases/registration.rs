@@ -135,7 +135,7 @@ impl Context<'_> {
             if receipt.get("requestHash").is_some_and(|h| h != &hash) {
                 return Err(collision(m.id, "a different register request"));
             }
-            return replay(&receipt);
+            return self.replay_ownership(&receipt);
         }
         let owner = input.get("controller");
         let mut changes = json!({});
@@ -231,6 +231,10 @@ impl Context<'_> {
             reason: &reason,
         };
         let audit = self.audit(&m, Some(original), &next, "RECONCILED");
-        self.commit(json!({"subjects":[next],"audits":[audit]}))
+        self.commit(json!({"subjects":[next],"audits":[audit]}))?;
+        self.local
+            .effects
+            .push(observers::Effect::Subject(id.into()));
+        Ok(())
     }
 }

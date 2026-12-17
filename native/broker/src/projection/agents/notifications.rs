@@ -406,54 +406,6 @@ impl Agents {
     pub(crate) fn feed_subjects(&self) -> Result<&Rows> {
         Ok(&self.coordination()?.subjects)
     }
-    pub(crate) fn feed_held(&self, binding: &Value, id: &str) -> Result<Option<u64>> {
-        let Some(s) = self.feed_subjects()?.get(id) else {
-            return Ok(None);
-        };
-        let lease = &s["lease"];
-        if lease["state"] != "active" || lease["controller"]["controllerId"] != controller(binding)
-        {
-            return Ok(None);
-        }
-        // Use the ordinary live lease projection, including the startup
-        // disconnect horizon and elapsed orphan grace.
-        let page =
-            self.events(&json!({"actorSessionId":binding["sessionId"],"workerId":id,"limit":0}))?;
-        Ok((page["state"][0]["leaseState"] == "active")
-            .then(|| lease["version"].as_u64().unwrap_or(1)))
-    }
-    pub(crate) fn feed_events(&self) -> Result<Vec<Value>> {
-        // Compact worker.events clips summaries, omits sequence and task.
-        // Capture the necessary fields before that presentation transform.
-        self.shared
-            .events(|history| {
-                let mut records = Vec::new();
-                history.feed_events(|e| {
-                    records.push(select(
-                        e,
-                        &[
-                            "eventId",
-                            "ordinal",
-                            "workerId",
-                            "taskId",
-                            "waveId",
-                            "sequence",
-                            "kind",
-                            "severity",
-                            "interventionRequired",
-                            "summary",
-                            "continuation",
-                            "recommendedAction",
-                            "timestamp",
-                            "state",
-                        ],
-                    ));
-                    Ok(())
-                })?;
-                Ok(records)
-            })
-            .map_err(store_error)
-    }
     pub(crate) fn feed_scout(&self, id: &str) -> Result<Option<String>> {
         use std::io::Read;
         let s = &self.session(id)?["scout"];
