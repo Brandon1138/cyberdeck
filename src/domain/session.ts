@@ -14,7 +14,7 @@ import {
 
 export { ProviderIdSchema } from "./provider-registration.js";
 
-export const ReasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]);
+export const ReasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 export const SandboxSchema = z.enum(["read-only", "workspace-write"]);
 export const ApprovalModeSchema = z.enum(["prompt", "auto"]);
 /**

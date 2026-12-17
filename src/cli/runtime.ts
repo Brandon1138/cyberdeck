@@ -86,7 +86,7 @@ export function addSessionOptions(command: Command, allowAttach: boolean): Comma
     .addOption(cwdOption())
     .option("--model <model>", "explicit provider model")
     .addOption(new Option("--effort <effort>", "explicit provider-native reasoning effort")
-      .choices(["low", "medium", "high", "xhigh", "max", "ultra"]))
+      .choices(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]))
     .option("--role <role>", "optional opaque user-defined role label")
     .option("--name <name>", "session name")
     .addOption(new Option("--approval-mode <mode>", "provider permission/approval behavior")

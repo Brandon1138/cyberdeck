@@ -22,11 +22,14 @@ import { startDetachedBroker } from "../../src/cli/broker-process.js";
 
 const directories: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
 describe("detached broker startup privacy", () => {
   it.each([false, true])("protects state and log before spawning, including early failure (existing=%s)", async (existing) => {
+    // The TypeScript path, whether or not this checkout has built the Rust broker.
+    vi.stubEnv("CYBERDECK_BROKER_IMPL", "ts");
     const root = await mkdtemp(join(tmpdir(), "cyberdeck-start-privacy-"));
     directories.push(root);
     fixture.state = join(root, "state");

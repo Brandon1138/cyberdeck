@@ -113,7 +113,13 @@ export class StrigoiLifecycle {
     await this.authority(async () => {
       const state = await this.options.repository.read();
       if (JSON.stringify(state.selection) === JSON.stringify(parsed)) return;
-      if (state.activeBinding || state.transition?.successor) throw failure("STRIGOI_CONFIGURATION_IN_USE");
+      if (state.activeBinding || state.transition?.successor) {
+        // Model and effort are what renewal relaunches with, so changing them leaves the running
+        // incarnation alone and takes effect at the next renewal. Provider and cwd stay fixed.
+        if (state.selection?.provider !== parsed.provider || state.selection.cwd !== parsed.cwd) throw failure("STRIGOI_CONFIGURATION_IN_USE");
+        await this.write(state, { selection: parsed }, mutationId);
+        return;
+      }
       await this.write(state, { selection: parsed, desired: "enabled", hold: undefined, transition: undefined }, mutationId);
     });
     return this.inspect();

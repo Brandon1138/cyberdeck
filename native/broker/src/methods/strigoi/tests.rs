@@ -2,6 +2,11 @@ use super::*;
 use crate::methods::{control::wave_tests::*, notify::Feed};
 
 fn replay(input: &str) {
+    replay_from(input, 117)
+}
+/// `control_ids` is the first id the control allocates: the TS generator numbers every call from
+/// 100, so it starts later only when earlier calls (submits) consumed ids first.
+fn replay_from(input: &str, control_ids: u32) {
     let tmp = tempfile::tempdir().unwrap();
     let f = seed(tmp.path(), input);
     crate::store::strigoi::NEXT_WRITER_ENV.set(Some(Arc::new(Fixed(103))));
@@ -16,7 +21,7 @@ fn replay(input: &str) {
     assert!(shared.coordination.feed.set(Arc::downgrade(&feed)).is_ok());
     let control = Arc::new(Control::from_shared(
         shared,
-        Arc::new(Fixed(117)),
+        Arc::new(Fixed(control_ids)),
         Arc::new(Fixed(0)),
         feed.admission.clone(),
     ));
@@ -31,6 +36,13 @@ fn configure_wire_and_durable_selection() {
     replay(include_str!(
         "../../../tests/oracles/rt-jobs/configure.json"
     ));
+}
+#[test]
+fn reconfigure_while_active_changes_only_model_and_effort() {
+    replay_from(
+        include_str!("../../../tests/oracles/rt-jobs/reconfigure.json"),
+        100,
+    );
 }
 #[test]
 fn resident_wire_and_durable_instruction_and_legacy_receipt() {

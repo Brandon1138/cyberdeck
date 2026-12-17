@@ -247,7 +247,8 @@ await fixture("resident", root => resident(root, true), async run => {
   await run("strigoi.submit", submit);
   await run("strigoi.submit", { ...submit, message: "conflict" });
   await run("strigoi.submit", { message: " " });
-  await run("strigoi.configure", selection);
+  // A running Strigoi never moves to another cwd.
+  await run("strigoi.configure", { ...selection, cwd: "/elsewhere" });
   const inspect = await run("strigoi.legacyRetirementInspect", {}) as { recordSha256: string };
   const request = { sessionId: actor, generation: 3, pid: 12345, transitionId: id(21), expectedRevision: 2,
     recordSha256: inspect.recordSha256, mutationId: "legacy", confirmHostPtyProvenance: true,
@@ -258,6 +259,13 @@ await fixture("resident", root => resident(root, true), async run => {
   await run(confirm, request);
   await run(confirm, request);
   await run(confirm, { ...request, provenance: "changed provenance for replay" });
+});
+// A running Strigoi takes a new model and effort for its next renewal; the binding stays put.
+await fixture("reconfigure", root => resident(root, true), async run => {
+  await run("strigoi.configure", { ...selection, cwd: "/elsewhere" });
+  await run("strigoi.configure", { ...selection, effort: "persistent" });
+  await run("strigoi.configure", { ...selection, effort: "persistent", mutationId: "again" });
+  await run("strigoi.inspect", {});
 });
 mock.reset();
 syncBuiltinESMExports();

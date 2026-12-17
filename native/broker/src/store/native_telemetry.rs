@@ -23,7 +23,7 @@ pub(super) fn model(frame: &Value, codex: bool) -> Option<Value> {
     let mut row = json!({"model":text});
     if matches!(
         effort.as_str(),
-        Some("low" | "medium" | "high" | "xhigh" | "max" | "ultra")
+        Some("low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent")
     ) {
         row["effort"] = effort.clone();
     }

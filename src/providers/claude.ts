@@ -105,7 +105,7 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
       args.push("--model", session.model);
     }
     if (session.effort !== undefined) {
-      if (session.effort === "ultra") throw new UnsupportedProviderEffortError(this.id);
+      if (session.effort === "ultra" || session.effort === "persistent") throw new UnsupportedProviderEffortError(this.id);
       args.push("--effort", session.effort);
     }
     this.addProviderInstructions(args, session);
@@ -146,7 +146,7 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
     );
     if (session.model !== undefined) args.push("--model", session.model);
     if (session.effort !== undefined) {
-      if (session.effort === "ultra") throw new UnsupportedProviderEffortError(this.id);
+      if (session.effort === "ultra" || session.effort === "persistent") throw new UnsupportedProviderEffortError(this.id);
       args.push("--effort", session.effort);
     }
     this.addProviderInstructions(args, session);

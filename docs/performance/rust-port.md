@@ -142,11 +142,20 @@ recovery and maintenance work runs on both sides.
 
 ## Build and select the Rust broker locally
 
-From the repository root, build the CLI first, then run `node scripts/build-native-core.mjs`
-(the `build:native` script) with Rust 1.97.1. It installs `cyberdeck-broker` alongside
-`cyberdeck-index` in `dist/native/bin/<platform>-<arch>/`.
+From the repository root, build the CLI with `pnpm build`, then run `pnpm build:native`
+(`node scripts/build-native-core.mjs`) with Rust 1.97.1. It installs `cyberdeck-broker`
+alongside `cyberdeck-index` in `dist/native/bin/<platform>-<arch>/`. The CLI and Fleet stay
+TypeScript; only the broker is Rust.
 
-On a disposable host with fresh state, start the built CLI with
-`CYBERDECK_BROKER_IMPL=rust node dist/src/cli.js broker start`. The setting applies to
-new processes only. Leave it unset for the default TypeScript broker. Use copied fixtures
-for comparisons while the Rust implementation is incomplete.
+The Rust broker is the default. `cyberdeck broker start` and `restart` run it whenever the
+binary exists in `dist/native/bin/<platform>-<arch>/` or `native/target/release/`.
+`CYBERDECK_BROKER_IMPL` changes that for new processes only:
+
+- unset: Rust when the binary exists; otherwise the TypeScript broker, with a line in
+  `broker.log` (and on stderr from the CLI) naming the paths it checked. The npm package
+  ships no native binaries, so a packaged install runs TypeScript.
+- `rust`: Rust or an error. A restart checks for the binary before it stops the running broker.
+- `ts`: the TypeScript broker, even when the binary exists.
+
+The start and restart lines name the implementation that was launched. Use copied fixtures
+for performance comparisons.

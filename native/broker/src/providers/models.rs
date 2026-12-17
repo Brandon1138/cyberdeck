@@ -152,8 +152,9 @@ pub fn parse_codex_model_catalog(output: &str) -> Vec<Value> {
             .into_iter()
             .flatten()
         {
-            if let Some(effort @ ("low" | "medium" | "high" | "xhigh" | "max" | "ultra")) =
-                level["effort"].as_str()
+            if let Some(
+                effort @ ("low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"),
+            ) = level["effort"].as_str()
                 && !efforts.contains(&effort)
             {
                 efforts.push(effort);

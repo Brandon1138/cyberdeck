@@ -47,10 +47,48 @@ struct Policy {
     mode: Option<&'static str>,
 }
 
+/// A Strigoi model that is not a provider id: every launch, renewal included, resolves it to
+/// the newest `gpt-<version>-astra` the live Codex listing offers. The stored selection keeps
+/// the alias, so a newer Astra is picked up at the next renewal without reconfiguring.
+pub(crate) const LATEST_ASTRA: &str = "latest-astra";
+
+/// The newest Astra among `ids`, by numeric version; None when none is listed.
+pub(crate) fn latest_astra<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let version = |id: &str| -> Option<Vec<u64>> {
+        let digits = id.strip_prefix("gpt-")?.strip_suffix("-astra")?;
+        digits
+            .split('.')
+            .map(|part| {
+                (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| part.parse().ok())
+                    .flatten()
+            })
+            .collect()
+    };
+    let longer = |a: &[u64], b: &[u64]| -> std::cmp::Ordering {
+        (0..a.len().max(b.len()))
+            .map(|i| a.get(i).unwrap_or(&0).cmp(b.get(i).unwrap_or(&0)))
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    let mut best: Option<(&str, Vec<u64>)> = None;
+    for id in ids {
+        if let Some(v) = version(id)
+            && best.as_ref().is_none_or(|(_, b)| longer(&v, b).is_gt())
+        {
+            best = Some((id, v));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
 impl Resident {
     pub(super) fn validate(&self, selection: &Value) -> Result<()> {
-        let model = text(&selection["model"]);
-        let effort = selection["effort"].as_str().unwrap_or("native-default");
+        self.resolve(selection).map(drop)
+    }
+
+    /// The concrete model a resident launch uses: `latest-astra` becomes today's newest Astra.
+    fn resolve(&self, selection: &Value) -> Result<String> {
         let mut catalog = self.catalog.lock();
         if catalog
             .as_ref()
@@ -58,10 +96,26 @@ impl Resident {
         {
             *catalog = Some((Instant::now(), discover()));
         }
-        let models = array(&catalog.as_ref().expect("populated").1["models"]);
+        let listing = &catalog.as_ref().expect("populated").1;
+        let models = array(&listing["models"]);
+        let unsupported = |s| RpcError::new("ORCHESTRATOR_SELECTION_UNSUPPORTED", s);
+        let requested = text(&selection["model"]);
+        let model = if requested == LATEST_ASTRA {
+            latest_astra(models.iter().map(|m| text(&m["id"]))).ok_or_else(|| {
+                let reason = listing["unavailable"]
+                    .as_str()
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default();
+                unsupported(format!(
+                    "No Astra model is available to resolve {LATEST_ASTRA}{reason}"
+                ))
+            })?
+        } else {
+            requested
+        };
+        let effort = selection["effort"].as_str().unwrap_or("native-default");
         let fallback = models.is_empty() && matches!(model, "gpt-5.6-sol" | "gpt-5.6-terra");
         let entry = models.iter().find(|m| m["id"] == model);
-        let unsupported = |s| RpcError::new("ORCHESTRATOR_SELECTION_UNSUPPORTED", s);
         if !fallback && entry.is_none() {
             return Err(unsupported(format!(
                 "Unsupported orchestrator selection: codex:{model}"
@@ -78,7 +132,7 @@ impl Resident {
                 "codex:{model} does not support {effort} effort"
             )));
         }
-        Ok(())
+        Ok(model.to_owned())
     }
 
     fn preference(&self, root: &Path) -> Result<Option<&'static str>> {
@@ -131,8 +185,9 @@ impl Resident {
     }
 
     pub(super) fn prepare(&self, selection: &Value, root: &Path) -> MethodResult {
-        self.validate(selection)?;
+        let model = self.resolve(selection)?;
         let mut r = selection.clone();
+        r["model"] = model.into();
         if r.get("approvalMode").is_none()
             && let Some(mode) = self.preference(root)?
         {
@@ -217,4 +272,49 @@ impl Default for Resident {
             preferences: Default::default(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn latest_astra_resolves_newest_listed_astra_with_persistent_effort() {
+    assert_eq!(
+        latest_astra(["gpt-6-astra", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-7-sol"]),
+        Some("gpt-6.3-astra")
+    );
+    assert_eq!(
+        latest_astra(["gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.10-astra-mini"]),
+        Some("gpt-6.10-astra")
+    );
+    assert_eq!(latest_astra(["gpt-6.2-sol", "astra", "gpt--astra"]), None);
+
+    // The live listing names persistent per model; only Astra 6.3 offers it.
+    let listing = r#"{"models":[
+        {"slug":"gpt-6-astra","display_name":"GPT-6-Astra","visibility":"list","supported_reasoning_levels":[{"effort":"high"},{"effort":"ultra"}]},
+        {"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","supported_reasoning_levels":[{"effort":"high"},{"effort":"ultra"},{"effort":"persistent"}]},
+        {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
+    let models = crate::providers::models::parse_codex_model_catalog(listing);
+    assert_eq!(models[1]["efforts"], json!(["high", "ultra", "persistent"]));
+    let manager = Resident::default();
+    *manager.catalog.lock() = Some((Instant::now(), json!({ "models": models })));
+    let dir = tempfile::tempdir().unwrap();
+    let selection =
+        json!({"provider":"codex","model":LATEST_ASTRA,"effort":"persistent","cwd":"/repo"});
+    let prepared = manager.prepare(&selection, dir.path()).unwrap();
+    assert_eq!(prepared["model"], "gpt-6.3-astra");
+    assert_eq!(prepared["effort"], "persistent");
+    assert_eq!(
+        manager
+            .validate(&json!({"model":"gpt-6-astra","effort":"persistent"}))
+            .unwrap_err()
+            .message,
+        "codex:gpt-6-astra does not support persistent effort"
+    );
+    *manager.catalog.lock() = Some((
+        Instant::now(),
+        json!({"models":[],"unavailable":"codex is not on PATH"}),
+    ));
+    assert_eq!(
+        manager.validate(&selection).unwrap_err().message,
+        "No Astra model is available to resolve latest-astra: codex is not on PATH"
+    );
 }

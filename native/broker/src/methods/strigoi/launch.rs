@@ -284,6 +284,15 @@ impl Control {
             let resident = json!({"name":"strigoi","incarnation":who["incarnation"]});
             if renewal {
                 let b = &mut n["activeBinding"];
+                // The successor may run a different model or effort than its predecessor
+                // (latest-astra, or a selection changed while active), so the binding records
+                // what this launch actually used.
+                for key in ["model", "effort"] {
+                    remove(b, key);
+                    if let Some(value) = r.get(key) {
+                        b[key] = value.clone()
+                    }
+                }
                 b["sessionId"] = r["id"].clone();
                 b["updatedAt"] = now.into();
                 b["grant"]["subjectSessionId"] = r["id"].clone();

@@ -134,7 +134,7 @@ impl ClaudeProviderAdapter {
         no_subagents(&mut args, orchestrator);
         extend(&mut args, &["--model", required(session, "model")?]);
         if let Some(effort) = session["effort"].as_str() {
-            if effort == "ultra" {
+            if effort == "ultra" || effort == "persistent" {
                 return Err(unsupported_effort(self.id()));
             }
             extend(&mut args, &["--effort", effort]);

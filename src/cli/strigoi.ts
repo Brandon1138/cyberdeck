@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { Command } from "commander";
-import { StrigoiSelectionSchema } from "../domain/strigoi.js";
+import { STRIGOI_LATEST_ASTRA, StrigoiSelectionSchema } from "../domain/strigoi.js";
 import { LegacyRetirementRequestSchema } from "../domain/strigoi-legacy-retirement.js";
 import type { CliProgramContext } from "./program.js";
 export function registerStrigoiCommands(program: Command, context: CliProgramContext): void {
   const root = program.command("strigoi").description("Explicit control of the single resident Strigoi");
   const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
-  root.command("enable").requiredOption("--provider <provider>").requiredOption("--model <id>").requiredOption("--cwd <absolute-path>")
-    .option("--effort <effort>").option("--mutation-id <id>").action(async options => {
+  // The operator's standing choice: always the newest Astra, at its persistent effort.
+  root.command("enable").description("Configure Strigoi; a running Strigoi takes a new model or effort at its next renewal")
+    .option("--provider <provider>", "provider", "codex").option("--model <id>", `model id, or ${STRIGOI_LATEST_ASTRA} for the newest Astra at every launch`, STRIGOI_LATEST_ASTRA)
+    .requiredOption("--cwd <absolute-path>").option("--effort <effort>", "reasoning effort", "persistent").option("--mutation-id <id>").action(async options => {
       const { mutationId, ...input } = options;
       const selection = StrigoiSelectionSchema.parse(input);
       if (!isAbsolute(selection.cwd)) throw new Error("Strigoi cwd must be absolute");

@@ -20,7 +20,7 @@ export function registerCockpitCommands(program: Command, context: CliProgramCon
     .option("--orchestrator <provider>", "explicit orchestrator provider", parseOrchestratorProvider)
     .option("--model <model>", "explicit orchestrator model")
     .addOption(new Option("--effort <effort>", "explicit orchestrator reasoning effort")
-      .choices(["low", "medium", "high", "xhigh", "max", "ultra"]))
+      .choices(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]))
     .addOption(new Option("--scope <scope>").choices(["workspace", "fleet"]).default("fleet"))
     .action(async (options: { orchestrator?: ProviderId; model?: string; effort?: ReasoningEffort; scope: "workspace" | "fleet"; }) => {
       const cwd = process.cwd();

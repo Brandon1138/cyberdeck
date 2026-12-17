@@ -17,7 +17,7 @@ export const ORCHESTRATOR_CATALOG: readonly OrchestratorCatalogEntry[] = [
     provider: "codex",
     label: "Codex",
     models: ["gpt-5.6-sol", "gpt-5.6-terra"],
-    efforts: ["native-default", "low", "medium", "high", "xhigh", "max", "ultra"],
+    efforts: ["native-default", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   },
   {
     provider: "claude",

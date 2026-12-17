@@ -228,7 +228,15 @@ impl Control {
                 return Ok(());
             }
             if s.get("activeBinding").is_some() || s["transition"].get("successor").is_some() {
-                return Err(code("STRIGOI_CONFIGURATION_IN_USE"));
+                // Model and effort are what renewal relaunches with, so changing them leaves the
+                // running incarnation alone and takes effect at the next renewal.
+                if s["selection"]["provider"] != selection["provider"]
+                    || s["selection"]["cwd"] != selection["cwd"]
+                {
+                    return Err(code("STRIGOI_CONFIGURATION_IN_USE"));
+                }
+                s["selection"] = selection;
+                return self.save(s, id).map(drop);
             }
             s["selection"] = selection;
             s["desired"] = "enabled".into();

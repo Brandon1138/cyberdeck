@@ -75,7 +75,15 @@ fn codex_model(s: &str, strict: bool) -> bool {
             .is_some_and(|t| t.is_empty() || t.strip_prefix('-').is_some_and(allowed)))
         && matches!(
             effort,
-            "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "default"
+            "minimal"
+                | "low"
+                | "medium"
+                | "high"
+                | "xhigh"
+                | "max"
+                | "ultra"
+                | "persistent"
+                | "default"
         )
         && (!strict
             || parts
