@@ -44,7 +44,8 @@
         "high",
         "xhigh",
         "max",
-        "ultra"
+        "ultra",
+        "persistent"
       ],
       "modelEfforts": {
         "gpt-5.3-codex-spark": [
@@ -59,6 +60,22 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "gpt-5.6-terra": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "gpt-5.6-sol": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
         ]
       },
       "approvalModes": [
