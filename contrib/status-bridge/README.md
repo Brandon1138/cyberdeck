@@ -26,9 +26,9 @@ to the respective command:
 | Queue | `BRIDGE_DB` (absolute file path in an existing private directory), `BRIDGE_DISPATCH_TOKEN`, `BRIDGE_WORKER_TOKEN`, optional `BRIDGE_PORT` (default 8751) | `node contrib/status-bridge/bridge.mjs queue` |
 | Mac poller | `BRIDGE_URL=http://127.0.0.1:8751`, `BRIDGE_WORKER_TOKEN`, `BRIDGE_BROKER_SOCKET` | `node contrib/status-bridge/bridge.mjs worker` |
 
-Open `http://127.0.0.1:8751/`, enter only the dispatcher token and hit **Request status**.
-Use **Check last request** to fetch the result. A transport retry uses the same request ID
-instead of starting new work. The page retains only the request ID in tab storage; enter the
+Open `http://127.0.0.1:8751/`, enter only the dispatcher token and hit **New status request**.
+Use **Check last request** to fetch the result. If the send fails, **Retry same request**
+reuses the existing ID. It never silently submits new work. The page retains only the request ID in tab storage; enter the
 dispatcher token again on reload. With the Mac poller off, a submitted job remains queued
 until pickup or expiry; a live poller with a missing broker reports **broker unavailable**.
 
@@ -50,8 +50,10 @@ The per-job claim token is distinct from the worker credential and is not return
 browser. At most one poller can claim a job. A lost claim or lost completion does not reassign
 the job. It expires instead, so an expired job says **no result**, not **nothing ran**. This
 prototype keeps requests and their idempotency IDs for up to 24 hours of active maintenance
-(pruning on dispatcher traffic). Queued jobs expire after ten minutes and claims after thirty
-seconds. There is a 512-record capacity; use a private queue for this pilot, not a public API.
+(pruning on dispatcher traffic). A missing request ID can only create work if its embedded
+issuance time is less than ten minutes old. An ID that has been pruned cannot create work
+again. The queue allows one minute of clock lead for clients. Queued jobs expire after ten
+minutes and claims after thirty seconds. There is a 512-record capacity; use a private queue for this pilot, not a public API.
 
 Live operator acceptance: from a phone on a separate network, with the Mac awake but locked,
 request status and verify one result with the broker's timestamp. Then stop the poller and

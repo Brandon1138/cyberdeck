@@ -9,6 +9,8 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { createQueue, workerPoll } from "./bridge.mjs";
 
+const newId = (now = Date.now()) => now + "-" + randomUUID();
+
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), "cd-bridge-"));
   const dispatcherToken = randomBytes(32).toString("hex");
@@ -35,7 +37,7 @@ async function setup(t) {
     headers: { authorization: "Bearer " + credential, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  return { dir, dispatcherToken, workerToken, api, now: (delta) => { now += delta; },
+  return { dir, dispatcherToken, workerToken, api, newId: () => newId(now), now: (delta) => { now += delta; },
     poll: (socketPath, connect) => workerPoll({ queueUrl: url, workerToken, socketPath, connect }),
     restart: async () => { await stop(); await start(); } };
 }
@@ -64,9 +66,9 @@ test("browser queue -> outbound poll -> exact broker RPC -> aggregate result onl
 
   const page = await context.api("/");
   assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
-  assert.match(await page.text(), /Request status/);
+  assert.match(await page.text(), /New status request/);
   assert.match(await (await context.api("/browser.mjs")).text(), /crypto.randomUUID/);
-  const id = randomUUID();
+  const id = newId();
   const enqueued = await Promise.all([context.api("/v1/jobs", { id }), context.api("/v1/jobs", { id })]);
   assert.deepEqual(await enqueued[0].json(), await enqueued[1].json());
   assert.equal((await (await context.api("/v1/jobs/" + id)).json()).state, "queued");
@@ -93,7 +95,7 @@ test("browser queue -> outbound poll -> exact broker RPC -> aggregate result onl
 
 test("roles are separate; no URL, prompt, or arbitrary fields can become work or results", async (t) => {
   const { api, workerToken } = await setup(t);
-  const id = randomUUID();
+  const id = newId();
   assert.equal((await api("/v1/jobs", { id }, workerToken)).status, 401);
   assert.equal((await api("/v1/claim", {})).status, 401);
   assert.equal((await api("/v1/jobs", { id }, "incorrect")).status, 401);
@@ -110,12 +112,12 @@ test("roles are separate; no URL, prompt, or arbitrary fields can become work or
 });
 
 test("pending and abandoned claims expire, never silently rerun", async (t) => {
-  const { api, now, workerToken, restart } = await setup(t);
-  const pending = randomUUID();
+  const { api, now, workerToken, restart, newId } = await setup(t);
+  const pending = newId();
   await api("/v1/jobs", { id: pending });
   now(600_001);
   assert.equal((await (await api("/v1/jobs/" + pending)).json()).state, "expired");
-  const running = randomUUID();
+  const running = newId();
   await api("/v1/jobs", { id: running });
   const { job } = await (await api("/v1/claim", {}, workerToken)).json();
   assert.equal(job.id, running);
@@ -130,7 +132,7 @@ test("pending and abandoned claims expire, never silently rerun", async (t) => {
 
 test("an absent broker is a result, not a fake successful observation", async (t) => {
   const { dir, api, poll } = await setup(t);
-  const id = randomUUID();
+  const id = newId();
   await api("/v1/jobs", { id });
   assert.equal(await poll(join(dir, "absent.sock"))(), true);
   assert.deepEqual((await (await api("/v1/jobs/" + id)).json()).result, { status: "broker-unavailable" });
@@ -138,7 +140,7 @@ test("an absent broker is a result, not a fake successful observation", async (t
 
 test("browser logic uses the same ID after an ambiguous response and stores only that ID", async (t) => {
   const { dir, api, dispatcherToken, poll } = await setup(t);
-  const elements = new Map(["token", "submit", "refresh", "id", "status"].map((id) =>
+  const elements = new Map(["token", "submit", "retry", "refresh", "id", "status"].map((id) =>
     ["#" + id, { addEventListener(_type, handler) { this.click = handler; } }]));
   elements.get("#token").value = dispatcherToken;
   const store = new Map();
@@ -166,11 +168,29 @@ test("browser logic uses the same ID after an ambiguous response and stores only
   const id = elements.get("#id").textContent;
   assert.match(elements.get("#status").textContent, /same request ID/);
   assert.deepEqual([...store.values()], [id]);
-  await submit.click();
+  assert.equal(submit.disabled, true);
+  assert.equal(elements.get("#retry").disabled, false);
+  await elements.get("#retry").click();
   assert.equal(elements.get("#id").textContent, id);
   assert.match(elements.get("#status").textContent, /^Queued/);
+  assert.equal(elements.get("#retry").disabled, true);
   assert.equal(await poll(join(dir, "absent.sock"))(), true);
   assert.equal(await poll(join(dir, "absent.sock"))(), false);
   await elements.get("#refresh").click();
   assert.match(elements.get("#status").textContent, /snapshot was unavailable/);
+});
+
+test("a pruned request cannot be enqueued again but a new ID can", async (t) => {
+  const { api, now, newId, workerToken } = await setup(t);
+  const old = newId();
+  assert.equal((await api("/v1/jobs", { id: old })).status, 200);
+  now(24 * 60 * 60_000 + 1);
+  assert.equal((await api("/v1/jobs/" + old)).status, 404);
+  const stale = await api("/v1/jobs", { id: old });
+  assert.equal(stale.status, 410);
+  assert.deepEqual(await stale.json(), { error: "request-id-expired" });
+  assert.deepEqual(await (await api("/v1/claim", {}, workerToken)).json(), { job: null });
+  const fresh = newId();
+  assert.equal((await api("/v1/jobs", { id: fresh })).status, 200);
+  assert.equal((await (await api("/v1/claim", {}, workerToken)).json()).job.id, fresh);
 });

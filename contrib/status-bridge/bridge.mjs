@@ -9,13 +9,16 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const token = /^[a-f0-9]{64}$/;
-const validId = (value) => typeof value === "string" && value.length === 36 && uuid.test(value);
+// The issuance time is part of the idempotency key and cannot change on retry.
+const validId = (value) => typeof value === "string" && value.length === 50 &&
+  /^\d{13}-/.test(value) && uuid.test(value.slice(14));
 const validToken = (value) => typeof value === "string" && value.length === 64 && token.test(value);
 const digest = (value) => createHash("sha256").update(value).digest();
 const equals = (value, hash) => typeof value === "string" && timingSafeEqual(digest(value), hash);
 const kind = "worker-status";
 const queueMs = 10 * 60_000;
 const claimMs = 30_000;
+const allowedClockLeadMs = 60_000;
 const retentionMs = 24 * 60 * 60_000;
 const maxJobs = 512;
 
@@ -107,6 +110,11 @@ export function createQueue({ dbPath, dispatcherToken, workerToken, clock = Date
         const now = clock();
         prune.run(now - retentionMs);
         expire.run(now);
+        const existing = find.get(id);
+        if (existing) return send(200, project(existing));
+        const issuedAt = Number(id.slice(0, 13));
+        if (issuedAt > now + allowedClockLeadMs) return send(400, { error: "clock-ahead" });
+        if (issuedAt <= now - queueMs) return send(410, { error: "request-id-expired" });
         insert.run(id, now, now + queueMs, maxJobs);
         const row = find.get(id);
         return row ? send(200, project(row)) : send(429, { error: "queue-full" });

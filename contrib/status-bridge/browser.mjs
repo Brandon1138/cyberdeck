@@ -1,18 +1,22 @@
 const input = document.querySelector("#token");
 const submit = document.querySelector("#submit");
+const retry = document.querySelector("#retry");
 const refresh = document.querySelector("#refresh");
 const idOutput = document.querySelector("#id");
 const status = document.querySelector("#status");
-const key = "cyberdeck-status-bridge-last-id";
+const key = "cyberdeck-status-bridge-last-id-v2";
+const retryMs = 10 * 60_000;
 let id = sessionStorage.getItem(key);
 let allowNew = !id;
+let allowRetry = Boolean(id);
+const recent = () => id && Date.now() - Number(id.slice(0, 13)) < retryMs;
 let busy = false;
 
 function renderButtons() {
   idOutput.textContent = id ?? "None";
   refresh.disabled = busy || !id;
-  submit.disabled = busy;
-  submit.textContent = allowNew ? "Request status" : "Resend same request";
+  submit.disabled = busy || !allowNew;
+  retry.disabled = busy || !allowRetry;
 }
 
 async function request(method, path, body) {
@@ -25,12 +29,29 @@ async function request(method, path, body) {
     body: body && JSON.stringify(body),
   });
   if (response.status === 401) throw new Error("The dispatcher token was rejected.");
-  if (response.status === 404) throw new Error("Request not found. If it was just sent, resend the same request.");
+  if (response.status === 404) {
+    allowRetry = Boolean(recent());
+    allowNew = !allowRetry;
+    throw new Error(allowRetry
+      ? "No result yet. Retry the same request."
+      : "This request is no longer available. Start a new one if needed.");
+  }
+  if (response.status === 410) {
+    allowRetry = false;
+    allowNew = true;
+    throw new Error("This request is too old to retry. Start a new one if needed.");
+  }
+  if (response.status === 400 && (await response.json()).error === "clock-ahead") {
+    allowRetry = false;
+    allowNew = true;
+    throw new Error("This device’s clock is ahead of the queue. Check its time, then start a new request.");
+  }
   if (!response.ok) throw new Error("Queue returned HTTP " + response.status + ".");
   return response.json();
 }
 
 function show(job) {
+  allowRetry = false;
   allowNew = ["complete", "expired"].includes(job.state);
   if (job.state === "queued") {
     status.textContent = "Queued. The Mac worker has not picked this up.";
@@ -65,13 +86,13 @@ async function run(action) {
 }
 
 submit.addEventListener("click", () => run(() => {
-  if (allowNew) {
-    id = crypto.randomUUID();
-    sessionStorage.setItem(key, id);
-    allowNew = false;
-    renderButtons();
-  }
+  id = Date.now() + "-" + crypto.randomUUID();
+  sessionStorage.setItem(key, id);
+  allowNew = false;
+  allowRetry = true;
+  renderButtons();
   return request("POST", "/v1/jobs", { id });
 }));
+retry.addEventListener("click", () => run(() => request("POST", "/v1/jobs", { id })));
 refresh.addEventListener("click", () => run(() => request("GET", "/v1/jobs/" + encodeURIComponent(id))));
 renderButtons();
