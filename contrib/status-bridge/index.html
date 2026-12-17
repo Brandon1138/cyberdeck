@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cyberdeck status bridge</title>
+  <script type="module" src="/browser.mjs"></script>
+</head>
+<body>
+  <main>
+    <h1>Cyberdeck status bridge</h1>
+    <p>Request worker counts from the Mac. This does not start or control any worker.</p>
+    <p><label for="token">Dispatcher token</label>
+      <input id="token" type="password" size="24" autocomplete="off" spellcheck="false"></p>
+    <button id="submit" type="button">Request status</button>
+    <button id="refresh" type="button">Check last request</button>
+    <p>Request ID: <output id="id">None</output></p>
+    <p id="status" role="status">No request sent.</p>
+  </main>
+</body>
+</html>
