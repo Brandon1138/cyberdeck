@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { StrigoiIdentity, StrigoiState, StrigoiTransition } from "../domain/strigoi.js";
+import { withLaunchedModel, type StrigoiIdentity, type StrigoiState, type StrigoiTransition } from "../domain/strigoi.js";
 import type { AgentActivityPort } from "./agent-activity-port.js";
 import type { StrigoiContinuity } from "./strigoi-continuity.js";
 import { strigoiLaunchFailureIsPermanent, type StrigoiLifecycle, type StrigoiLifecycleOptions } from "./strigoi-lifecycle.js";
@@ -462,8 +462,8 @@ export class StrigoiSuccession {
       const fresh = this.o.registry.launchOutcome(reservation, transition.successor!.generation);
       if (fresh.kind !== "owned") { if (fresh.kind === "failed") failed = fresh; return { hold: { code: "launch-ownership-unresolved", detail: "Execution changed before activation.", sourceIds: [successor.sessionId] } }; }
       const binding = current.activeBinding!;
-      // Preserve the current effective grant, never defaults or packet authority.
-      return { activeBinding: { ...binding, sessionId: fresh.session.id, updatedAt: this.at(), grant: { ...binding.grant, subjectSessionId: fresh.session.id }, resident: { name: "strigoi", incarnation: successor.incarnation } },
+      // Preserve the current effective grant, never defaults or packet authority; record the model the successor launched with.
+      return { activeBinding: { ...withLaunchedModel(binding, fresh.session), sessionId: fresh.session.id, updatedAt: this.at(), grant: { ...binding.grant, subjectSessionId: fresh.session.id }, resident: { name: "strigoi", incarnation: successor.incarnation } },
         activeGeneration: fresh.session.generation!, incarnation: successor.incarnation, latestPacket: transition.packet,
         transition: this.phase(transition, "committed"), hold: undefined };
     });

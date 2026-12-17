@@ -177,3 +177,40 @@ it("an enable response cannot overwrite a suspension that won after its configur
   await call("strigoi.configure", { ...f.original.selection, mutationId: "repeat-configure" }, f.control);
   expect((await f.bindings.strigoi.read()).desired).toBe("suspended");
 });
+
+import { latestAstraModel, STRIGOI_LATEST_ASTRA } from "../../src/domain/strigoi.js";
+import { WORKER_PROVIDER_CAPABILITIES, type ResolvedWorkerCapability } from "../../src/orchestration/worker-capabilities.js";
+const codexListing = (models: Record<string, string[]>): ResolvedWorkerCapability[] => [{
+  ...WORKER_PROVIDER_CAPABILITIES.find(c => c.provider === "codex")!, models: Object.keys(models),
+  modelEfforts: models as never, source: "provider-query", observedAt: "2026-12-17T00:00:00.000Z",
+}];
+const astras = { "gpt-6-astra": ["low", "high", "ultra"], "gpt-6.3-astra": ["low", "high", "ultra", "persistent"], "gpt-6.2-astra": ["low", "high"], "gpt-6.2-sol": ["low"] };
+it("orders Astra models by numeric version and ignores everything else", () => {
+  expect(latestAstraModel(["gpt-6-astra", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-7-sol"])).toBe("gpt-6.3-astra");
+  expect(latestAstraModel(["gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.10-astra-mini"])).toBe("gpt-6.10-astra");
+  expect(latestAstraModel(["gpt-6.2-sol", "astra"])).toBeUndefined();
+});
+it("resolves latest-astra at every resident launch and accepts its persistent effort", async () => {
+  const f = await setup();
+  const manager = new OrchestratorManager(f.registry, f.bindings, undefined, undefined, async () => codexListing(astras));
+  const selection = { provider: "codex" as const, model: STRIGOI_LATEST_ASTRA, effort: "persistent" as const, cwd: f.root };
+  expect((await manager.prepareResident(selection)).request).toMatchObject({ model: "gpt-6.3-astra", effort: "persistent" });
+  await expect(manager.validateResidentSelection({ ...selection, model: "gpt-6-astra" })).rejects.toThrow("gpt-6-astra does not support persistent effort");
+  const offline = new OrchestratorManager(f.registry, f.bindings, undefined, undefined, async () => []);
+  await expect(offline.validateResidentSelection(selection)).rejects.toThrow(`No Astra model is available to resolve ${STRIGOI_LATEST_ASTRA}`);
+});
+it("lets a running Strigoi take a new model and effort at its next renewal, never a new cwd", async () => {
+  const f = await setup();
+  const manager = new OrchestratorManager(f.registry, f.bindings, undefined, undefined, async () => codexListing(astras));
+  const control = new StrigoiControl({ repository: f.bindings.strigoi, registry: f.registry, admission: f.runtime.admission,
+    lifecycle: f.runtime.lifecycle, continuity: f.runtime.continuity!, succession: f.runtime.succession!,
+    delivery: { ...f.delivery, submit: f.submit, flush: async () => {} }, validateSelection: s => manager.validateResidentSelection(s) });
+  const before = await f.bindings.strigoi.read(), starts = f.spawn.mock.calls.length;
+  await call("strigoi.configure", { provider: "codex", model: STRIGOI_LATEST_ASTRA, effort: "persistent", cwd: f.root, mutationId: "astra" }, control);
+  const after = await f.bindings.strigoi.read();
+  expect(after.selection).toEqual({ provider: "codex", model: STRIGOI_LATEST_ASTRA, effort: "persistent", cwd: f.root });
+  expect(after.activeBinding).toEqual(before.activeBinding);
+  expect(after.desired).toBe(before.desired);
+  expect(f.spawn).toHaveBeenCalledTimes(starts);
+  await expect(call("strigoi.configure", { provider: "codex", model: STRIGOI_LATEST_ASTRA, cwd: "/elsewhere", mutationId: "move" }, control)).rejects.toThrow("STRIGOI_CONFIGURATION_IN_USE");
+});

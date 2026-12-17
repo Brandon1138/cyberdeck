@@ -59,13 +59,16 @@ export const WORKER_PROVIDER_CAPABILITIES: readonly WorkerProviderCapability[] =
     provider: "codex",
     execution: PROVIDER_EXECUTION_SUPPORT.codex,
     models: ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.3-codex-spark"],
-    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    // Read from `codex debug models` on 2026-08-20. Only the models whose range is narrower than
-    // the provider's own are pinned: sol and terra printed all six rungs, so pinning them would
-    // turn a snapshot into a ceiling the day the provider adds one.
+    // `persistent` exists only where the live listing names it per model (gpt-6.3-astra onward).
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    // Read from `codex debug models` on 2026-08-20; a live listing replaces these pins outright.
+    // Every model here is pinned because none of them listed `persistent`, which the provider-wide
+    // range above now includes.
     modelEfforts: {
       "gpt-5.3-codex-spark": ["low", "medium", "high", "xhigh"],
       "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
+      "gpt-5.6-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "gpt-5.6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
     },
     approvalModes: ["prompt", "auto"],
     modelIdRule:

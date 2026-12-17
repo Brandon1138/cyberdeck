@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -47,18 +47,30 @@ afterEach(() => {
 });
 
 describe("detached broker implementation", () => {
-  it.each([undefined, "ts"])("preserves the node invocation for %s", async (impl) => {
-    vi.stubEnv("CYBERDECK_BROKER_IMPL", impl);
+  it("preserves the node invocation when TypeScript is asked for, even beside a Rust binary", async () => {
+    vi.stubEnv("CYBERDECK_BROKER_IMPL", "ts");
     fixture.executables.add(nodeEntry).add(packaged);
     await expect(startDetachedBroker(false)).rejects.toThrow("stop at spawn");
     expect(fixture.spawn).toHaveBeenCalledWith(process.execPath, ["--optimize-for-size", nodeEntry], detached);
+    expect(readFileSync(join(fixture.state, "broker.log"), "utf8")).toBe("");
   });
 
-  it.each([packaged, release])("selects %s without a node entry", async (binary) => {
-    vi.stubEnv("CYBERDECK_BROKER_IMPL", "rust");
+  it.each([
+    [undefined, packaged], [undefined, release], ["rust", packaged], ["rust", release],
+  ])("with %s selects %s without a node entry", async (impl, binary) => {
+    vi.stubEnv("CYBERDECK_BROKER_IMPL", impl);
     fixture.executables.add(binary).add(release);
     await expect(startDetachedBroker(false)).rejects.toThrow("stop at spawn");
     expect(fixture.spawn).toHaveBeenCalledWith(binary, [], detached);
+  });
+
+  it("falls back to node by default when no Rust binary exists, and says so in the log", async () => {
+    vi.stubEnv("CYBERDECK_BROKER_IMPL", undefined);
+    fixture.executables.add(nodeEntry);
+    await expect(startDetachedBroker(false)).rejects.toThrow("stop at spawn");
+    expect(fixture.spawn).toHaveBeenCalledWith(process.execPath, ["--optimize-for-size", nodeEntry], detached);
+    expect(readFileSync(join(fixture.state, "broker.log"), "utf8"))
+      .toContain(`Rust broker executable not found (checked ${packaged} and ${release}); starting the TypeScript broker.`);
   });
 
   it("reports both missing Rust paths and never substitutes node", async () => {

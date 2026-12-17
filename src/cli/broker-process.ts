@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appStateDirectory, brokerSocketPath } from "../broker/app-paths.js";
@@ -83,35 +83,49 @@ export async function waitForBrokerStop(timeoutMs = 5_000): Promise<void> {
   throw new Error("Broker did not stop before the restart timeout");
 }
 
-function brokerCommand(root: string): { executable: string; args: string[] } {
-  if (process.env.CYBERDECK_BROKER_IMPL === "rust") {
-    const candidates = [
-      resolve(root, "dist", "native", "bin", `${process.platform}-${process.arch}`, "cyberdeck-broker"),
-      resolve(root, "native", "target", "release", "cyberdeck-broker"),
-    ];
+type BrokerCommand = { executable: string; args: string[]; implementation: "rust" | "ts"; notice?: string };
+
+/**
+ * Rust is the default broker. `CYBERDECK_BROKER_IMPL=rust` makes a missing binary an error,
+ * `CYBERDECK_BROKER_IMPL=ts` asks for the TypeScript broker, and otherwise a checkout or package
+ * without the binary (the npm package ships none) runs TypeScript and says why.
+ */
+function brokerCommand(root: string): BrokerCommand {
+  const requested = process.env.CYBERDECK_BROKER_IMPL;
+  const candidates = [
+    resolve(root, "dist", "native", "bin", `${process.platform}-${process.arch}`, "cyberdeck-broker"),
+    resolve(root, "native", "target", "release", "cyberdeck-broker"),
+  ];
+  if (requested !== "ts") {
     for (const executable of candidates) {
       try {
         accessSync(executable, constants.X_OK);
-        if (statSync(executable).isFile()) return { executable, args: [] };
+        if (statSync(executable).isFile()) return { executable, args: [], implementation: "rust" };
       } catch {
         // A development checkout may only have the workspace release binary.
       }
     }
-    throw new Error(`Rust broker executable is missing or not executable. Checked ${candidates.join(" and ")}. Run \`node scripts/build-native-core.mjs\` first.`);
+    if (requested === "rust") {
+      throw new Error(`Rust broker executable is missing or not executable. Checked ${candidates.join(" and ")}. Run \`pnpm build:native\` first.`);
+    }
   }
   const brokerEntry = resolve(root, "dist", "src", "broker", "main.js");
   if (!existsSync(brokerEntry)) {
     throw new Error("Built broker is missing; run `pnpm build` first");
   }
   // Keep transient replay allocations from growing the broker heap aggressively.
-  return { executable: process.execPath, args: ["--optimize-for-size", brokerEntry] };
+  const command: BrokerCommand = { executable: process.execPath, args: ["--optimize-for-size", brokerEntry], implementation: "ts" };
+  if (requested !== "ts") {
+    command.notice = `Rust broker executable not found (checked ${candidates.join(" and ")}); starting the TypeScript broker. Run \`pnpm build:native\` to use Rust.`;
+  }
+  return command;
 }
 
 export async function startDetachedBroker(announce = true): Promise<void> {
   return startBroker(announce);
 }
 
-async function startBroker(announce: boolean, prepared?: ReturnType<typeof brokerCommand>): Promise<void> {
+async function startBroker(announce: boolean, prepared?: BrokerCommand): Promise<void> {
   if (existsSync(brokerSocketPath)) {
     try {
       await withClient((client) => client.request("broker.status", {}));
@@ -133,6 +147,10 @@ async function startBroker(announce: boolean, prepared?: ReturnType<typeof broke
   try {
     fchmodSync(logDescriptor, 0o600);
     logStart = fstatSync(logDescriptor).size;
+    if (command.notice !== undefined) {
+      writeSync(logDescriptor, `${new Date().toISOString()} ${command.notice}\n`);
+      if (announce) process.stderr.write(`${command.notice}\n`);
+    }
     const child = spawn(command.executable, command.args, {
       cwd: projectRoot(),
       detached: true,
@@ -155,7 +173,7 @@ async function startBroker(announce: boolean, prepared?: ReturnType<typeof broke
     const message = error instanceof Error ? error.message : String(error);
     throw new Error([exitDescription ? `${message} (${exitDescription})` : message, reported].filter(Boolean).join("\n"));
   }
-  if (announce) process.stdout.write(`Cyberdeck broker is running at ${brokerSocketPath}\n`);
+  if (announce) process.stdout.write(`Cyberdeck broker (${command.implementation}) is running at ${brokerSocketPath}\n`);
 }
 
 /** What one starting broker wrote to the shared log, bounded so a loop cannot flood the terminal. */
@@ -178,14 +196,15 @@ export function isBrokerUnavailable(error: unknown): boolean {
 }
 
 export async function restartDetachedBroker(): Promise<void> {
-  // A missing opt-in binary must leave a healthy broker and its sessions alone.
-  const prepared = process.env.CYBERDECK_BROKER_IMPL === "rust" ? brokerCommand(projectRoot()) : undefined;
+  // Choose before shutdown: a missing required binary must leave a healthy broker and its sessions alone.
+  const prepared = brokerCommand(projectRoot());
   try {
     await withClient((client) => client.request("broker.shutdown", {}));
     await waitForBrokerStop();
   } catch (error) {
     if (!isBrokerUnavailable(error)) throw error;
   }
+  if (prepared.notice !== undefined) process.stderr.write(`${prepared.notice}\n`);
   await startBroker(false, prepared);
-  process.stdout.write(`Cyberdeck broker restarted at ${brokerSocketPath}\n`);
+  process.stdout.write(`Cyberdeck broker (${prepared.implementation}) restarted at ${brokerSocketPath}\n`);
 }

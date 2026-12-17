@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { OrchestratorBindingSchema, STRIGOI_KEY, type OrchestratorBinding } from "./orchestrator.js";
-import { ReasoningEffortSchema } from "./session.js";
+import { ReasoningEffortSchema, type ReasoningEffort } from "./session.js";
 import { LegacyRetirementReceiptSchema } from "./strigoi-legacy-retirement.js";
 
 export { STRIGOI_KEY } from "./orchestrator.js";
@@ -17,6 +17,47 @@ export function isStrigoiBinding(binding: OrchestratorBinding): boolean {
 }
 
 export const StrigoiIdentitySchema = z.object({ sessionId: z.uuid(), incarnation: z.number().int().positive(), generation: z.number().int().positive() });
+/**
+ * A binding carrying the model and effort a launch actually used. A successor may differ from its
+ * predecessor (latest-astra, or a selection changed while active), so renewal re-records both.
+ */
+export function withLaunchedModel<T extends { model?: string | undefined; effort?: ReasoningEffort | undefined }>(
+  binding: T, session: { model?: string | undefined; effort?: ReasoningEffort | undefined },
+): T {
+  const { model: _model, effort: _effort, ...kept } = binding;
+  void _model; void _effort;
+  return { ...kept, ...session.model === undefined ? {} : { model: session.model },
+    ...session.effort === undefined ? {} : { effort: session.effort } } as T;
+}
+
+/**
+ * A Strigoi model that is not a provider id: every launch, renewal included, resolves it to the
+ * newest `gpt-<version>-astra` the live Codex listing offers. The stored selection keeps the alias,
+ * so a newer Astra is picked up at the next renewal without reconfiguring.
+ */
+export const STRIGOI_LATEST_ASTRA = "latest-astra";
+const ASTRA_MODEL = /^gpt-(\d+(?:\.\d+)*)-astra$/u;
+
+/** The newest Astra among `models`, by numeric version; undefined when none is listed. */
+export function latestAstraModel(models: readonly string[]): string | undefined {
+  let best: { id: string; version: number[] } | undefined;
+  for (const id of models) {
+    const match = ASTRA_MODEL.exec(id);
+    if (!match) continue;
+    const version = match[1]!.split(".").map(Number);
+    if (best === undefined || compareVersions(version, best.version) > 0) best = { id, version };
+  }
+  return best?.id;
+}
+
+function compareVersions(left: readonly number[], right: readonly number[]): number {
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
 export const StrigoiSelectionSchema = z.object({ provider: z.literal("codex"), model: z.string().min(1), effort: ReasoningEffortSchema.optional(), cwd: z.string().min(1) });
 export const StrigoiDesiredSchema = z.enum(["enabled", "suspended", "disabled"]);
 export const StrigoiPhaseSchema = z.enum(["requested", "checkpointing", "sealed", "retiring", "launching", "committed", "adopting", "reconciling", "complete", "aborted"]);

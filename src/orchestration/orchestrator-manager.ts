@@ -27,7 +27,7 @@ import {
 import type { CyberdeckCapability } from "../domain/capability.js";
 import type { ProviderId, SessionRecord } from "../domain/session.js";
 import { orchestratorLaunchBinding, prepareOrchestratorLaunch } from "./orchestrator-launch-policy.js";
-import type { StrigoiSelection } from "../domain/strigoi.js";
+import { latestAstraModel, STRIGOI_LATEST_ASTRA, type StrigoiSelection } from "../domain/strigoi.js";
 import type {
   OrchestratorBindingRepository,
   ProviderPermissionPreferenceReader,
@@ -258,12 +258,31 @@ export class OrchestratorManager {
 
   /** Internal resident preparation; uses the same live selection and permission policy as a regular Orc. */
   async validateResidentSelection(selection: StrigoiSelection): Promise<void> {
-    validateCreateSelection({ ...selection, scope: "fleet" }, orchestratorCatalog(await this.capabilities()));
+    await this.resolveResidentSelection(selection);
   }
 
   async prepareResident(selection: StrigoiSelection) {
-    await this.validateResidentSelection(selection);
-    return prepareOrchestratorLaunch(selection, { kind: "fleet" }, this.providerPermissions, undefined, "Strigoi");
+    const resolved = await this.resolveResidentSelection(selection);
+    return prepareOrchestratorLaunch(resolved, { kind: "fleet" }, this.providerPermissions, undefined, "Strigoi");
+  }
+
+  /** The concrete selection a resident launch uses: `latest-astra` becomes today's newest Astra. */
+  private async resolveResidentSelection(selection: StrigoiSelection): Promise<StrigoiSelection> {
+    const catalog = orchestratorCatalog(await this.capabilities());
+    let resolved = selection;
+    if (selection.model === STRIGOI_LATEST_ASTRA) {
+      const codex = catalog.find((entry) => entry.provider === "codex");
+      const model = latestAstraModel(codex?.models ?? []);
+      if (model === undefined) {
+        throw Object.assign(
+          new Error(`No Astra model is available to resolve ${STRIGOI_LATEST_ASTRA}${codex?.fallbackReason ? `: ${codex.fallbackReason}` : ""}`),
+          { code: "ORCHESTRATOR_SELECTION_UNSUPPORTED" },
+        );
+      }
+      resolved = { ...selection, model };
+    }
+    validateCreateSelection({ ...resolved, scope: "fleet" }, catalog);
+    return resolved;
   }
 
   async observeResident(binding: OrchestratorBinding, session: SessionRecord): Promise<void> {

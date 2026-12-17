@@ -14,7 +14,7 @@ describe("worker provider capabilities", () => {
       expect.objectContaining({
         provider: "codex",
         models: ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.3-codex-spark"],
-        efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+        efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
         approvalModes: ["prompt", "auto"],
       }),
       expect.objectContaining({
@@ -193,12 +193,25 @@ describe("worker provider capabilities", () => {
     const antigravity = workerProviderCapability("antigravity")!;
     const cursor = workerProviderCapability("cursor")!;
 
-    expect(capabilityModelEfforts(codex, "gpt-5.6-sol")).toEqual(codex.efforts);
+    // The stored snapshot pins sol below the provider-wide range: it never listed `persistent`.
+    expect(capabilityModelEfforts(codex, "gpt-5.6-sol")).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
     // Spark's slug names no effort; the catalog's own range for it answers instead.
     expect(capabilityModelEfforts(codex, "gpt-5.3-codex-spark"))
       .toEqual(["low", "medium", "high", "xhigh"]);
     expect(capabilityModelEfforts(antigravity, "gemini-3.6-flash-high")).toEqual(["high"]);
     expect(capabilityModelEfforts(cursor, "claude-opus-5-high")).toEqual([]);
+  });
+
+  it("launches persistent only on a model whose live listing names it", () => {
+    const { modelEfforts: _snapshot, ...contract } = workerProviderCapability("codex")!;
+    void _snapshot;
+    const live = [{ ...contract, models: ["gpt-6.3-astra", "gpt-6-astra"],
+      modelEfforts: { "gpt-6.3-astra": ["high", "ultra", "persistent"], "gpt-6-astra": ["high", "ultra"] } }] as const;
+    expect(validateWorkerSelection({ provider: "codex", model: "gpt-6.3-astra", effort: "persistent" }, live)).toEqual({ ok: true });
+    expect(validateWorkerSelection({ provider: "codex", model: "gpt-6-astra", effort: "persistent" }, live))
+      .toMatchObject({ ok: false, code: "MODEL_EFFORT_MISMATCH" });
+    expect(validateWorkerSelection({ provider: "codex", model: "gpt-5.6-sol", effort: "persistent" }))
+      .toMatchObject({ ok: false, code: "MODEL_EFFORT_MISMATCH" });
   });
 
   it("serves the stored catalog as a stand-in that says why it is one", () => {
