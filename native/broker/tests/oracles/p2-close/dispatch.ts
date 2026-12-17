@@ -25,6 +25,14 @@ try {
   const expected = JSON.parse(await readFile(join(fixtures, "golden", name + ".json"), "utf8"));
   await withSeed(spec.seed, async box => {
     const normalize = new Normalizer(box.home, spec, box.seedTimes);
+    if (process.platform === "linux") {
+      // The goldens were recorded on macOS. Artifact descriptors store absolute
+      // paths under the platform state root (XDG on Linux), which is the only
+      // platform difference in their bytes. Compare under the recorded root.
+      const disk = normalize.disk.bind(normalize);
+      normalize.disk = (text: string) =>
+        disk(text).replaceAll("<home>/.local/state/cyberdeck/", "<home>/Library/Application Support/Cyberdeck/");
+    }
     console.log(JSON.stringify({ state: box.state, socket: box.socket }));
     let id = 0;
     const client = {
