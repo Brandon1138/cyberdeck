@@ -103,3 +103,50 @@ roles cannot cross paths. Then do one actual user-approved job and observe its
 session and real result. No more demo reviews are necessary. To turn the
 connection off, stop the poller and remove routing or rotate secrets; keep the
 receipt databases until any accepted work is reconciled.
+
+## Free hosting mode: dedicated private GitHub Issues queue
+
+Use this in place of the HTTP queue while experimenting. No Fly deployment,
+GitHub Actions, self-hosted runner, webhook or incoming Mac connection is
+required. 501 uses its existing authenticated GitHub integration to create an
+issue only after the owner approves that task. The Mac uses an expiring
+fine-grained token scoped to **one** private personal queue repo (Issues
+read/write; no Contents or Administration grant). Store it locally in Keychain
+or your normal secret manager. Never paste the token into chat. It is not the
+API key for Codex.
+
+1. Create a separate empty **private** repository, enable Issues, and leave
+   collaborators/workflows disabled. Grant the installed GitHub connector
+   access to that repo. Before arming the poller, verify the connector can
+   read private metadata and create/read issue records. Identify the exact
+   GitHub **numeric user ID** that authors an issue from that connection
+   (it might not be the same as the owner). Use a benign setup issue which
+   does not use a launch title or envelope for this check.
+2. Keep the existing dedicated 501 workspace actor active. In addition to
+   the Mac-side workspace/state/actor/broker variables in this README, set
+   `OPERATOR_GITHUB_REPO` (owner/name), `OPERATOR_GITHUB_REPO_ID`,
+   `OPERATOR_GITHUB_DISPATCHER_ID`, and `OPERATOR_GITHUB_TOKEN` locally.
+   Do not set HTTP queue credentials in GitHub mode. Run one
+   `node github-queue.mjs` process. Stop it to pause new pickups.
+3. For each task after owner approval, create an issue titled
+   `501 workspace job <uuid>`, where the body is raw JSON with exactly
+   `kind: "cyberdeck-job-v1"`, `id: "<same uuid>"`, `brief: "<approved brief>"`,
+   and `expiresAt: "<ISO UTC date-time>"`. The time must not exceed one hour
+   from GitHub issue creation. Do not edit the issue after submission; the
+   Mac saves the accepted brief locally and does not reread it into the
+   running job. Look up the same ID before considering a replacement.
+4. The Mac polls about every 15 seconds while idle, faster while following
+   one active session. It posts an escaped result comment with that session
+   ID and closes resolved issues. Uncertain execution leaves the issue open
+   and pauses later jobs. Use Fleet to inspect the same attempt, not a second
+   issue. The poller checks the numeric repo ID and private visibility at
+   start, at pickup and before writeback. Do not add teammates or change
+   visibility while it is in use. Use only a public/sanitized workspace for
+   this experiment and never put secrets or private transcript material in
+   issues or task output; GitHub stores them and can send notifications.
+
+`node --test operator.test.mjs github-queue.test.mjs` exercises both transports,
+repo visibility, dispatcher identity, replayed writeback, and pause on unknown
+state. It is offline fixture coverage; actual GitHub access plus Mac/provider
+operation is still an owner-enabled step. Keep the two SQLite files unless
+all previously accepted jobs are reconciled. One Mac poller only.
