@@ -31,6 +31,7 @@ import type {
   WorkerTurnLedger,
   NativeSourceStatus,
 } from "../orchestration/session/worker-turn-ports.js";
+import { AntigravityConversationBindingStore } from "./antigravity-conversation-bindings.js";
 import { ClaudeConversationBindingStore } from "./claude-conversation-bindings.js";
 import { CodexConversationBindingStore } from "./codex-conversation-bindings.js";
 import { CodexConversationDiscovery } from "./codex-conversation-discovery.js";
@@ -158,6 +159,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   private readonly claimedClaudePaths = new Map<string, string>();
   private readonly claudeStatuses = new Map<string, ClaudeTranscriptStatus>();
   private readonly codexStatuses = new Map<string, { status: NativeSourceStatus; reason?: string }>();
+  private readonly antigravityConversations: AntigravityConversationBindingStore;
   private readonly claudeConversations: ClaudeConversationBindingStore;
   private readonly codexConversations: CodexConversationBindingStore;
   private readonly codexDiscovery: CodexConversationDiscovery;
@@ -170,8 +172,8 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     const threadsDirectory = join(stateDirectory, "threads");
     this.path = join(threadsDirectory, "semantic-transcript.jsonl");
     this.legacyPath = join(threadsDirectory, "transcript.jsonl");
-    this.claudeConversations = options.claudeConversations
-      ?? new ClaudeConversationBindingStore(stateDirectory);
+    this.antigravityConversations = new AntigravityConversationBindingStore(stateDirectory);
+    this.claudeConversations = options.claudeConversations ?? new ClaudeConversationBindingStore(stateDirectory);
     this.codexConversations = options.codexConversations ?? new CodexConversationBindingStore(stateDirectory);
     this.codexDiscovery = new CodexConversationDiscovery(this.codexConversations);
   }
@@ -392,7 +394,9 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     if (parse === undefined) return [];
     const path = input.provider === "claude"
       ? await this.resolveClaudeTranscript(input)
-      : await this.findCodexTranscript(input);
+      : input.provider === "antigravity"
+        ? await this.antigravityConversations.resolveTranscriptPath(input.sessionId, input.cwd)
+        : await this.findCodexTranscript(input);
     if (path === undefined) return [];
     const projection = await this.nativeProjection(input, path, "preview");
     return projection.cleared ? [] : [...projection.messages];
@@ -419,7 +423,9 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     if (parse === undefined) return undefined;
     const path = input.provider === "claude"
       ? await this.resolveClaudeTranscript(input)
-      : await this.findCodexTranscript(input);
+      : input.provider === "antigravity"
+        ? await this.antigravityConversations.resolveTranscriptPath(input.sessionId, input.cwd)
+        : await this.findCodexTranscript(input);
     if (path === undefined) return undefined;
 
     const cached = this.observedModelCursors.get(input.sessionId);
@@ -792,6 +798,7 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   async dropClaudeBinding(sessionId: string): Promise<void> {
     await this.options.continuity?.beforeDelete(sessionId);
     await this.claudeConversations.remove(sessionId);
+    await this.antigravityConversations.remove(sessionId);
     this.claudeStatuses.delete(sessionId);
     for (const [path, owner] of this.claimedClaudePaths) {
       if (owner === sessionId) this.claimedClaudePaths.delete(path);

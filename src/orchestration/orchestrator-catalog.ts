@@ -38,22 +38,35 @@ export const ORCHESTRATOR_CATALOG: readonly OrchestratorCatalogEntry[] = [
     ],
     efforts: ["native-default"],
   },
+  {
+    provider: "antigravity",
+    label: "Antigravity",
+    models: [
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-4-carbon-high",
+      "gemini-4-hydrogen-high",
+    ],
+    efforts: ["native-default", "low", "medium", "high", "xhigh", "max"],
+  },
 ];
 
 /**
- * Codex and Cursor models come from discovery. Claude stays on its stored aliases.
+ * Codex, Cursor, and Antigravity models come from discovery. Claude stays on its stored aliases.
  *
  * A live Cursor listing replaces the four stored slugs and keeps `native-default` as the only
  * effort: Cursor encodes effort in the slug, and copying a per-model effort range would offer a
- * flag the adapter refuses. A Cursor entry that is not a provider query keeps those four slugs
- * and carries the reason. It does not adopt the worker snapshot's longer model list. An omitted
- * Cursor entry leaves the stored slugs alone, with no failure banner, because nobody was asked.
+ * flag the adapter refuses. Antigravity adopts its live `agy models` listing with per-model effort
+ * narrowing (so an effort-suffixed slug like `gemini-4-neon-high` offers `native-default` and
+ * `high` rather than contradictory flags). An omitted Cursor or Antigravity entry leaves its
+ * stored slugs alone, with no failure banner, because nobody was asked.
  */
 export function orchestratorCatalog(
   capabilities: readonly ResolvedWorkerCapability[] = [],
 ): readonly OrchestratorCatalogEntry[] {
   const codex = capabilities.find((entry) => entry.provider === "codex");
   const cursor = capabilities.find((entry) => entry.provider === "cursor");
+  const antigravity = capabilities.find((entry) => entry.provider === "antigravity");
   return ORCHESTRATOR_CATALOG.map((entry) => {
     if (entry.provider === "codex") {
       if (codex?.source !== "provider-query") {
@@ -67,15 +80,34 @@ export function orchestratorCatalog(
           [model, capabilityModelEfforts(codex, model)])),
       };
     }
-    if (entry.provider !== "cursor" || cursor === undefined) return entry;
-    if (cursor.source !== "provider-query") {
-      return { ...entry, fallbackReason: cursor.fallbackReason ?? "Cursor model discovery is unavailable" };
+    if (entry.provider === "cursor") {
+      if (cursor === undefined) return entry;
+      if (cursor.source !== "provider-query") {
+        return { ...entry, fallbackReason: cursor.fallbackReason ?? "Cursor model discovery is unavailable" };
+      }
+      return {
+        ...entry,
+        models: cursor.models,
+        modelLabels: cursor.modelLabels ?? {},
+      };
     }
-    return {
-      ...entry,
-      models: cursor.models,
-      modelLabels: cursor.modelLabels ?? {},
-    };
+    if (entry.provider === "antigravity") {
+      if (antigravity === undefined) return entry;
+      if (antigravity.source !== "provider-query") {
+        return {
+          ...entry,
+          fallbackReason: antigravity.fallbackReason ?? "Antigravity model discovery is unavailable",
+        };
+      }
+      return {
+        ...entry,
+        models: antigravity.models,
+        modelLabels: antigravity.modelLabels ?? {},
+        modelEfforts: Object.fromEntries(antigravity.models.map((model) =>
+          [model, capabilityModelEfforts(antigravity, model)])),
+      };
+    }
+    return entry;
   });
 }
 

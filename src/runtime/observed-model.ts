@@ -55,18 +55,46 @@ export function parseCodexModelLine(line: string): ObservedModel | undefined {
 }
 
 /**
+ * An Antigravity `PLANNER_RESPONSE` frame names the model that produced it (e.g.
+ * `gemini-4-neon-high`). When the provider does not emit a separate `effort` field, an effort
+ * suffix on the model slug supplies the observed effort without guessing from launch values.
+ */
+export function parseAntigravityModelLine(line: string): ObservedModel | undefined {
+  const frame = parseFrame(line);
+  if (frame === undefined || frame.type !== "PLANNER_RESPONSE" || frame.source !== "MODEL") {
+    return undefined;
+  }
+  const model = frame.model;
+  if (typeof model !== "string" || model.trim() === "") return undefined;
+  const trimmed = model.trim();
+  const explicit = effortOf(frame.effort);
+  const effort = "effort" in explicit ? explicit : effortFromSlug(trimmed);
+  return {
+    model: trimmed,
+    ...effort,
+    ...(typeof frame.created_at === "string" ? { observedAt: frame.created_at } : {}),
+  };
+}
+
+/**
  * How to read a running model out of a provider's own transcript, or nothing when it keeps none.
  *
- * Cursor and Antigravity write no native transcript, so there is no frame that could say what they
- * switched to. They are absent here on purpose: the callers render the launch value marked as a
- * launch value rather than assert it is still current.
+ * Cursor writes no native transcript, so there is no frame that could say what it switched to. It
+ * is absent here on purpose: callers render the launch value marked as a launch value rather than
+ * assert it is still current.
  */
 export function observedModelParser(
   provider: string,
 ): ((line: string) => ObservedModel | undefined) | undefined {
   if (provider === "claude") return parseClaudeModelLine;
   if (provider === "codex") return parseCodexModelLine;
+  if (provider === "antigravity") return parseAntigravityModelLine;
   return undefined;
+}
+
+function effortFromSlug(model: string): { effort: ReasoningEffort } | Record<string, never> {
+  const separator = model.lastIndexOf("-");
+  return separator === -1 ? {} : effortOf(model.slice(separator + 1));
 }
 
 function effortOf(value: unknown): { effort: ReasoningEffort } | Record<string, never> {

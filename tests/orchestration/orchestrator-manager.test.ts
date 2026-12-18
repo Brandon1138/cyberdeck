@@ -956,7 +956,7 @@ describe("OrchestratorManager", () => {
   });
 
   it.each([
-    ["antigravity", "its adapter has no supported MCP surface"],
+    ["unknown-provider", "its adapter has no supported MCP surface"],
   ])("refuses %s when it cannot receive the Cyberdeck MCP server", async (provider, reason) => {
     const start = vi.fn();
     const manager = new OrchestratorManager(
@@ -965,7 +965,7 @@ describe("OrchestratorManager", () => {
     );
 
     await expect(manager.ensure({
-      provider: provider as "antigravity",
+      provider,
       cwd: "/repo/one",
       scope: "workspace",
     })).rejects.toMatchObject({
@@ -976,9 +976,9 @@ describe("OrchestratorManager", () => {
   });
 
   it.each([
-    ["antigravity"],
+    ["unknown-provider"],
   ])("refuses a durable %s binding before resuming it", async (provider) => {
-    const inert: OrchestratorBinding = { ...binding, provider: provider as "antigravity" };
+    const inert: OrchestratorBinding = { ...binding, provider };
     const get = vi.fn(() => record);
     const resume = vi.fn(async () => record);
     const start = vi.fn();
@@ -1002,7 +1002,7 @@ describe("OrchestratorManager", () => {
     const resume = vi.fn(async () => record);
     const manager = new OrchestratorManager(
       { get, resume } as never,
-      { get: vi.fn(async () => ({ ...binding, provider: "antigravity" as const })) } as never,
+      { get: vi.fn(async () => ({ ...binding, provider: "unknown-provider" })) } as never,
     );
 
     await expect(manager.get("/repo/one", "workspace")).rejects.toMatchObject({

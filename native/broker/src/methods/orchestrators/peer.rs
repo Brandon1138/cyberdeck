@@ -36,6 +36,13 @@ fn validate_selection(p: &Value) -> Result<(), RpcError> {
                 | "claude-opus-5-thinking-high"
                 | "kimi-k3-max"
         ),
+        "antigravity" => matches!(
+            model,
+            "gemini-4-neon-high"
+                | "gemini-4-neon-xhigh"
+                | "gemini-4-carbon-high"
+                | "gemini-4-hydrogen-high"
+        ),
         _ => false,
     };
     let code = "ORCHESTRATOR_SELECTION_UNSUPPORTED";
@@ -45,7 +52,17 @@ fn validate_selection(p: &Value) -> Result<(), RpcError> {
             format!("Unsupported orchestrator selection: {provider}:{model}"),
         ));
     }
-    if (provider == "claude" && effort == "ultra") || (provider == "cursor" && !effort.is_empty()) {
+    let agy_bad_effort = provider == "antigravity"
+        && !effort.is_empty()
+        && (!matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+            || ["low", "medium", "high", "xhigh", "max"]
+                .iter()
+                .find(|s| model.ends_with(&format!("-{s}")))
+                .is_some_and(|s| *s != effort));
+    if (provider == "claude" && matches!(effort, "ultra" | "persistent"))
+        || (provider == "cursor" && !effort.is_empty())
+        || agy_bad_effort
+    {
         return Err(RpcError::new(
             code,
             format!("{provider}:{model} does not support {effort} effort"),
@@ -339,7 +356,7 @@ impl<R: Runtime> Orchestrators<R> {
         if p["scope"] == "workspace" {
             scope["cwd"] = p["cwd"].clone();
         }
-        let sandbox = if p["provider"] == "cursor" {
+        let sandbox = if matches!(text(&p["provider"]), "cursor" | "antigravity") {
             "read-only"
         } else {
             "workspace-write"
@@ -375,7 +392,7 @@ impl<R: Runtime> Orchestrators<R> {
                     session,
                     text(&p["brief"]),
                     id,
-                    matches!(text(&p["provider"]), "claude" | "codex"),
+                    matches!(text(&p["provider"]), "claude" | "codex" | "antigravity"),
                 )?;
                 *prepared = true;
             }

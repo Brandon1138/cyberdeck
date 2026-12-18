@@ -40,6 +40,8 @@ fn placeholder(body: &str) -> bool {
     ) || s.starts_with("try \"")
         || s.starts_with("try “")
         || s.starts_with("plan mode:")
+        || s.starts_with("auto mode:")
+        || s.starts_with("accept edits mode:")
         || s.split_once(' ').is_some_and(|(verb, object)| {
             matches!(verb, "ask" | "message" | "tell")
                 && ["codex", "claude", "cursor", "gemini"]

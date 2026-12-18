@@ -113,7 +113,8 @@ const MCP_APPROVAL_AUTOMATIC: Record<ProviderId, boolean> = {
   // The session-scoped `cli-config.json` allows exactly `Mcp(plugin-cyberdeck-cyberdeck:*)`, so MCP
   // approval is granted at launch rather than by the approval mode.
   cursor: true,
-  // No MCP surface exists to approve.
+  // The session-scoped `--settings` file allows exactly `mcp(cyberdeck/*)`, so MCP approval is
+  // granted at launch without widening shell or file permissions.
   antigravity: true,
 };
 

@@ -139,7 +139,7 @@ export const WORKER_PROVIDER_CAPABILITIES: readonly WorkerProviderCapability[] =
     provider: "antigravity",
     execution: PROVIDER_EXECUTION_SUPPORT.antigravity,
     models: ["gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high"],
-    efforts: ["low", "medium", "high"],
+    efforts: ["low", "medium", "high", "xhigh", "max"],
     approvalModes: ["prompt"],
     modelIdRule: "Use the exact effort-suffixed provider ID and pass the matching effort value.",
     notes: [

@@ -179,7 +179,10 @@ impl SessionCore {
             Effect::Transcript(event) => self.append(&event).map(drop).map_err(store_err),
             Effect::Retire(observation) => self.retire(&observation),
             Effect::SweepRetention => unreachable!("async retention"),
-            Effect::DropClaudeBinding(id) => self.drop_artifact(&id, "claude-conversations"),
+            Effect::DropClaudeBinding(id) => {
+                self.drop_artifact(&id, "claude-conversations")?;
+                self.drop_artifact(&id, "antigravity-conversations")
+            }
             Effect::DropCodexBinding(id) => self.drop_artifact(&id, "codex-conversations"),
             Effect::DropTurnLedger(id) => self.drop_artifact(&id, "turn-ledgers"),
             Effect::DiscardScoutReports(id) => {
