@@ -72,6 +72,16 @@ impl SessionCore {
         };
         let core = self.owner();
         let (preview, assistant, model) = blocking(move || {
+            let model = if input.provider == "antigravity" {
+                store::native_telemetry::read_antigravity_observed_model(
+                    core.root(),
+                    &input.session_id,
+                    &input.cwd,
+                )
+                .or(model)
+            } else {
+                model
+            };
             let captured = rows
                 .into_iter()
                 .map(|mut row| {
@@ -96,13 +106,6 @@ impl SessionCore {
                     .ok()
                     .and_then(|s| s.model)
                     .or(model)
-            } else if input.provider == "antigravity" {
-                store::native_telemetry::read_antigravity_observed_model(
-                    core.root(),
-                    &input.session_id,
-                    &input.cwd,
-                )
-                .or(model)
             } else {
                 model
             };
