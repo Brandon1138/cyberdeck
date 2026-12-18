@@ -166,6 +166,27 @@ async fn launch_lease_settlement_event_checkpoint_and_stop() {
             .contains("fixture progress"),
         "{events}"
     );
+    // The provider stays alive after its first reply. A historical projection
+    // must not synthesize a clean exit for either view or for the event feed.
+    let observed = core.worker_truth(id).unwrap();
+    assert_eq!(observed["terminal"], false);
+    for view in ["status", "full"] {
+        let list = rpc_call(
+            reg,
+            "agent.thread.list",
+            json!({"actorSessionId": actor, "view": view}),
+        )
+        .await;
+        let row = list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(row["executionState"], "active");
+        assert_eq!(row["truth"], observed, "{view}");
+    }
+    assert_eq!(events["state"][0]["truth"], observed);
     let notifications = rpc_call(
         reg,
         "agent.notifications.read",

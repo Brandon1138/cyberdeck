@@ -1,4 +1,5 @@
 import { renderTreeFolder, renderTreeThread } from "./render-tree.js";
+import { activityDetail, activityLabel } from "./activity.js";
 import type { FleetTreeRow } from "./list-rows.js";
 import type { FleetWorkerCoordinationView } from "../../broker/worker-coordination-view.js";
 import { conversationPreview } from "../../domain/conversation-preview.js";
@@ -404,8 +405,9 @@ export function pullRequestCell(
  */
 export function threadPreview(thread: FleetThread, width: number): string {
   // A blocked row explains the current obstacle, rather than showing a previous turn's reply.
-  if (thread.workerTruth?.state === "unknown" || thread.workerTruth?.state === "blocked-modal" || thread.workerTruth?.state === "blocked-composer") {
-    return fit(thread.workerTruth.detail, width);
+  const truth = thread.workerTruth;
+  if (truth && (activityLabel(truth) || truth.state === "unknown" || truth.state === "blocked-modal" || truth.state === "blocked-composer")) {
+    return fit(activityDetail(truth) ?? truth.detail, width);
   }
   return conversationPreview({
     storedPreview: thread.record.latestPreviewKind === "prompt" || thread.record.latestPreviewKind === "none" ? undefined : thread.record.latestPreview,
@@ -426,7 +428,7 @@ export function statusMarker(
 ): string {
   const tone = status === "Done"
     ? "done"
-    : status === "Needs you" || status === "Stalled" || status === "Provider limit"
+    : status === "Needs you" || status === "Message held" || status === "Stalled" || status === "Provider limit"
       ? "attention"
       : status === "Failed"
         ? "alert"

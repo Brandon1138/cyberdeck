@@ -1,4 +1,5 @@
 import { prepared } from "./frame-cache.js";
+import { activityLabel } from "./activity.js";
 import { projectRootFor, sectionPath } from "./list-groups.js";
 import { isLiveThread, threadRuntimePresence } from "./runtime-presence.js";
 import type { FleetSnapshot, FleetThread } from "./state.js";
@@ -81,7 +82,13 @@ export function sessionTree(snapshot: FleetSnapshot, liveOnly = false): SessionG
 export function activitySummary(threads: readonly FleetThread[]): string {
   const current = threads.filter(t => threadRuntimePresence(t) !== "absent" && t.workerTruth?.terminal !== true);
   const working = current.filter(t => t.workerTruth?.state === "working").length;
-  const blocked = current.filter(t => ["blocked-modal", "blocked-composer", "stalled", "provider-limit", "errored", "failed"]
-    .includes(t.workerTruth?.state ?? "")).length;
-  return [working ? `${working} working` : "", blocked ? `${blocked} needs attention` : ""].filter(Boolean).join(" · ");
+  const quiet = current.filter(t => activityLabel(t.workerTruth) === "Quiet").length;
+  const blocked = current.filter(t => {
+    const label = activityLabel(t.workerTruth);
+    if (label) return label === "Message held";
+    return ["blocked-modal", "blocked-composer", "stalled", "provider-limit", "errored", "failed"]
+      .includes(t.workerTruth?.state ?? "");
+  }).length;
+  return [working ? `${working} working` : "", quiet ? `${quiet} quiet` : "",
+    blocked ? `${blocked} needs attention` : ""].filter(Boolean).join(" · ");
 }

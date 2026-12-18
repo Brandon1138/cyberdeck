@@ -151,6 +151,8 @@ export interface WorkerTruthInput {
   composer: ComposerObservation;
   /** This process generation has not yet exposed a safe terminal input boundary. */
   awaitingInputReady?: boolean;
+  /** Delivery is held at the input boundary, independent of rendered drafts. */
+  deliveryHeld?: boolean;
   /** An unrecognized startup screen exceeded the bounded startup window. */
   startupStalledForSeconds?: number;
   startupEvidence?: string;
@@ -193,6 +195,9 @@ export interface WorkerTruth {
   modal?: WorkerModalDescriptor;
   providerLimit?: ProviderLimitTermination;
   stalledForSeconds?: number;
+  /** The progress watchdog is a wait signal, not proof of provider failure. */
+  stallKind?: "startup" | "no-progress";
+  inputReadiness?: "delivery-held" | "unconfirmed";
   /** One sentence an orchestrator can act on without reading anything else. */
   detail: string;
 }
@@ -285,9 +290,17 @@ export function projectWorkerTruth(input: WorkerTruthInput): WorkerTruth {
     );
   }
   if (input.awaitingInputReady === true && input.activity !== "working") {
+    if (input.completedTurns > 0) {
+      const reason = input.deliveryHeld ? "Message held until the input box is ready" : "Input readiness is unconfirmed";
+      return {
+        ...settle("unknown", `${reason} after ${input.completedTurns} settled turn(s)`),
+        inputReadiness: input.deliveryHeld ? "delivery-held" : "unconfirmed",
+      };
+    }
     if (input.startupStalledForSeconds !== undefined) return {
       ...settle("stalled", `Provider startup needs attention after ${input.startupStalledForSeconds}s: no recognized input surface${input.startupEvidence ? `; ${input.startupEvidence}` : ""}`),
       stalledForSeconds: input.startupStalledForSeconds,
+      stallKind: "startup",
     };
     return settle("starting", "Waiting for a recognized provider input surface; automated instructions remain queued");
   }
@@ -295,6 +308,7 @@ export function projectWorkerTruth(input: WorkerTruthInput): WorkerTruth {
     return {
       ...settle("stalled", `No observed turn progress for ${input.stalledForSeconds}s; this does not prove a deadlock`),
       stalledForSeconds: input.stalledForSeconds,
+      stallKind: "no-progress",
     };
   }
   if (input.activity === "working") {

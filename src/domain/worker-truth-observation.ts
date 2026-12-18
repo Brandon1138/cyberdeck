@@ -11,6 +11,6 @@ export class WorkerTruthObservation {
       return truth;
     }
     return this.last === undefined ? truth : { ...truth, lastConfirmed: this.last,
-      detail: `Activity observation unavailable; last confirmed ${this.last.state} at ${this.last.at}` };
+      detail: truth.inputReadiness ? truth.detail : `Activity observation unavailable; last confirmed ${this.last.state} at ${this.last.at}` };
   }
 }

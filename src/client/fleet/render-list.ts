@@ -331,13 +331,6 @@ export function renderHeader(
       ...(current.some(t => threadRuntimePresence(t) === "unknown") ? [`${current.filter(t => threadRuntimePresence(t) === "unknown").length} runtime unconfirmed`] : []),
       ...(liveView ? [] : [`${threads.filter(({ record }) => isUnreadThread(state, record.id)).length} unread`]),
     ];
-    const supplementary = [
-      `${threads.filter(isHistoricalThread).length} history`,
-      ...(["Starting", "Idle", "Stalled", "Provider limit", "Unavailable", "Stopping", "Stopped", "Exited", "Done"] as const)
-        .flatMap((status) => count(status) === 0 ? [] : [`${count(status)} ${status.toLowerCase()}`]),
-      ...(count("Interrupted") === 0 ? [] : [`${count("Interrupted")} interrupted`]),
-      ...(count("Failed") === 0 ? [] : [`${count("Failed")} failed`]),
-    ];
     const contextThreads = liveView ? live : threads;
     const orchestrator = contextThreads.find(({ record }) =>
       record.kind === "orchestrator" && record.orchestratorScope === "fleet")?.record
@@ -363,13 +356,21 @@ export function renderHeader(
       if (last !== undefined && displayWidth(`${last} · ${entry}`) <= countWidth) countLines[countLines.length - 1] = `${last} · ${entry}`;
       else countLines.push(entry);
     }
-    // Process/activity breakdown is supplementary; the three operator counts never get cut off.
-    if (!liveView && textWidth >= 100) {
-      for (const entry of supplementary) {
-        const last = countLines.at(-1)!;
-        if (displayWidth(`${last} · ${entry}`) <= countWidth) countLines[countLines.length - 1] = `${last} · ${entry}`;
-        else if (countLines.length < 2) countLines.push(entry);
-      }
+    // Include quiet and held sessions even in the live split-pane header.
+    // Use only spare space so the primary counts always stay visible.
+    const supplementary = (["Message held", "Quiet", "Input unknown"] as const).flatMap(status => {
+      const n = count(status);
+      return n ? [`${n} ${status === "Message held" ? "held" : status.toLowerCase()}`] : [];
+    });
+    if (!liveView && textWidth >= 100) supplementary.push(
+      `${threads.filter(isHistoricalThread).length} history`,
+      ...(["Starting", "Idle", "Stalled", "Provider limit", "Unavailable", "Stopping", "Stopped", "Exited", "Done", "Interrupted", "Failed"] as const)
+        .flatMap((status) => count(status) === 0 ? [] : [`${count(status)} ${status.toLowerCase()}`]),
+    );
+    for (const entry of supplementary) {
+      const last = countLines.at(-1)!;
+      if (displayWidth(`${last} · ${entry}`) <= countWidth) countLines[countLines.length - 1] = `${last} · ${entry}`;
+      else if (countLines.length < 2 && displayWidth(entry) <= countWidth) countLines.push(entry);
     }
     const textLines = [
       paint(state.connectionStale ? "Cyberdeck · cached view" : "Cyberdeck", "bold", options.color),

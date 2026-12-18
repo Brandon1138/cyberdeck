@@ -73,7 +73,6 @@ struct Session {
 pub struct Sessions {
     pub(crate) shared: Arc<Shared>,
     current: Mutex<Arc<View>>,
-    pub(crate) observe: OnceLock<Box<Observation>>,
     live: Mutex<Option<Arc<LiveRows>>>,
     preferences: Mutex<FleetPreferenceStore>,
     fleet: Mutex<Fleet>,
@@ -103,7 +102,6 @@ pub(crate) struct SessionList(Arc<View>, Arc<LiveRows>);
 
 // Pin membership and durable history first. Overlay only the same generation's
 // live rows, without invalidating the transcript projection at PTY frame rate.
-type Observation = dyn Fn(&str, &Value) -> Option<(Value, Value)> + Send + Sync;
 struct LiveRows {
     generation: [u64; 2],
     revision: (u64, i64),
@@ -135,7 +133,6 @@ impl Sessions {
     pub(crate) fn from_shared(shared: Arc<Shared>) -> Result<Self> {
         Ok(Self {
             current: Mutex::new(View::load(&shared)?),
-            observe: Default::default(),
             live: Default::default(),
             preferences: Mutex::new(FleetPreferenceStore::new(&shared.ctx.state_dir)),
             fleet: Mutex::default(),
@@ -192,7 +189,7 @@ impl Sessions {
             return Ok(SessionList(view, active.clone()));
         }
         let mut rows = IndexMap::new();
-        if let Some(observe) = self.observe.get() {
+        if let Some(observe) = self.shared.observe.get() {
             for (id, session) in &view.catalog {
                 if session.record["exitCode"].is_null()
                     && let Some((record, truth)) = observe(id, &session.record)

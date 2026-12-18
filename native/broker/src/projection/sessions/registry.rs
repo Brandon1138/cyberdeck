@@ -148,6 +148,8 @@ pub(super) fn truth(r: &Value, ledger: &Value, scout_completed: bool) -> Value {
         )
     } else if t["kind"] == "provider-fault" {
         ("errored", reason.to_owned())
+    } else if crate::projection::shared::unobserved_process(r, &mut result) {
+        return result;
     } else {
         match text(&r["executionState"]) {
             "cancelled" if r["attentionState"] == "interrupted" => (
