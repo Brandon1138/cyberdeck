@@ -4,7 +4,7 @@ use crate::providers::{
     self,
     commands::{CommandRequest, CommandRunner},
     models::{
-        CodexOrchestratorModelProbe, CursorModelProbe, ProviderModelProbe,
+        AntigravityModelProbe, CodexOrchestratorModelProbe, CursorModelProbe, ProviderModelProbe,
         parse_codex_model_catalog, parse_model_listing,
     },
 };
@@ -26,6 +26,9 @@ pub(crate) struct Catalog {
 fn listing(runner: &dyn CommandRunner, provider: &str, orc: bool) -> Value {
     if provider == "cursor" {
         return CursorModelProbe(runner).list(provider);
+    }
+    if provider == "antigravity" {
+        return AntigravityModelProbe(runner).list(provider);
     }
     if orc && cfg!(test) {
         return json!({"unavailable":"isolated Codex home unavailable in fixture"});
@@ -134,18 +137,18 @@ impl Catalog {
         let entries = std::thread::scope(|scope| {
             array(&CONTRACT["workers"])
                 .iter()
-                .filter(|e| !orc || matches!(text(&e["provider"]), "codex" | "cursor"))
+                .filter(|e| {
+                    !orc || matches!(text(&e["provider"]), "codex" | "cursor" | "antigravity")
+                })
                 .map(|entry| {
                     let runner = runner.clone();
                     scope.spawn(move || listing(&*runner, text(&entry["provider"]), orc))
                 })
                 .collect::<Vec<_>>()
                 .into_iter()
-                .zip(
-                    array(&CONTRACT["workers"])
-                        .iter()
-                        .filter(|e| !orc || matches!(text(&e["provider"]), "codex" | "cursor")),
-                )
+                .zip(array(&CONTRACT["workers"]).iter().filter(|e| {
+                    !orc || matches!(text(&e["provider"]), "codex" | "cursor" | "antigravity")
+                }))
                 .map(|(task, entry)| {
                     resolve(
                         entry.clone(),
@@ -181,16 +184,29 @@ impl Catalog {
                 format!("Unsupported orchestrator selection: {provider}:{model}"),
             ));
         }
-        if let Some(effort) = p["effort"].as_str()
-            && (!declared.is_some_and(|c| array(&c["efforts"]).contains(&p["effort"]))
+        if let Some(effort) = p["effort"].as_str() {
+            let declared_efforts = declared.map(|c| array(&c["efforts"]));
+            let slug_mismatch = provider == "antigravity"
+                && live.is_some()
+                && declared_efforts.is_some_and(|efforts| {
+                    efforts
+                        .iter()
+                        .map(text)
+                        .filter(|s| *s != "native-default")
+                        .find(|s| model.ends_with(&format!("-{s}")))
+                        .is_some_and(|s| s != effort)
+                });
+            if !declared_efforts.is_some_and(|a| a.contains(&p["effort"]))
                 || live
                     .and_then(|c| c["modelEfforts"][model].as_array())
-                    .is_some_and(|a| !a.contains(&p["effort"])))
-        {
-            return Err(RpcError::new(
-                code,
-                format!("{provider}:{model} does not support {effort} effort"),
-            ));
+                    .is_some_and(|a| !a.contains(&p["effort"]))
+                || slug_mismatch
+            {
+                return Err(RpcError::new(
+                    code,
+                    format!("{provider}:{model} does not support {effort} effort"),
+                ));
+            }
         }
         Ok(())
     }
@@ -350,7 +366,7 @@ fn injected_model_probes_are_cached_and_isolated() {
         all.iter().find(|c| c["provider"] == "codex").unwrap()["source"],
         "fallback-catalog"
     );
-    assert_eq!(orc.all(true).len(), 2);
+    assert_eq!(orc.all(true).len(), 3);
     let mut captured = probes.0.lock().clone();
     captured.sort();
     assert_eq!(
@@ -359,10 +375,11 @@ fn injected_model_probes_are_cached_and_isolated() {
             "agent models",
             "agent models",
             "agy models",
+            "agy models",
             "codex debug models"
         ]
     );
     worker.cache.lock().as_mut().unwrap().0 = Instant::now() - Duration::from_secs(301);
     assert!(!Arc::ptr_eq(&all, &worker.all(false)));
-    assert_eq!(probes.0.lock().len(), 7);
+    assert_eq!(probes.0.lock().len(), 8);
 }

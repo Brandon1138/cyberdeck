@@ -776,7 +776,7 @@ describe("extended interactive provider adapters", () => {
       "--prompt-interactive",
       "Return eight bits",
       "--mode",
-      "plan",
+      "auto",
       "--sandbox",
       "--model",
       "gemini-3.6-flash-low",

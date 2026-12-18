@@ -1,5 +1,9 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  AntigravityConversationBindingSchema,
+  AntigravityHookConversationPayloadSchema,
+} from "../domain/antigravity-conversation-binding.js";
 import {
   NOTICE_FILE_NAME,
   NOTICE_SHOWN_FILE_NAME,
@@ -50,6 +54,52 @@ export async function runNoticeHook(request: NoticeHookRequest): Promise<string 
     // The sidecar is a courtesy to the next call; failing to write it must not fail this one.
   }
   return output;
+}
+
+/**
+ * Record an Antigravity session's native conversation id and transcript path from hook stdin.
+ *
+ * Uses the exact `threads/antigravity-conversations/<sessionId>.json` format read by the broker's
+ * binding store. Skips rewriting when the recorded binding already matches so `PreInvocation`
+ * stays cheap on every model call, and never throws inside a running provider session.
+ */
+export async function recordAntigravityConversationFromHook(input: {
+  sessionId: string;
+  stateDirectory: string;
+  payload: string;
+  now?: () => string;
+}): Promise<boolean> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(input.payload);
+  } catch {
+    return false;
+  }
+  const parsed = AntigravityHookConversationPayloadSchema.safeParse(raw);
+  if (!parsed.success) return false;
+  const directory = join(input.stateDirectory, "threads", "antigravity-conversations");
+  const path = join(directory, `${encodeURIComponent(input.sessionId)}.json`);
+  const existing = await readJson(path, AntigravityConversationBindingSchema);
+  if (
+    existing !== undefined
+    && existing.nativeSessionId === parsed.data.conversationId
+    && existing.transcriptPath === parsed.data.transcriptPath
+    && existing.cwd === parsed.data.cwd
+  ) {
+    return false;
+  }
+  const binding = AntigravityConversationBindingSchema.parse({
+    sessionId: input.sessionId,
+    nativeSessionId: parsed.data.conversationId,
+    transcriptPath: parsed.data.transcriptPath,
+    cwd: parsed.data.cwd,
+    observedAt: input.now?.() ?? new Date().toISOString(),
+  });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const staging = `${path}.${process.pid}.tmp`;
+  await writeFile(staging, `${JSON.stringify(binding)}\n`, { encoding: "utf8", mode: 0o600 });
+  await rename(staging, path);
+  return true;
 }
 
 async function readJson<T>(

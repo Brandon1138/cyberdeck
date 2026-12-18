@@ -14,7 +14,7 @@ delivery, output, exit semantics, and model behavior remain live-unverified.
 Interactive command construction, suitable for a broker-owned PTY, with an optional initial prompt:
 
 ```text
-agy [--prompt-interactive <instruction>] --mode plan --sandbox [--model <explicit>] [--effort low|medium|high]
+agy [--prompt-interactive <instruction>] --mode auto --sandbox [--model <explicit>] [--effort low|medium|high]
 ```
 
 Bounded/headless command construction:
@@ -40,7 +40,8 @@ and fails with `SESSION_RESUME_UNAVAILABLE` rather than creating a different con
 
 | Cyberdeck request | Mapping | Status |
 | --- | --- | --- |
-| `read-only` | `--mode plan --sandbox` | Help-advertised, fixture-proven, live-unverified |
+| `read-only` interactive | `--mode auto --sandbox` | Help-advertised, fixture-proven, live-unverified |
+| `read-only` headless | `--mode plan --sandbox` | Help-advertised, fixture-proven, live-unverified |
 | `workspace-write` | rejected with `ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED` | `accept-edits` exists, but evidence does not prove it is workspace-write without automatic approval |
 | explicit `model` | `--model <value>` | Forwarded exactly once |
 | omitted `model` | no model flag | No default or automatic selection |

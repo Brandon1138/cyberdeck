@@ -254,7 +254,7 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
     adapters: { codex: new CodexProviderAdapter({ mcp, codexConversations, workspaceTrust: grantGatedTrust(codexTrust),
       orchestratorHome: codexOrchestratorHome }),
       claude: new ClaudeProviderAdapter({ mcp, stateDirectory, workspaceTrust: grantGatedTrust(claudeTrust) }),
-      cursor: new CursorProviderAdapter({ mcp, stateDirectory }), antigravity: new AntigravityProviderAdapter() },
+      cursor: new CursorProviderAdapter({ mcp, stateDirectory }), antigravity: new AntigravityProviderAdapter({ mcp, stateDirectory }) },
     lookupSession: (id) => { try { return registry?.get(id); } catch { return undefined; } },
     submitEvent: (input) => workerEvents.submit(input),
   });

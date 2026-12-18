@@ -91,7 +91,7 @@ const COMPOSER_PLACEHOLDERS: readonly RegExp[] = [
   /^Try ["“]/iu,
   /^(?:Explain this codebase|Describe a task for a new session|Ask about this codebase)$/iu,
   /^(?:Ask|Message|Tell) (?:Codex|Claude|Cursor|Gemini)\b/iu,
-  /^Plan mode:/iu,
+  /^(?:Plan|Auto|Accept edits) mode:/iu,
   /^Plan, search, build anything$/iu,
   /^Add a follow-up$/iu,
   /^\/\S+ for /iu,

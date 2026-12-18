@@ -41,10 +41,12 @@ function io(state: string, extra: string[] = [], stdin = "") {
 describe("notice hook entry", () => {
   it("parses the fixed arguments and defaults the format and event", () => {
     expect(parseNoticeHookArguments(["--actor-session", SESSION, "--state-directory", "/s"])).toEqual({
-      sessionId: SESSION, stateDirectory: "/s", format: "claude", event: "PostToolUse",
+      sessionId: SESSION, stateDirectory: "/s", format: "claude", event: "PostToolUse", bindOnly: false,
     });
     expect(parseNoticeHookArguments(["--actor-session", SESSION, "--state-directory", "/s", "--format", "cursor", "--event", "postToolUseFailure"]))
-      .toMatchObject({ format: "cursor", event: "postToolUseFailure" });
+      .toMatchObject({ format: "cursor", event: "postToolUseFailure", bindOnly: false });
+    expect(parseNoticeHookArguments(["--actor-session", SESSION, "--state-directory", "/s", "--format", "antigravity", "--event", "PreInvocation", "--bind-only"]))
+      .toMatchObject({ format: "antigravity", event: "PreInvocation", bindOnly: true });
     expect(parseNoticeHookArguments(["--actor-session", SESSION])).toBeUndefined();
     expect(parseNoticeHookArguments(["--actor-session", SESSION, "--state-directory", "/s", "--format", "bogus"])).toBeUndefined();
   });

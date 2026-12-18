@@ -68,6 +68,8 @@ export function peerRemoteControlNote(provider: ProviderId): string {
       return "Launched with Claude Remote Control; it appears in the operator's phone session list once its first turn starts. The broker does not observe the link itself.";
     case "codex":
       return "Launched with Codex remote control through its managed app-server; open it from the Codex app. The broker does not observe the link itself.";
+    case "antigravity":
+      return "Launched with Antigravity Remote Control; open it from your phone or another device via the link printed at startup. The broker does not observe the link itself.";
     default:
       return `${provider} orchestrators have no phone-reachable surface; open this peer from Fleet on the machine.`;
   }
@@ -255,14 +257,17 @@ export class OrchestratorPeerService {
     let created: OrchestratorManagerResult;
     let preparedBrief: InstructionRecord | undefined;
     const instructionId = request.brief === undefined ? undefined : randomUUID();
+    const nativeBrief = request.provider === "claude"
+      || request.provider === "codex"
+      || request.provider === "antigravity";
     const startup: PeerStartupInstruction | undefined = instructionId === undefined ? undefined : {
       id: instructionId,
       message: request.brief!,
-      native: request.provider === "claude" || request.provider === "codex",
+      native: nativeBrief,
       prepare: async (target) => {
         preparedBrief = await this.deps.instructions!.prepareLaunch({
           actorSessionId: actor, target, message: request.brief!, instructionId,
-          native: request.provider === "claude" || request.provider === "codex",
+          native: nativeBrief,
         });
       },
     };

@@ -5,7 +5,8 @@ use claude::{ClaudeProviderAdapter, HeadlessOptions, settings, trust::ClaudeWork
 use codex_adapter::{CodexProviderAdapter, RemoteLauncher};
 use commands::{CodexOrchestratorHome, CommandFailure, CommandRequest, CommandRunner};
 use models::{
-    CodexOrchestratorModelProbe, CursorModelProbe, OrchestratorModelProbe, ProviderModelProbe,
+    AntigravityModelProbe, CodexOrchestratorModelProbe, CursorModelProbe, OrchestratorModelProbe,
+    ProviderModelProbe,
 };
 use parking_lot::Mutex;
 use std::{
@@ -317,15 +318,15 @@ fn ts_probes_use_fake_commands_only() {
     let probes = OrchestratorModelProbe {
         codex: &codex,
         cursor: &CursorModelProbe(&cursor),
+        antigravity: &AntigravityModelProbe(&cursor),
     };
-    for id in ["claude", "antigravity"] {
-        assert!(probes.list(id)["unavailable"].is_string());
-    }
+    assert!(probes.list("claude")["unavailable"].is_string());
     assert!(codex.list("cursor")["unavailable"].is_string());
     check(&probes.list("codex"), &GOLDEN["listing"]);
     check(&*fake.calls.lock(), &GOLDEN["probeCalls"]);
     check(&probes.list("cursor")["models"], &GOLDEN["models"]);
-    assert_eq!(cursor.calls.lock().len(), 1);
+    check(&probes.list("antigravity")["models"], &GOLDEN["models"]);
+    assert_eq!(cursor.calls.lock().len(), 2);
 }
 
 #[test]

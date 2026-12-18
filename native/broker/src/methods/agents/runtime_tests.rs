@@ -300,9 +300,10 @@ async fn shadow_and_catalog() {
     );
     assert_eq!(all, rpc_call(reg, "worker.capabilities", json!({})).await);
     let peers = rpc_call(reg, "orchestrator.capabilities", json!({})).await;
-    assert_eq!(array(&peers).len(), 2);
+    assert_eq!(array(&peers).len(), 3);
     assert_eq!(peers[0]["provider"], "codex");
     assert_eq!(peers[1]["provider"], "cursor");
+    assert_eq!(peers[2]["provider"], "antigravity");
     shutdown(s).await;
 }
 

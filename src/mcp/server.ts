@@ -241,7 +241,7 @@ const TOOLS = [
   },
   {
     name: "cyberdeck_orchestrator_create",
-    description: "Start a peer orchestrator and return its sessionId. Ask the operator first: every create needs their express approval from your current conversation, quoted verbatim in approval.quote; without it the call returns APPROVAL_REQUIRED. The peer receives your grant unchanged and may create peers under the same rule; a workspace caller may only create in its own cwd. The peer launches detached; a Claude peer carries Remote Control and a Codex peer its remote app-server so the operator can open either from their phone; a Cursor peer has no phone surface. Refusals are outcomes: DENIED, APPROVAL_REQUIRED, SELECTION_UNSUPPORTED, LAUNCH_FAILED. An optional brief is enqueued as the peer's first instruction; reuse mutationId to retry idempotently.",
+    description: "Start a peer orchestrator and return its sessionId. Ask the operator first: every create needs their express approval from your current conversation, quoted verbatim in approval.quote; without it the call returns APPROVAL_REQUIRED. The peer receives your grant unchanged and may create peers under the same rule; a workspace caller may only create in its own cwd. The peer launches detached; Claude and Antigravity peers carry Remote Control and a Codex peer its remote app-server so the operator can open them from their phone; a Cursor peer has no phone surface. Refusals are outcomes: DENIED, APPROVAL_REQUIRED, SELECTION_UNSUPPORTED, LAUNCH_FAILED. An optional brief is enqueued as the peer's first instruction; reuse mutationId to retry idempotently.",
     inputSchema: {
       type: "object",
       properties: {

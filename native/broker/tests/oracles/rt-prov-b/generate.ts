@@ -110,7 +110,7 @@ async function main(){
   await new CodexWorkspaceTrust({configPath:guestPath,canonicalize:async p=>p}).trust(guest);
   record("guest",{guest,body:await readFile(guestPath,"utf8"),mode:(await lstat(guestPath)).mode&0o777});
   for (const [index,s] of [session,{...session,approvalMode:"auto"},{...session,sandbox:"workspace-write"},
-    {...session,model:"some-Fable-thing"},{...session,model:"--agent"},{...session,effort:"xhigh"}].entries()){
+    {...session,model:"some-Fable-thing"},{...session,model:"--agent"},{...session,effort:"ultra"}].entries()){
     record("agy"+index,{session:s,plan:capture(()=>agy.buildLaunchSpec(s as SessionRecord,prompt))});
   }
   record("agyMore",{capabilities:ANTIGRAVITY_CAPABILITIES,submit:agy.submitInput(prompt).toString(),

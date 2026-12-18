@@ -157,7 +157,7 @@ pub mod threads;
 pub mod transcript_lines;
 pub use threads::{ThreadSegmentIndex, ThreadTranscriptStore};
 mod native_sources;
-mod native_telemetry;
+pub mod native_telemetry;
 pub mod observation;
 pub use native_sources::NativeSources;
 mod native_transcript;

@@ -1,0 +1,4 @@
+*
+!Dockerfile
+!operator.mjs
+!container-start.sh

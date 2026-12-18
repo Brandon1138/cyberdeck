@@ -13,6 +13,8 @@ export interface NoticeHookCommand {
   stateDirectory: string;
   format: NoticeHookFormat;
   event: string;
+  /** Record provider conversation metadata from hook stdin without printing orchestrator notices. */
+  bindOnly?: boolean;
 }
 
 /** `cli/notice-hook-entry.<ext>` next to the CLI entry, in whatever layout the broker runs from. */
@@ -26,7 +28,7 @@ export function noticeHookEntryPath(cliPath: string): string {
  * and nothing inside the conversation can change it.
  */
 export function noticeHookCommandLine(command: NoticeHookCommand): string {
-  return [
+  const args = [
     command.nodePath,
     noticeHookEntryPath(command.cliPath),
     "--actor-session",
@@ -37,5 +39,7 @@ export function noticeHookCommandLine(command: NoticeHookCommand): string {
     command.format,
     "--event",
     command.event,
-  ].map(shellQuote).join(" ");
+  ];
+  if (command.bindOnly === true) args.push("--bind-only");
+  return args.map(shellQuote).join(" ");
 }

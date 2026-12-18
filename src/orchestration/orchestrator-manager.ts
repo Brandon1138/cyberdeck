@@ -171,23 +171,21 @@ export class OrchestratorManager {
   }
 
   /**
-   * Fleet and creation validate against the same discovery context.
-   *
-   * Codex is the first-party listing. Cursor is `agent models`. Both are returned together so a
-   * model the picker offered is the model create will accept. Claude has no listing to ask for.
+   * Fleet and creation validate against the same discovery context (Codex, Cursor, Antigravity).
+   * Claude has no listing command to query.
    */
   async capabilities(): Promise<ResolvedWorkerCapability[]> {
     if (this.readCapabilities === undefined) {
       return [
         ...fallbackWorkerCapabilities("Codex orchestrator discovery is unavailable", "codex"),
         ...fallbackWorkerCapabilities("Cursor orchestrator discovery is unavailable", "cursor"),
+        ...fallbackWorkerCapabilities("Antigravity orchestrator discovery is unavailable", "antigravity"),
       ];
     }
-    const [codex, cursor] = await Promise.all([
-      this.readCapabilities("codex"),
-      this.readCapabilities("cursor"),
+    const [codex, cursor, antigravity] = await Promise.all([
+      this.readCapabilities("codex"), this.readCapabilities("cursor"), this.readCapabilities("antigravity"),
     ]);
-    return [...codex, ...cursor];
+    return [...codex, ...cursor, ...antigravity];
   }
 
   /**

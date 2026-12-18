@@ -86,10 +86,42 @@ export function compactThreadIdentity(record: SessionRecord): string {
   return `${observed === undefined || observed.effort === undefined ? "~" : ""}${label}`;
 }
 
+export function antigravityModelLabel(model: string): string | undefined {
+  const direct: Record<string, string> = {
+    "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+    "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+  };
+  if (direct[model] !== undefined) return direct[model];
+  const families: Record<string, string> = {
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-helium": "Gemini Helium",
+    "gemini-3.6-flash": "Gemini 3.6 Flash",
+  };
+  const efforts: Record<string, string> = {
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
+  if (families[model] !== undefined) return families[model];
+  const separator = model.lastIndexOf("-");
+  if (separator === -1) return undefined;
+  const family = families[model.slice(0, separator)];
+  const effort = efforts[model.slice(separator + 1)];
+  return family === undefined || effort === undefined ? undefined : `${family} (${effort})`;
+}
+
 export function friendlyModel(provider: string, model: string | undefined): string {
   if (model === undefined) return `${titleCase(provider)} Native`;
   if (provider === "cursor") {
     const label = cursorModelLabel(model);
+    if (label !== undefined) return label;
+  }
+  if (provider === "antigravity") {
+    const label = antigravityModelLabel(model);
     if (label !== undefined) return label;
   }
   const known: Record<string, string> = {
