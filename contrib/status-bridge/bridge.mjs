@@ -6,6 +6,7 @@ import { isAbsolute } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { createScoutRunner, scoutKind, scoutFailures, scoutOutcomes } from "./scout.mjs";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const token = /^[a-f0-9]{64}$/;
@@ -18,6 +19,7 @@ const equals = (value, hash) => typeof value === "string" && timingSafeEqual(dig
 const kind = "worker-status";
 const queueMs = 10 * 60_000;
 const claimMs = 30_000;
+const scoutClaimMs = 240_000;
 const allowedClockLeadMs = 60_000;
 const retentionMs = 24 * 60 * 60_000;
 const maxJobs = 512;
@@ -46,7 +48,14 @@ async function readJson(req) {
   }
 }
 
-function validatedResult(value) {
+function validatedResult(value, jobKind) {
+  if (jobKind === scoutKind) {
+    if (value?.status === "scout-complete" && Object.keys(value).length === 2 &&
+        scoutOutcomes.includes(value.outcome)) return { status: value.status, outcome: value.outcome };
+    if (value?.status === "scout-unavailable" && Object.keys(value).length === 2 &&
+        scoutFailures.includes(value.reason)) return { status: value.status, reason: value.reason };
+    throw new BadRequest();
+  }
   if (value?.status === "broker-unavailable" && Object.keys(value).length === 1) return value;
   if (value?.status === "ok" && Object.keys(value).length === 4 &&
       [value.nonterminal, value.terminal].every((n) => Number.isSafeInteger(n) && n >= 0) &&
@@ -57,30 +66,37 @@ function validatedResult(value) {
   throw new BadRequest();
 }
 
-export function createQueue({ dbPath, dispatcherToken, workerToken, clock = Date.now }) {
+export function createQueue({ dbPath, dispatcherToken, workerToken, scoutWorkerToken, clock = Date.now }) {
   assertToken(dispatcherToken);
   assertToken(workerToken);
-  if (dispatcherToken === workerToken) throw new Error("Use different role tokens");
+  if (scoutWorkerToken !== undefined) assertToken(scoutWorkerToken);
+  if (dispatcherToken === workerToken || scoutWorkerToken === workerToken ||
+      scoutWorkerToken === dispatcherToken) throw new Error("Use different role tokens");
+  const scoutWorker = scoutWorkerToken === undefined ? null : digest("Bearer " + scoutWorkerToken);
   const dispatcher = digest("Bearer " + dispatcherToken);
   const worker = digest("Bearer " + workerToken);
   const db = new DatabaseSync(dbPath);
   db.exec(`PRAGMA busy_timeout=2000;
     CREATE TABLE IF NOT EXISTS bridge_jobs (
       id TEXT PRIMARY KEY, created INTEGER NOT NULL, deadline INTEGER NOT NULL,
-      state TEXT NOT NULL, claim_hash BLOB, result TEXT
+      state TEXT NOT NULL, claim_hash BLOB, result TEXT,
+      kind TEXT NOT NULL DEFAULT 'worker-status'
     ) STRICT;`);
+  if (!db.prepare("PRAGMA table_info(bridge_jobs)").all().some((column) => column.name === "kind")) {
+    db.exec("ALTER TABLE bridge_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'worker-status'");
+  }
   const find = db.prepare("SELECT * FROM bridge_jobs WHERE id = ?");
   const expire = db.prepare("UPDATE bridge_jobs SET state='expired', claim_hash=NULL WHERE state IN ('queued','running') AND deadline<=?");
   const prune = db.prepare("DELETE FROM bridge_jobs WHERE created<=?");
-  const insert = db.prepare(`INSERT INTO bridge_jobs(id, created, deadline, state)
-    SELECT ?, ?, ?, 'queued' WHERE (SELECT COUNT(*) FROM bridge_jobs) < ? ON CONFLICT(id) DO NOTHING`);
+  const insert = db.prepare(`INSERT INTO bridge_jobs(id, created, deadline, state, kind)
+    SELECT ?, ?, ?, 'queued', ? WHERE (SELECT COUNT(*) FROM bridge_jobs) < ? ON CONFLICT(id) DO NOTHING`);
   const claim = db.prepare(`UPDATE bridge_jobs SET state='running', deadline=?, claim_hash=?
-    WHERE id=(SELECT id FROM bridge_jobs WHERE state='queued' AND deadline>? ORDER BY created, id LIMIT 1)
+    WHERE id=(SELECT id FROM bridge_jobs WHERE state='queued' AND deadline>? AND kind=? ORDER BY created, id LIMIT 1)
     RETURNING id`);
   const complete = db.prepare(`UPDATE bridge_jobs SET state='complete', result=?, claim_hash=NULL
-    WHERE id=? AND state='running' AND deadline>? AND claim_hash=?`);
+    WHERE id=? AND state='running' AND deadline>? AND claim_hash=? AND kind=?`);
   const project = (row) => ({
-    id: row.id, kind, state: row.state, createdAt: new Date(row.created).toISOString(),
+    id: row.id, kind: row.kind, state: row.state, createdAt: new Date(row.created).toISOString(),
     result: row.result ? JSON.parse(row.result) : null,
   });
   const html = readFileSync(new URL("./index.html", import.meta.url));
@@ -102,20 +118,23 @@ export function createQueue({ dbPath, dispatcherToken, workerToken, clock = Date
       }
       const auth = req.headers.authorization;
       const isWorker = req.url === "/v1/claim" || req.url === "/v1/complete";
-      if (!equals(auth, isWorker ? worker : dispatcher)) return send(401, { error: "unauthorized" });
+      const workerKind = equals(auth, worker) ? kind : scoutWorker && equals(auth, scoutWorker) ? scoutKind : null;
+      if (isWorker ? !workerKind : !equals(auth, dispatcher)) return send(401, { error: "unauthorized" });
 
       if (req.method === "POST" && req.url === "/v1/jobs") {
-        const { id, ...extra } = await readJson(req);
-        if (!validId(id) || Object.keys(extra).length) throw new BadRequest();
+        const { id, kind: jobKind = kind, ...extra } = await readJson(req);
+        if (!validId(id) || Object.keys(extra).length ||
+            (jobKind !== kind && jobKind !== scoutKind)) throw new BadRequest();
+        if (jobKind === scoutKind && !scoutWorker) return send(403, { error: "scout-not-enabled" });
         const now = clock();
         prune.run(now - retentionMs);
         expire.run(now);
         const existing = find.get(id);
-        if (existing) return send(200, project(existing));
+        if (existing) return existing.kind === jobKind ? send(200, project(existing)) : send(409, { error: "request-kind-mismatch" });
         const issuedAt = Number(id.slice(0, 13));
         if (issuedAt > now + allowedClockLeadMs) return send(400, { error: "clock-ahead" });
         if (issuedAt <= now - queueMs) return send(410, { error: "request-id-expired" });
-        insert.run(id, now, now + queueMs, maxJobs);
+        insert.run(id, now, now + queueMs, jobKind, maxJobs);
         const row = find.get(id);
         return row ? send(200, project(row)) : send(429, { error: "queue-full" });
       }
@@ -132,14 +151,14 @@ export function createQueue({ dbPath, dispatcherToken, workerToken, clock = Date
         const now = clock();
         expire.run(now);
         const claimToken = randomBytes(32).toString("hex");
-        const row = claim.get(now + claimMs, digest(claimToken), now);
-        return send(200, { job: row ? { id: row.id, kind, claimToken } : null });
+        const row = claim.get(now + (workerKind === scoutKind ? scoutClaimMs : claimMs), digest(claimToken), now, workerKind);
+        return send(200, { job: row ? { id: row.id, kind: workerKind, claimToken } : null });
       }
       if (req.method === "POST" && req.url === "/v1/complete") {
         const { id, claimToken, result, ...extra } = await readJson(req);
         if (!validId(id) || !validToken(claimToken) || Object.keys(extra).length) throw new BadRequest();
-        const bounded = validatedResult(result);
-        const changed = complete.run(JSON.stringify(bounded), id, clock(), digest(claimToken)).changes;
+        const bounded = validatedResult(result, workerKind);
+        const changed = complete.run(JSON.stringify(bounded), id, clock(), digest(claimToken), workerKind).changes;
         return changed ? send(200, { accepted: true }) : send(409, { error: "claim-not-current" });
       }
       return send(404, { error: "not-found" });
@@ -196,7 +215,8 @@ export function readWorkerStatus(socketPath, connect = createConnection) {
   });
 }
 
-export function workerPoll({ queueUrl, workerToken, socketPath, connect }) {
+export function workerPoll({ queueUrl, workerToken, socketPath, connect, runScout }) {
+  const expectedKind = runScout === undefined ? kind : scoutKind;
   assertToken(workerToken);
   if (!isAbsolute(socketPath ?? "")) throw new Error("Set an absolute Cyberdeck broker socket path");
   const url = new URL(queueUrl);
@@ -217,9 +237,9 @@ export function workerPoll({ queueUrl, workerToken, socketPath, connect }) {
   return async () => {
     const { job } = await post("/v1/claim", {});
     if (job === null) return false;
-    if (job?.kind !== kind || !validId(job.id) ||
+    if (job?.kind !== expectedKind || !validId(job.id) ||
         !validToken(job.claimToken)) throw new Error("Invalid claim");
-    const result = await readWorkerStatus(socketPath, connect);
+    const result = await (runScout ? runScout(job.id) : readWorkerStatus(socketPath, connect));
     await post("/v1/complete", { id: job.id, claimToken: job.claimToken, result });
     return true;
   };
@@ -232,7 +252,7 @@ async function main(mode, env) {
     const port = Number(env.BRIDGE_PORT ?? 8751);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid BRIDGE_PORT");
     createQueue({ dbPath: env.BRIDGE_DB, dispatcherToken: env.BRIDGE_DISPATCH_TOKEN,
-      workerToken: env.BRIDGE_WORKER_TOKEN }).listen(port, "127.0.0.1", () => {
+      workerToken: env.BRIDGE_WORKER_TOKEN, scoutWorkerToken: env.BRIDGE_SCOUT_WORKER_TOKEN }).listen(port, "127.0.0.1", () => {
       console.log("Status queue listening on loopback at port " + port);
     });
   } else if (mode === "worker") {
@@ -250,8 +270,22 @@ async function main(mode, env) {
       }
       await sleep(previouslyFailed ? 10_000 : 3000);
     }
+  } else if (mode === "scout-worker") {
+    const socketPath = env.BRIDGE_BROKER_SOCKET;
+    const runScout = await createScoutRunner({
+      socketPath, root: env.BRIDGE_SCOUT_ROOT, receiptPath: env.BRIDGE_SCOUT_RECEIPT,
+      artifactRoot: env.BRIDGE_SCOUT_ARTIFACT_ROOT,
+    });
+    const poll = workerPoll({ queueUrl: env.BRIDGE_URL, workerToken: env.BRIDGE_SCOUT_WORKER_TOKEN,
+      socketPath, runScout });
+    const deadline = Date.now() + queueMs;
+    while (Date.now() < deadline) {
+      if (await poll()) { console.log("One Scout result sent; poller stopped"); return; }
+      await sleep(3000);
+    }
+    console.log("No Scout was claimed; poller stopped");
   } else {
-    throw new Error("Usage: node bridge.mjs queue|worker");
+    throw new Error("Usage: node bridge.mjs queue|worker|scout-worker");
   }
 }
 

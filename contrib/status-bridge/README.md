@@ -2,11 +2,11 @@
 
 A single-operator prototype for checking a running Cyberdeck broker from a phone or a remote browser. It is not part of the installed Cyberdeck CLI and nothing starts on install.
 
-The browser adds one fixed worker-status request to a queue. The Mac polls outbound, reads
+By default the browser adds one fixed worker-status request to a queue. The Mac polls outbound, reads
 `local.worker.v1.snapshot` on its existing Unix socket, and returns a timestamp and two
 counts (terminal and nonterminal). No inbound connection to the Mac. No raw broker output,
 repository content, session IDs, prompts, tool access, provider credentials, worker launches,
-merges, or deployments. Counts cover the whole broker, including terminal workers still known
+merges, or deployments in status mode. Counts cover the whole broker, including terminal workers still known
 to it; they do not represent per-project or actively executing counts.
 
 ## Try it locally
@@ -45,7 +45,7 @@ distribution, hosted service, or macOS login/startup automation. Restart with ro
 to revoke access, or stop the Mac poller to stop status collection.
 
 The queue and Mac communicate only via normal HTTPS; the browser and queue never receive the
-Mac's socket path. There is one fixed request type and no remote choice of paths or methods.
+Mac's socket path. Status mode has one fixed request type and no remote choice of paths or methods.
 The per-job claim token is distinct from the worker credential and is not returned to the
 browser. At most one poller can claim a job. A lost claim or lost completion does not reassign
 the job. It expires instead, so an expired job says **no result**, not **nothing ran**. This
@@ -62,13 +62,47 @@ hosting and Mac setup. Do not treat the localhost tests as that acceptance.
 
 ## Tests
 
-`node --test contrib/status-bridge/bridge.test.mjs`
+`node --test contrib/status-bridge/*.test.mjs`
 
 This checks HTTP roles, durable request and claim semantics, the fixed broker JSONL exchange
 over a loopback test fixture, and aggregate-only output. On a host that permits Unix sockets,
 set `BRIDGE_TEST_UNIX=1` to run the same exchange using a temporary Unix socket. Both are offline
 and start no provider.
 
-A separate change is needed for dispatching an orchestrator brief: an explicit operator grant
-for a specific project and action, broker-owned read-only enforcement, a bounded result policy,
-and a durable dispatch receipt. Do not add a generic prompt or broker RPC passthrough here.
+## One opt-in Scout under Strigoi
+
+This independent mode checks one question: **does the selected repo's root README.md document
+how to run its tests locally?** It does not execute those tests. A local operator selects the
+absolute path of **one** approved repo and opts into a **one-use** Scout poller. Pick a clean,
+public checkout for the first trial. The local broker starts its existing read-only Cursor
+Composer Scout under the active Strigoi binding; it does not forward text to the general
+Strigoi session or open a remote command interface. A queued job is not proof of launch.
+
+1. With Strigoi already running, confirm that you authorize Cursor to read the exact repo. Use
+   Cyberdeck's existing `scout-egress status --root /absolute/repository` and grant this exact
+   root yourself if appropriate. This is a separate, persistent operator grant; the bridge
+   never turns it on. Revoke it after the trial if it was granted just for this purpose.
+   The README instruction is a task scope, not a filesystem sandbox confining Cursor to one
+   file; the broker's existing read-only and source-egress policy controls actual access.
+2. On the queue, set a third, independent `BRIDGE_SCOUT_WORKER_TOKEN` to enable this job type.
+   The status worker cannot claim or complete this job. On the Mac, use the same Scout token,
+   `BRIDGE_URL` and `BRIDGE_BROKER_SOCKET`, plus `BRIDGE_SCOUT_ROOT` and
+   `BRIDGE_SCOUT_RECEIPT`. The latter is a **new absolute file path in an existing owner-only
+   directory**. Keep the receipt after the job; reuse never starts another Scout. Set
+   `BRIDGE_SCOUT_ARTIFACT_ROOT` only if you use a nondefault broker `scouts` directory.
+   Run `node contrib/status-bridge/bridge.mjs scout-worker` from regular Terminal.
+3. Using the **dispatcher** credential, post `{"id":"<epoch-ms>-<uuid-v4>","kind":"readme-test-instructions"}`
+   to `/v1/jobs`. Generate the ID when dispatching (`Date.now() + "-" + crypto.randomUUID()`);
+   use that same ID when retrying the HTTP enqueue. The experimental browser page remains a
+   status-only client. Check the returned job ID with `GET /v1/jobs/<id>`.
+4. The only successful remote answer is `documented`, `not-documented`, or `inconclusive`.
+   No README text, card prose, checkout path, artifact handle, or session ID is returned.
+   The fuller Scout result remains in Cyberdeck. The poller does not consume Strigoi's artifact
+   cursor, grant permissions, create or restart Strigoi, or fall back to a normal worker.
+
+One native Scout launch may consume Cursor usage. The Scout receives a 90-second broker
+wall-clock budget. An unconfirmed launch is **not** retried: the local receipt is written
+before the launch call, and the poller exits after one claim or a bounded wait. If launch or
+observation fails, check the receipt and broker locally before explicitly arming a fresh one.
+No hosted service, automatic startup, live provider verification, or workspace-write mode
+is included in this pilot.
