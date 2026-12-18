@@ -76,8 +76,23 @@ test("unknown execution keeps subsequent issues paused across restart",async t=>
   const second=build();second.number=4;
   let runs=0;
   const p=await asPump(t,{api:{assertPrivate:async()=>{},list:async()=>[build(),second],publish:async()=>{}},
-    runner:{run:async()=>{runs++;return {status:"unknown",text:""};}}});
+    runner:{run:async(_j,_o,opts)=>{if(opts?.reconcile)return null;runs++;return {status:"unknown",text:""};}}});
   assert.equal(await p.poll(),"paused");
   p.restart();assert.equal(await p.poll(),"paused");
   assert.equal(runs,1);
+});
+
+
+test("the paused issue gets a reconciled result and closes without a new launch",async t=>{
+  const issue=build(),sessionId=randomUUID(),published=[];
+  let launches=0;
+  const p=await asPump(t,{api:{assertPrivate:async()=>{},list:async()=>[issue],publish:async(number,packet)=>{
+    assert.equal(number,issue.number);published.push(packet.status);
+  }},runner:{run:async(job,observe,options)=>{
+    if(options?.reconcile){assert.equal(job.sessionId,sessionId);await observe(sessionId);return {status:"stopped",text:""};}
+    launches++;await observe(sessionId);return {status:"unknown",text:""};
+  }}});
+  assert.equal(await p.poll(),"paused");p.restart();
+  assert.equal(await p.poll(),"finished");assert.equal(await p.poll(),"idle");
+  assert.deepEqual(published,["unknown","stopped"]);assert.equal(launches,1);
 });

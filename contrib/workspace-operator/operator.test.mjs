@@ -14,16 +14,19 @@ async function setup(t, overrides={}) {
   const waitId=randomUUID(), calls=[];
   const server=createQueue({dbPath:join(root,"queue.db"),dispatcherToken,macToken}).listen(0,"127.0.0.1");
   await once(server,"listening");
-  let reads=0;
+  let reads=0; let launched;
   const rpc=async(method,params)=>{
     calls.push({method,params});
     if(method==="agent.actor.describe") return {actorSessionId:actorId,familyHolderSessionId:actorId,bound:true,executionState:"active",
       scope:overrides.fleet?{kind:"fleet"}:{kind:"workspace",cwd:root},familyKey:"workspace:"+root,capabilities:["worker.start"]};
     if(method==="agent.worker.startMany"){
       if(overrides.lost)throw Error("transport lost");
+      launched=params.workers[0];
       return [{ok:true,sessionId,provider:"codex",completionTarget:1,
-        model:params.workers[0].model,effort:overrides.actualEffort??params.workers[0].effort}];
+        ...(overrides.omitSelection?{}:{model:launched.model,effort:overrides.actualEffort??launched.effort})}];
     }
+    if(method==="session.list") return [{...launched,id:sessionId,kind:"worker",parentSessionId:actorId,
+      executionState:overrides.terminalAfterWait?"cancelled":"active"}];
     if(method==="agent.worker.wait"){
       if(overrides.waitResume&&!reads++)return {wait:{state:"incomplete",resume:{waitId}},results:[]};
       if(overrides.waitResume)assert.equal(params.waitId,waitId);
@@ -95,8 +98,8 @@ test("fleet actor and blocked approval never launch extra work",async t=>{
   assert.equal(f.calls.length,1);
   const other=await setup(t,{intervention:true}),j={id:other.id,brief:job.brief};
   await other.api("/jobs",j);await other.api("/mac/next",{},true);
-  assert.equal((await other.runner.run(j,other.observe)).status,"unknown");
-  assert.deepEqual(other.calls.map(x=>x.method),["agent.actor.describe","agent.worker.startMany","agent.worker.wait"]);
+  assert.equal(await other.runner.run(j,other.observe),null);
+  assert.deepEqual(other.calls.map(x=>x.method),["agent.actor.describe","agent.worker.startMany","agent.worker.wait","session.list"]);
 });
 
 
@@ -110,4 +113,21 @@ test("forward exact Codex selection; a different broker effort does not count as
     assert.deepEqual({provider:sent.provider,model:sent.model,effort:sent.effort},selected);
     assert.equal(f.calls.some(c=>c.method==="agent.worker.wait"),status==="completed");
   }
+});
+
+
+test("omitted start metadata is corroborated by the exact worker record",async t=>{
+  const f=await setup(t,{omitSelection:true});
+  const result=await f.runner.run({id:f.id,brief:"Review a test",selection:{provider:"codex",model:"gpt-6.3-astra",effort:"medium"}},async()=>{});
+  assert.equal(result.status,"completed");
+  assert.ok(f.calls.some(x=>x.method==="session.list"));
+});
+
+test("reconcile a known stopped session without any replacement launch",async t=>{
+  const f=await setup(t,{actualEffort:"low",terminalAfterWait:true,intervention:true});
+  const job={id:f.id,brief:"Review a test",selection:{provider:"codex",model:"gpt-6.3-astra",effort:"medium"}};
+  assert.equal((await f.runner.run(job,async()=>{})).status,"unknown");
+  const second=await f.runner.run({...job,sessionId:f.sessionId},async()=>{},{reconcile:true});
+  assert.equal(second.status,"stopped");
+  assert.equal(f.calls.filter(x=>x.method==="agent.worker.startMany").length,1);
 });

@@ -154,3 +154,17 @@ repo visibility, dispatcher identity, replayed writeback, and pause on unknown
 state. It is offline fixture coverage; actual GitHub access plus Mac/provider
 operation is still an owner-enabled step. Keep the two SQLite files unless
 all previously accepted jobs are reconciled. One Mac poller only.
+
+### Recovering a paused known-session job
+
+Restarting only the listener with the same two databases checks the exact
+previous session if its launch was uncertain. Recovery does not call any start
+method. It verifies the recorded workspace, parent, worker name, selected
+provider/model/effort, sandbox, and approval mode before reconciling. If the
+session is terminal, it prefers a completed broker result for that turn;
+otherwise it reports the terminal state and closes the original issue with a
+follow-up result. A missing session or unverifiable/nonterminal state leaves
+the queue paused. A provider-input request is never auto-approved or treated as
+completion; the listener may continue observing the same worker until its result
+or terminal state is known. Acknowledgment of a process launch still does not
+prove the provider accepted the first turn.

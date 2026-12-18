@@ -152,13 +152,55 @@ export function createRunner({ receiptDb, actorId, root, rpc }) {
   const ticket = db.prepare("UPDATE receipts SET wait_id=? WHERE id=?");
   const done = db.prepare("UPDATE receipts SET result=? WHERE id=?");
   const result = (status, text = "") => ({status,text});
-  async function run(job, observe) {
+  async function nativeRow(job, sessionId, selected) {
+    try {
+      const rows = await rpc("session.list",{},4000);
+      if (!Array.isArray(rows)) return null;
+      const r = rows.find(x=>x.id===sessionId);
+      if (!r || r.name!=="501 workspace job "+job.id || r.cwd!==root ||
+          r.parentSessionId!==actorId || r.kind!=="worker" || r.provider!=="codex" ||
+          r.sandbox!=="read-only" || r.approvalMode!=="prompt" ||
+          (selected && (r.model!==selected.model || r.effort!==selected.effort))) return null;
+      return r;
+    } catch { return null; }
+  }
+  function terminalResult(row) {
+    if (row?.executionState==="cancelled") return result("stopped");
+    if (row?.executionState==="failed" || row?.executionState==="errored") return result("failed");
+    if (row?.executionState==="exited") return result("exited");
+    return null;
+  }
+  async function run(job, observe, {reconcile=false}={}) {
     if (!valid(job?.id, uuid) || typeof job.brief !== "string" || !job.brief.trim() || job.brief.length > 2000) throw new BadRequest();
     const selected = job.selection === undefined ? undefined : codexSelection(job.selection);
     if (selected === null) return result("rejected");
     const digest = sha(selected ? JSON.stringify({brief:job.brief,selection:selected}) : job.brief).toString("hex");
     let row = get.get(job.id);
     if (row && row.digest !== digest) return result("unknown");
+    if (reconcile) {
+      // Read-only recovery path. Never runs admission or start, even with no receipt.
+      if (!row?.session_id || (job.sessionId && job.sessionId !== row.session_id)) return null;
+      const native=await nativeRow(job,row.session_id,selected);
+      if (!native) return null;
+      await observe(row.session_id);
+      const terminal=terminalResult(native);
+      if (!terminal) return null;
+      let recovered=terminal;
+      if (Number.isSafeInteger(row.target) && row.target>0) {
+        try {
+          const prior=await rpc("agent.worker.wait",{actorSessionId:actorId,
+            targets:[{sessionId:row.session_id,completionTarget:row.target}],
+            timeoutSeconds:1,maxResultChars:replyLimit,settleOnIntervention:true},5000);
+          const completed=prior?.results?.find(x=>x.sessionId===row.session_id && x.provider==="codex" &&
+            x.status==="completed" && x.turnOutcome!=="cancelled" &&
+            Number.isSafeInteger(x.completedTurns) && x.completedTurns>=row.target &&
+            typeof x.text==="string");
+          if (prior?.wait?.state==="settled" && completed) recovered=result("completed",completed.text.slice(0,replyLimit));
+        } catch { /* Terminal state is already verified for this exact worker. */ }
+      }
+      done.run(JSON.stringify(recovered),job.id);
+      return recovered;
+    }
     if (row?.result) {
       if (row.session_id) await observe(row.session_id);
       return JSON.parse(row.result);
@@ -198,10 +240,16 @@ export function createRunner({ receiptDb, actorId, root, rpc }) {
         return finalize(result("unknown"));
       }
       save.run(launched.sessionId,launched.completionTarget,job.id);
-      if (selected && (launched.model !== selected.model || launched.effort !== selected.effort)) {
-        const unknown = finalize(result("unknown"));
-        await observe(launched.sessionId);
-        return unknown;
+      if (selected && (launched.model!==selected.model || launched.effort!==selected.effort)) {
+        const contradicted=(launched.model!==undefined && launched.model!==selected.model) ||
+          (launched.effort!==undefined && launched.effort!==selected.effort);
+        // Older brokers may omit projected fields from a start response. Corroborate only
+        // missing fields in the exact managed session; never accept contradictory fields.
+        if (contradicted || !await nativeRow(job,launched.sessionId,selected)) {
+          const unknown=finalize(result("unknown"));
+          await observe(launched.sessionId);
+          return unknown;
+        }
       }
       row = get.get(job.id);
     }
@@ -214,7 +262,10 @@ export function createRunner({ receiptDb, actorId, root, rpc }) {
         timeoutSeconds:15,maxResultChars:replyLimit,settleOnIntervention:true,
         ...(row.wait_id ? {waitId:row.wait_id} : {}),
       },22000);
-    } catch { return null; }
+    } catch {
+      const terminal=terminalResult(await nativeRow(job,row.session_id,selected));
+      return terminal ? finalize(terminal) : null;
+    }
     const snap = response?.results?.find(x=>x.sessionId===row.session_id && x.provider==="codex");
     if (response?.wait?.state === "incomplete" && valid(response.wait.resume?.waitId,uuid)) {
       ticket.run(response.wait.resume.waitId,job.id);
@@ -222,13 +273,23 @@ export function createRunner({ receiptDb, actorId, root, rpc }) {
     }
     if (response?.wait?.state === "timed-out") { ticket.run(null,job.id); return null; }
     // Never auto-answer permission prompts or dispatch a replacement.
-    if (response?.wait?.state === "intervention-required") return finalize(result("unknown"));
+    if (response?.wait?.state === "intervention-required") {
+      // Do not approve the prompt or resend the brief. Track the existing worker until the
+      // operator handles it or the broker-enforced budget terminates it.
+      const native=await nativeRow(job,row.session_id,selected);
+      const terminal=terminalResult(native);
+      return terminal ? finalize(terminal) : null;
+    }
     if (response?.wait?.state !== "settled" || !snap || !statuses.has(snap.status)) return null;
     if (snap.status === "completed" && (snap.turnOutcome === "cancelled" ||
         !Number.isSafeInteger(snap.completedTurns) || snap.completedTurns < row.target || typeof snap.text !== "string")) {
       return finalize(result("unknown"));
     }
-    if (snap.status === "needs-input") return finalize(result("unknown"));
+    if (snap.status === "needs-input") {
+      const native=await nativeRow(job,row.session_id,selected);
+      const terminal=terminalResult(native);
+      return terminal ? finalize(terminal) : null;
+    }
     return finalize(result(snap.status,snap.status === "completed" ? snap.text.slice(0,replyLimit) : ""));
   }
   return {run,close:()=>db.close()};

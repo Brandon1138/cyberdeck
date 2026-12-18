@@ -76,10 +76,12 @@ export function githubClient({ repo, repoId, token, fetcher = fetch }) {
       const r=await response(root+"/comments?per_page=100");
       if (r.headers.get("link")?.includes('rel="next"')) throw new Error("Too many result comments");
       const comments=await r.json();
-      if (!comments.some(c=>c.user?.id===workerId && typeof c.body==="string" && c.body.startsWith(tag+"\n"))) {
-        // JSON in a code block, with literal markup escaped, avoids worker-generated mentions and links.
-        const safe=JSON.stringify(packet,null,2).replace(/[<>`@]/g,c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
-        await response(root+"/comments","POST",{body:tag+"\n\n```json\n"+safe+"\n```"});
+      // JSON in a code block, with literal markup escaped, avoids worker-generated mentions and links.
+      const safe=JSON.stringify(packet,null,2).replace(/[<>`@]/g,c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
+      const body=tag+"\n\n```json\n"+safe+"\n```";
+      // A reconciled outcome is a new bounded update on the same issue, not a new job.
+      if (!comments.some(c=>c.user?.id===workerId && c.body===body)) {
+        await response(root+"/comments","POST",{body});
       }
       if (packet.status!=="unknown") await response(root,"PATCH",{state:"closed"});
     },
@@ -106,8 +108,20 @@ export function createPump({ transportDb, dispatcherId, api, runner, clock = Dat
     close:()=>db.close(),
     async poll() {
       let row=active.get();
-      if (row?.state==="unknown") return "paused";
       await api.assertPrivate();
+      if (row?.state==="unknown") {
+        const selection=row.selection ? codexSelection(JSON.parse(row.selection)) : null;
+        if (!row.session_id) return "paused";
+        const job={id:row.id,brief:row.brief,sessionId:row.session_id,...(selection?{selection}:{})};
+        const terminal=await runner.run(job,async(sessionId)=>{
+          if (sessionId!==row.session_id) throw new Error("Unexpected reconciliation session");
+        },{reconcile:true});
+        if (!terminal) return "paused";
+        await api.publish(row.number,{id:row.id,sessionId:row.session_id,...terminal,selection});
+        setResult.run(JSON.stringify(terminal),row.id);
+        end.run("finished",row.id);
+        return "finished";
+      }
       if (!row) {
         const issues=await api.list();
         const job=issues.map(x=>readJob(x,dispatcherId,clock())).find(j=>j&&!known.get(j.id));
