@@ -260,9 +260,7 @@ fn passive_and_successor_launch_wire_and_durable_reservations() {
     }
 }
 
-#[test]
-fn native_adoption_wire_and_durable_recovery() {
-    let tmp = tempfile::tempdir().unwrap();
+fn adoption_fixture(tmp: &tempfile::TempDir) -> (Value, Arc<Control>, Arc<Registry>, Arc<Feed>) {
     let f = seed(
         tmp.path(),
         include_str!("../../../tests/oracles/rt-jobs/adopt.json"),
@@ -291,6 +289,13 @@ fn native_adoption_wire_and_durable_recovery() {
         feed.admission.clone(),
     ));
     assert!(feed.resident.set(Arc::downgrade(&service)).is_ok());
+    (f, service, port, feed)
+}
+
+#[test]
+fn native_adoption_wire_and_durable_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, service, port, _feed) = adoption_fixture(&tmp);
     service.start();
     service.wake();
     let inspected = service.inspect().unwrap();
@@ -306,6 +311,47 @@ fn native_adoption_wire_and_durable_recovery() {
         jsjson::stringify(&f["inspection"]).unwrap()
     );
     check_tree(tmp.path(), &f);
+    service.dispose();
+}
+
+#[test]
+fn deferred_recovery_distinguishes_acknowledgement_from_admission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, service, port, _feed) = adoption_fixture(&tmp);
+    // Model an owned successor that has not been asked to run a recovery turn.
+    let mut before = service.read().unwrap();
+    let transition = &mut before["transition"];
+    remove(transition, "adoptionTurn");
+    transition["reason"] = "runtime-recovery".into();
+    transition["recovery"] = true.into();
+    transition["adoptionDeferred"] = true.into();
+    let packet = transition["packet"].clone();
+    service.commit_phase(before, true).unwrap();
+    service.start();
+    let passive = service.inspect().unwrap();
+    assert_eq!(passive["readiness"], "passive", "{passive}");
+    let who = identity(&passive["state"]);
+    let ack = json!({
+        "actorSessionId":who["sessionId"],"mutationId":"fixture-ack",
+        "packetHash":packet["sha256"],"coverageId":packet["coverageId"],
+        "handledSourceIds":[],"account":"Reviewed the fixture packet"
+    });
+    service.execute("agent.strigoi.acknowledge", &ack).unwrap();
+    let state = service.read().unwrap();
+    assert!(!service.needs_adoption(&state).unwrap());
+    assert!(service.admission.acquire(&state, &who).is_err());
+    let status = service.inspect().unwrap();
+    assert_eq!(status["adoption"], "acknowledged");
+    assert_eq!(status["readiness"], "held");
+    service
+        .execute(
+            "strigoi.submit",
+            &json!({"message":"Check the fixture status"}),
+        )
+        .unwrap();
+    assert!(service.needs_adoption(&service.read().unwrap()).unwrap());
+    assert_eq!(port.starts.load(Ordering::Relaxed), 0);
+    assert_eq!(port.recoveries.load(Ordering::Relaxed), 0);
     service.dispose();
 }
 

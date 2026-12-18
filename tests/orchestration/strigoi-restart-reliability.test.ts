@@ -34,6 +34,23 @@ it("replaces an observed-dead deferred successor across restart, preserving pack
   expect((await f.bindings.strigoi.read()).transition?.phase).toBe("complete");
   expect(f.submitted.map(t => t.kind)).toEqual(["adoption"]);
 });
+it("reports deferred recovery as held after packet review until admission opens", async () => {
+  const f = await passiveRecovery();
+  const { transition } = await f.bindings.strigoi.read();
+  const { successor, packet } = transition!;
+  expect((await f.runtime.lifecycle.inspect()).readiness).toBe("passive");
+  await f.runtime.continuity.acknowledge({
+    identity: successor!, packetHash: packet!.sha256, coverageId: packet!.coverageId,
+    handledSourceIds: [], account: "Reviewed the fixture packet",
+  }, "fixture-ack");
+  expect(await f.runtime.lifecycle.inspect()).toMatchObject({ adoption: "acknowledged", readiness: "held" });
+  await expect(f.runtime.admission.run(successor!.sessionId, "mutate", async () => {})).rejects.toThrow();
+  expect(f.submitted).toEqual([]);
+  f.delivery.needsAdoption.mockResolvedValue(true);
+  await f.drive(transition!.id);
+  expect(f.submitted.map(t => t.kind)).toEqual(["adoption"]);
+  expect((await f.runtime.lifecycle.inspect()).readiness).toBe("ready");
+});
 it("unknown ownership or a stale generation never authorizes a replacement", async () => {
   const f = await passiveRecovery();
   await f.reconstruct(true); // fixture OS handle was not inherited; PID is not evidence

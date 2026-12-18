@@ -98,7 +98,7 @@ export async function successionFixture(native = false) {
       succession: { packets: evidence.packets, sources: evidence.sources, turns, workers, delivery, activity, now: () => now } });
     // Tests drive deterministic phase ticks, never the production timer.
     vi.spyOn(composition.lifecycle, "wakeSuccession").mockImplementation(() => {});
-    return { ...composition, admission, manager };
+    return { ...composition, admission, manager, continuity };
   };
   let runtime = await make();
   await runtime.lifecycle.configure({ provider: "codex", model: "gpt-5.6-sol", cwd: root }, "configure");

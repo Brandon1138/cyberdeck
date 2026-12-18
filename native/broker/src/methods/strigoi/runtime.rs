@@ -166,7 +166,10 @@ impl Control {
                 && r["packet"]["sha256"] == state["transition"]["packet"]["sha256"]
         });
         let t = &state["transition"];
-        let transitioning = !t.is_null() && t["adoptionDeferred"] != true && !terminal(t);
+        // A receipt records review. Until succession completes, the admission
+        // gate still blocks mutations, even for an acknowledged deferred turn.
+        let transitioning =
+            !t.is_null() && !terminal(t) && (t["adoptionDeferred"] != true || adopted);
         let ready = owned
             && runtime.as_ref().is_some_and(|r| {
                 r["executionState"] == "active"
