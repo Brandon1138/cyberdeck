@@ -41,7 +41,7 @@ describe("worker provider capabilities", () => {
       expect.objectContaining({
         provider: "antigravity",
         models: ["gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high"],
-        efforts: ["low", "medium", "high"],
+        efforts: ["low", "medium", "high", "xhigh", "max"],
         approvalModes: ["prompt"],
       }),
     ]);

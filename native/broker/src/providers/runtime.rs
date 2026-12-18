@@ -154,6 +154,9 @@ impl ProviderSessionAdapter for AntigravityProviderAdapter {
     fn prepare_launch<'a>(&'a self, s: &'a Value, _: &'a LaunchPlan) -> Task<'a> {
         Box::pin(async move { Ok(self.prepare_launch(s).await?) })
     }
+    fn cleanup_launch<'a>(&'a self, s: &'a Value) -> Task<'a> {
+        Box::pin(async move { Ok(self.cleanup_launch(s).await?) })
+    }
 }
 
 // Cursor's verifier uses byte offsets into snapshots across paced writes.
@@ -342,18 +345,22 @@ pub fn register_providers(
                 .map_err(store_error)
         }),
     }));
+    let cursor_mcp = ext::CyberdeckMcpLaunch {
+        node_path: node_path.clone(),
+        cli_path: cli_path.clone(),
+    };
     registry.register_adapter(Arc::new(CursorProviderAdapter {
         source: source.clone(),
-        state_directory,
-        mcp: Some(ext::CyberdeckMcpLaunch {
-            node_path,
-            cli_path,
-        }),
+        state_directory: state_directory.clone(),
+        mcp: Some(cursor_mcp.clone()),
         ..Default::default()
     }));
     registry.register_adapter(Arc::new(AntigravityProviderAdapter {
         source,
         workspace_trust: Arc::new(AntigravityWorkspaceTrust::for_home(home)),
+        mcp: Some(cursor_mcp),
+        state_directory,
+        directory: None,
     }));
     Ok(())
 }

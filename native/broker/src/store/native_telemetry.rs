@@ -3,6 +3,86 @@
 use super::wire;
 use crate::jsjson::number as numeric;
 use serde_json::{Value, json};
+use std::{fs, path::Path};
+
+const EFFORTS: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+pub fn antigravity_model(frame: &Value) -> Option<Value> {
+    if frame["type"] != "PLANNER_RESPONSE" || frame["source"] != "MODEL" {
+        return None;
+    }
+    let text = wire::trim(frame["model"].as_str()?);
+    if text.is_empty() {
+        return None;
+    }
+    let mut row = json!({"model": text});
+    let explicit = frame["effort"].as_str().filter(|e| EFFORTS.contains(e));
+    let slug = text
+        .rsplit_once('-')
+        .map(|(_, suffix)| suffix)
+        .filter(|e| EFFORTS.contains(e));
+    if let Some(effort) = explicit.or(slug) {
+        row["effort"] = effort.into();
+    }
+    if frame["created_at"].is_string() {
+        row["observedAt"] = frame["created_at"].clone();
+    }
+    Some(row)
+}
+
+pub fn read_antigravity_observed_model(
+    state_root: &Path,
+    session_id: &str,
+    cwd: &str,
+) -> Option<Value> {
+    if session_id.is_empty() || session_id.contains('/') || matches!(session_id, "." | "..") {
+        return None;
+    }
+    let dir = state_root.join("threads/antigravity-conversations");
+    let body = fs::read_to_string(dir.join(format!("{session_id}.json"))).ok()?;
+    let binding = crate::jsjson::document(&body).ok()?;
+    if binding["sessionId"].as_str() != Some(session_id) || binding["cwd"].as_str() != Some(cwd) {
+        return None;
+    }
+    let transcript = binding["transcriptPath"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    for entry in fs::read_dir(&dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(other_body) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(other) = crate::jsjson::document(&other_body) else {
+            continue;
+        };
+        if other["sessionId"].as_str() != Some(session_id)
+            && other["transcriptPath"].as_str() == Some(transcript)
+        {
+            return None;
+        }
+    }
+    let mut observed = None;
+    let _ = super::complete_jsonl_lines(Path::new(transcript), |line, _| {
+        if let Ok(frame) = crate::jsjson::document(line)
+            && let Some(found) = antigravity_model(&frame)
+        {
+            observed = Some(found);
+        }
+        Ok(())
+    });
+    observed
+}
 
 pub(super) fn model(frame: &Value, codex: bool) -> Option<Value> {
     let (model, effort) = if codex && frame["type"] == "turn_context" {

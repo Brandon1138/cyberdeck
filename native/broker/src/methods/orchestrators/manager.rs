@@ -77,7 +77,7 @@ fn scope(p: &Value) -> Value {
     }
 }
 fn supported(provider: &str) -> Result<(), RpcError> {
-    if matches!(provider, "claude" | "codex" | "cursor") {
+    if matches!(provider, "claude" | "codex" | "cursor" | "antigravity") {
         Ok(())
     } else {
         Err(RpcError::new(
@@ -187,7 +187,7 @@ impl Live {
             ],
         );
         self.approval(&mut req, true)?;
-        let sandbox = if provider == "cursor" {
+        let sandbox = if matches!(provider, "cursor" | "antigravity") {
             "read-only"
         } else {
             "workspace-write"
@@ -242,7 +242,7 @@ impl Live {
         let live = self.clone();
         let actor = text(&p["actorSessionId"]);
         let receipt = instruction.map(str::to_owned);
-        let native = matches!(text(&p["provider"]), "claude" | "codex");
+        let native = matches!(text(&p["provider"]), "claude" | "codex" | "antigravity");
         let hook = Hook::new(self, actor, move |record| {
             let p = &p_copy;
             OrchestratorStore::with_binding_authority(&live.shared.ctx.state_dir,||{

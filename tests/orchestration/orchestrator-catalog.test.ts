@@ -47,4 +47,42 @@ describe("orchestrator catalog cursor discovery", () => {
     expect(cursor?.models).toEqual(STORED_CURSOR);
     expect(cursor?.fallbackReason).toBeUndefined();
   });
+
+  it("replaces stored Antigravity slugs from a live agy query and narrows effort-suffixed slugs", () => {
+    const agyQuery: ResolvedWorkerCapability = {
+      ...fallbackWorkerCapabilities("unused", "antigravity")[0]!,
+      source: "provider-query",
+      models: ["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon"],
+      modelLabels: {
+        "gemini-4-neon-xhigh": "Gemini 4 Neon (XHigh)",
+        "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+      },
+      observedAt: "2026-12-18T16:00:00.000Z",
+    };
+    const agy = orchestratorCatalog([agyQuery]).find((entry) => entry.provider === "antigravity");
+    expect(agy).toMatchObject({
+      models: ["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon"],
+      modelLabels: {
+        "gemini-4-neon-xhigh": "Gemini 4 Neon (XHigh)",
+        "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+      },
+      modelEfforts: {
+        "gemini-4-neon-xhigh": ["xhigh"],
+        "gemini-pro-orchestrator-neon": ["low", "medium", "high", "xhigh", "max"],
+      },
+    });
+    expect(agy?.fallbackReason).toBeUndefined();
+  });
+
+  it("keeps stored Antigravity slugs and surfaces fallbackReason when discovery fails", () => {
+    const fallback = fallbackWorkerCapabilities("agy models failed: timeout", "antigravity")[0]!;
+    const agy = orchestratorCatalog([fallback]).find((entry) => entry.provider === "antigravity");
+    expect(agy?.models).toEqual([
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-4-carbon-high",
+      "gemini-4-hydrogen-high",
+    ]);
+    expect(agy?.fallbackReason).toBe("agy models failed: timeout");
+  });
 });

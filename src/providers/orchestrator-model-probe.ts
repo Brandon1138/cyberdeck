@@ -7,27 +7,27 @@ import {
 import { CodexOrchestratorModelProbe } from "./codex-orchestrator-model-probe.js";
 
 /**
- * Orchestrator model discovery for the two providers that can host an Orc and can be asked.
+ * Orchestrator model discovery for the providers that can host an Orc and can be asked.
  *
  * Codex stays on its first-party probe, because a worker listing may be routed through a proxy.
- * Cursor asks `agent models` through the same parser workers use. Claude has no listing command,
- * and Antigravity cannot host the MCP server, so neither is spawned.
+ * Cursor (`agent models`) and Antigravity (`agy models`) share the CLI listing parser workers use.
+ * Claude has no listing command, so it is never spawned.
  */
 export class OrchestratorModelProbe implements ProviderModelProbe {
   private readonly codexProbe: ProviderModelProbe;
-  private readonly cursorProbe: ProviderModelProbe;
+  private readonly cliProbe: ProviderModelProbe;
 
   constructor(
     codexProbe?: ProviderModelProbe,
-    cursorProbe?: ProviderModelProbe,
+    cliProbe?: ProviderModelProbe,
   ) {
     this.codexProbe = codexProbe ?? new CodexOrchestratorModelProbe();
-    this.cursorProbe = cursorProbe ?? new CliProviderModelProbe();
+    this.cliProbe = cliProbe ?? new CliProviderModelProbe();
   }
 
   async list(provider: ProviderId): Promise<ProviderModelListing> {
     if (provider === "codex") return this.codexProbe.list(provider);
-    if (provider === "cursor") return this.cursorProbe.list(provider);
+    if (provider === "cursor" || provider === "antigravity") return this.cliProbe.list(provider);
     return { unavailable: `${provider} has no orchestrator model discovery` };
   }
 }

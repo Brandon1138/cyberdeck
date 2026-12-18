@@ -83,15 +83,36 @@ impl ProviderModelProbe for CursorModelProbe<'_> {
         }
     }
 }
+pub struct AntigravityModelProbe<'a>(pub &'a dyn CommandRunner);
+impl ProviderModelProbe for AntigravityModelProbe<'_> {
+    fn list(&self, provider: &str) -> Value {
+        if provider != "antigravity" {
+            return unavailable(provider);
+        }
+        match self.0.run(CommandRequest {
+            executable: "agy",
+            args: &["models"],
+            cwd: "/",
+            env: None,
+            timeout_ms: 10000,
+            max_buffer: 8 * 1024 * 1024,
+        }) {
+            Err(err) => json!({"unavailable":format!("agy models failed: {}",err.message)}),
+            Ok(output) => listing(parse_model_listing(&output), "agy models"),
+        }
+    }
+}
 pub struct OrchestratorModelProbe<'a> {
     pub codex: &'a dyn ProviderModelProbe,
     pub cursor: &'a dyn ProviderModelProbe,
+    pub antigravity: &'a dyn ProviderModelProbe,
 }
 impl ProviderModelProbe for OrchestratorModelProbe<'_> {
     fn list(&self, provider: &str) -> Value {
         match provider {
             "codex" => self.codex.list(provider),
             "cursor" => self.cursor.list(provider),
+            "antigravity" => self.antigravity.list(provider),
             _ => unavailable(provider),
         }
     }

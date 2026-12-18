@@ -78,6 +78,7 @@ fn remote_control(provider: &str) -> String {
     match provider {
         "claude"=>"Launched with Claude Remote Control; it appears in the operator's phone session list once its first turn starts. The broker does not observe the link itself.".into(),
         "codex"=>"Launched with Codex remote control through its managed app-server; open it from the Codex app. The broker does not observe the link itself.".into(),
+        "antigravity"=>"Launched with Antigravity Remote Control; open it from your phone or another device via the link printed at startup. The broker does not observe the link itself.".into(),
         _=>format!("{provider} orchestrators have no phone-reachable surface; open this peer from Fleet on the machine."),
     }
 }

@@ -177,8 +177,11 @@ fn is_waiting(provider: &str, line: &str) -> bool {
                 })
         }
         "antigravity" => {
-            starts_word(&line.to_ascii_lowercase(), "? for shortcuts")
-                || line.to_ascii_lowercase().starts_with("> plan mode:")
+            let lower = line.to_ascii_lowercase();
+            starts_word(&lower, "? for shortcuts")
+                || lower.starts_with("> plan mode:")
+                || lower.starts_with("> auto mode:")
+                || lower.starts_with("> accept edits mode:")
         }
         _ => false,
     }

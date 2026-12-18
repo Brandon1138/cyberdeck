@@ -217,10 +217,14 @@ describe("Antigravity command construction", () => {
     ]);
   });
 
-  it("rejects effort values outside agy's documented low-medium-high range", () => {
-    expect(() => buildAntigravityInteractiveCommand({
+  it("rejects effort values outside agy's documented low-medium-high-xhigh-max range", () => {
+    expect(buildAntigravityInteractiveCommand({
       ...request().request,
       effort: "xhigh",
+    }).args).toContain("xhigh");
+    expect(() => buildAntigravityInteractiveCommand({
+      ...request().request,
+      effort: "ultra",
     })).toThrow(expect.objectContaining({ code: "ANTIGRAVITY_LAUNCH_UNSAFE" }));
   });
 
@@ -324,7 +328,9 @@ describe("Antigravity capability evidence", () => {
     expect(antigravityCapability("structured-streaming")?.support).toBe("unsupported");
     expect(antigravityCapability("workspace-write")?.support).toBe("unsupported");
     expect(antigravityCapability("agent-selection-from-contract")?.support).toBe("unsupported");
-    expect(antigravityCapability("conversation-resume")?.support).toBe("live-unverified");
+    expect(antigravityCapability("conversation-resume")?.support).toBe("supported");
+    expect(antigravityCapability("mcp-hosting")?.support).toBe("supported");
+    expect(antigravityCapability("orchestrator-remote-control")?.support).toBe("supported");
     expect(antigravityCapability("plain-text-result-interpretation")?.support).toBe(
       "live-unverified",
     );

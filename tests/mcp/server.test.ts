@@ -319,7 +319,7 @@ describe("Cyberdeck MCP server", () => {
     }))?.result as { tools: Array<{ name: string; description: string; inputSchema: JsonSchema }> };
     const create = listed.tools.find(({ name }) => name === "cyberdeck_orchestrator_create");
     // Only providers the orchestrator catalog can host the MCP server in; never Antigravity.
-    expect(create?.inputSchema.properties?.provider?.enum).toEqual(["codex", "claude", "cursor"]);
+    expect(create?.inputSchema.properties?.provider?.enum).toEqual(["codex", "claude", "cursor", "antigravity"]);
     expect(create?.inputSchema.required).toEqual(["provider", "model", "cwd", "reason"]);
     expect(create?.inputSchema.properties?.approval).toEqual({
       type: "object",

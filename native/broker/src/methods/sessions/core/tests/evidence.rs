@@ -156,3 +156,60 @@ async fn host_continuity_only_records_complete_bound_messages_once() {
     assert_eq!(read(&input), rows);
     core.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_preview_fast_path_still_reads_observed_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path());
+    let core = reg.sessions().unwrap();
+    let mut row = retained(dir.path());
+    row["provider"] = "antigravity".into();
+    let id = text(&row["id"]).to_owned();
+    let cwd = text(&row["cwd"]).to_owned();
+    let session = core.registry().insert(row, false).unwrap();
+
+    let transcript = dir.path().join("agy-transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\"created_at\":\"2026-12-18T17:00:00Z\"}\n",
+    )
+    .unwrap();
+    let bindings = dir.path().join("threads/antigravity-conversations");
+    std::fs::create_dir_all(&bindings).unwrap();
+    std::fs::write(
+        bindings.join(format!("{id}.json")),
+        json!({
+            "sessionId": id,
+            "nativeSessionId": "conv-agy-preview",
+            "transcriptPath": transcript.to_string_lossy(),
+            "cwd": cwd,
+            "observedAt": "2026-12-18T17:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (epoch, revision) = {
+        let r = session.lock();
+        (r.epoch, r.revision)
+    };
+    core.refresh_preview(
+        &session,
+        epoch,
+        revision,
+        vec![json!({"text": "Completed the task."})],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let observed = session.lock().record["observedModel"].clone();
+    assert_eq!(observed["model"], "gemini-4-neon-xhigh");
+    assert_eq!(observed["effort"], "xhigh");
+    assert_eq!(
+        session.lock().record["latestPreview"],
+        "Completed the task."
+    );
+    session.lock().record["executionState"] = "completed".into();
+    core.shutdown().await.unwrap();
+}
