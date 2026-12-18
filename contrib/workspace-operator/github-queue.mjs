@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { brokerRpc, createRunner } from "./operator.mjs";
+import { brokerRpc, codexSelection, createRunner } from "./operator.mjs";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const heading = "501 workspace job ";
@@ -19,12 +19,13 @@ export function readJob(issue, dispatcherId, now = Date.now()) {
       typeof issue.body !== "string" || issue.body.length > 4200) return null;
   try {
     const body = JSON.parse(issue.body), expires = Date.parse(body.expiresAt), created = Date.parse(issue.created_at);
-    if (Object.keys(body).sort().join(",") !== "brief,expiresAt,id,kind" ||
-        body.kind !== "cyberdeck-job-v1" || !isUuid(body.id) || issue.title !== heading + body.id ||
+    const selection=codexSelection(body.selection);
+    if (Object.keys(body).sort().join(",") !== "brief,expiresAt,id,kind,selection" || !selection ||
+        body.kind !== "cyberdeck-job-v2" || !isUuid(body.id) || issue.title !== heading + body.id ||
         typeof body.brief !== "string" || !body.brief.trim() || body.brief.length > 2000 ||
         !Number.isFinite(expires) || !Number.isFinite(created) || expires <= now ||
         created > now + 60_000 || expires > created + nowLifetime) return null;
-    return { id: body.id, brief: body.brief, expiresAt: body.expiresAt, number: issue.number };
+    return { id: body.id, brief: body.brief, selection, expiresAt: body.expiresAt, number: issue.number };
   } catch { return null; }
 }
 
@@ -90,11 +91,14 @@ export function createPump({ transportDb, dispatcherId, api, runner, clock = Dat
   const db=new DatabaseSync(transportDb);
   db.exec(`PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS issue_jobs(id TEXT PRIMARY KEY, number INTEGER NOT NULL,
-      brief TEXT NOT NULL, session_id TEXT, state TEXT NOT NULL, result TEXT) STRICT;
+      brief TEXT NOT NULL, selection TEXT, session_id TEXT, state TEXT NOT NULL, result TEXT) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS one_issue_active ON issue_jobs((1)) WHERE state IN ('active','unknown');`);
+  if (!db.prepare("PRAGMA table_info(issue_jobs)").all().some(c=>c.name==="selection")) {
+    db.exec("ALTER TABLE issue_jobs ADD COLUMN selection TEXT");
+  }
   const active=db.prepare("SELECT * FROM issue_jobs WHERE state IN ('active','unknown')");
   const known=db.prepare("SELECT 1 FROM issue_jobs WHERE id=?");
-  const save=db.prepare("INSERT INTO issue_jobs(id,number,brief,state) VALUES(?,?,?,'active')");
+  const save=db.prepare("INSERT INTO issue_jobs(id,number,brief,selection,state) VALUES(?,?,?,?,'active')");
   const setSession=db.prepare("UPDATE issue_jobs SET session_id=? WHERE id=? AND (session_id IS NULL OR session_id=?)");
   const setResult=db.prepare("UPDATE issue_jobs SET result=? WHERE id=?");
   const end=db.prepare("UPDATE issue_jobs SET state=? WHERE id=?");
@@ -108,12 +112,15 @@ export function createPump({ transportDb, dispatcherId, api, runner, clock = Dat
         const issues=await api.list();
         const job=issues.map(x=>readJob(x,dispatcherId,clock())).find(j=>j&&!known.get(j.id));
         if (!job) return "idle";
-        try { save.run(job.id,job.number,job.brief); } catch { return "busy"; }
+        try { save.run(job.id,job.number,job.brief,JSON.stringify(job.selection)); } catch { return "busy"; }
         row=active.get();
       }
-      let result=row.result && JSON.parse(row.result);
+      const selection = row.selection ? codexSelection(JSON.parse(row.selection)) : null;
+      // Do not resume a legacy GitHub issue with implicit provider defaults.
+      let result=row.result ? JSON.parse(row.result) : selection ? null : {status:"unknown",text:""};
+      if (!selection && !row.result) setResult.run(JSON.stringify(result),row.id);
       if (!result) {
-        result=await runner.run({id:row.id,brief:row.brief,sessionId:row.session_id},async(sessionId)=>{
+        result=await runner.run({id:row.id,brief:row.brief,sessionId:row.session_id,selection},async(sessionId)=>{
           if (!isUuid(sessionId) || !setSession.run(sessionId,row.id,sessionId).changes) {
             throw new Error("Unexpected native session ID");
           }
@@ -123,7 +130,7 @@ export function createPump({ transportDb, dispatcherId, api, runner, clock = Dat
         setResult.run(JSON.stringify(result),row.id);
         row=active.get();
       }
-      await api.publish(row.number,{ id:row.id, sessionId:row.session_id, status:result.status, text:result.text });
+      await api.publish(row.number,{ id:row.id, sessionId:row.session_id, status:result.status, text:result.text, selection });
       end.run(result.status==="unknown"?"unknown":"finished",row.id);
       return result.status==="unknown"?"paused":"finished";
     },

@@ -12,7 +12,7 @@ const build=()=> {
   const id=randomUUID();
   return {number:3,state:"open",title:"501 workspace job "+id,user:{id:writer},
     created_at:new Date(now).toISOString(),
-    body:JSON.stringify({kind:"cyberdeck-job-v1",id,brief:"Review a test",expiresAt:new Date(now+60000).toISOString()})};
+    body:JSON.stringify({kind:"cyberdeck-job-v2",id,selection:{provider:"codex",model:"gpt-6.3-astra",effort:"medium"},brief:"Review a test",expiresAt:new Date(now+60000).toISOString()})};
 };
 async function asPump(t,f) {
   const root=await mkdtemp(join(tmpdir(),"gh-cd-"));
@@ -24,7 +24,10 @@ async function asPump(t,f) {
 
 test("only exact unexpired approved-account issue envelopes are jobs",()=>{
   const issue=build();
-  assert.ok(readJob(issue,writer,now));
+  assert.equal(readJob(issue,writer,now).selection.effort,"medium");
+  const parsed=JSON.parse(issue.body);
+  assert.equal(readJob({...issue,body:JSON.stringify({...parsed,selection:undefined})},writer,now),null);
+  assert.equal(readJob({...issue,body:JSON.stringify({...parsed,selection:{...parsed.selection,provider:"cursor"}})},writer,now),null);
   assert.equal(readJob({...issue,user:{id:7}},writer,now),null);
   assert.equal(readJob({...issue,pull_request:{}},writer,now),null);
   assert.equal(readJob({...issue,body:issue.body.slice(0,-1)+',"cwd":"/"}'},writer,now),null);

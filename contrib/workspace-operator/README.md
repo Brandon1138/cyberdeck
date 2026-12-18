@@ -130,8 +130,12 @@ API key for Codex.
    `node github-queue.mjs` process. Stop it to pause new pickups.
 3. For each task after owner approval, create an issue titled
    `501 workspace job <uuid>`, where the body is raw JSON with exactly
-   `kind: "cyberdeck-job-v1"`, `id: "<same uuid>"`, `brief: "<approved brief>"`,
-   and `expiresAt: "<ISO UTC date-time>"`. The time must not exceed one hour
+   `kind: "cyberdeck-job-v2"`, `id: "<same uuid>"`, `brief: "<approved brief>"`,
+   `selection: {"provider":"codex","model":"<exact model ID>","effort":"medium"}`,
+   and `expiresAt: "<ISO UTC date-time>"`. The user chooses the plan and model
+   before enqueue. GitHub mode accepts Codex at low, medium, or high only and
+   refuses implicit defaults. The broker still validates availability; an
+   unconfirmed or substituted selection pauses the queue without a retry. The time must not exceed one hour
    from GitHub issue creation. Do not edit the issue after submission; the
    Mac saves the accepted brief locally and does not reread it into the
    running job. Look up the same ID before considering a replacement.

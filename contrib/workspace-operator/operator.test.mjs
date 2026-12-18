@@ -21,7 +21,8 @@ async function setup(t, overrides={}) {
       scope:overrides.fleet?{kind:"fleet"}:{kind:"workspace",cwd:root},familyKey:"workspace:"+root,capabilities:["worker.start"]};
     if(method==="agent.worker.startMany"){
       if(overrides.lost)throw Error("transport lost");
-      return [{ok:true,sessionId,provider:"codex",completionTarget:1}];
+      return [{ok:true,sessionId,provider:"codex",completionTarget:1,
+        model:params.workers[0].model,effort:overrides.actualEffort??params.workers[0].effort}];
     }
     if(method==="agent.worker.wait"){
       if(overrides.waitResume&&!reads++)return {wait:{state:"incomplete",resume:{waitId}},results:[]};
@@ -96,4 +97,17 @@ test("fleet actor and blocked approval never launch extra work",async t=>{
   await other.api("/jobs",j);await other.api("/mac/next",{},true);
   assert.equal((await other.runner.run(j,other.observe)).status,"unknown");
   assert.deepEqual(other.calls.map(x=>x.method),["agent.actor.describe","agent.worker.startMany","agent.worker.wait"]);
+});
+
+
+test("forward exact Codex selection; a different broker effort does not count as success",async t=>{
+  const selected={provider:"codex",model:"gpt-6.3-astra",effort:"medium"};
+  for (const [actualEffort,status] of [["medium","completed"],["low","unknown"]]) {
+    const f=await setup(t,{actualEffort});
+    const result=await f.runner.run({id:f.id,brief:"Review a test",selection:selected},async()=>{});
+    assert.equal(result.status,status);
+    const sent=f.calls.find(c=>c.method==="agent.worker.startMany").params.workers[0];
+    assert.deepEqual({provider:sent.provider,model:sent.model,effort:sent.effort},selected);
+    assert.equal(f.calls.some(c=>c.method==="agent.worker.wait"),status==="completed");
+  }
 });

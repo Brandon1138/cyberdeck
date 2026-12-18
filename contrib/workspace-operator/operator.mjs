@@ -17,6 +17,12 @@ const sha = (x) => createHash("sha256").update(x).digest();
 const valid = (v, re) => typeof v === "string" && re.test(v);
 const keys = (v, expected) => !!v && typeof v === "object" && !Array.isArray(v) &&
   Object.keys(v).sort().join(",") === expected;
+export function codexSelection(v) {
+  if (!keys(v, "effort,model,provider") || v.provider !== "codex" ||
+      !valid(v.model,/^gpt-[a-z0-9][a-z0-9.-]{1,63}$/) ||
+      !["low","medium","high"].includes(v.effort)) return null;
+  return { provider:v.provider, model:v.model, effort:v.effort };
+}
 class BadRequest extends Error {}
 async function readJson(req) {
   if (req.headers["content-type"]?.split(";")[0] !== "application/json") throw new BadRequest();
@@ -148,7 +154,9 @@ export function createRunner({ receiptDb, actorId, root, rpc }) {
   const result = (status, text = "") => ({status,text});
   async function run(job, observe) {
     if (!valid(job?.id, uuid) || typeof job.brief !== "string" || !job.brief.trim() || job.brief.length > 2000) throw new BadRequest();
-    const digest = sha(job.brief).toString("hex");
+    const selected = job.selection === undefined ? undefined : codexSelection(job.selection);
+    if (selected === null) return result("rejected");
+    const digest = sha(selected ? JSON.stringify({brief:job.brief,selection:selected}) : job.brief).toString("hex");
     let row = get.get(job.id);
     if (row && row.digest !== digest) return result("unknown");
     if (row?.result) {
@@ -167,7 +175,7 @@ export function createRunner({ receiptDb, actorId, root, rpc }) {
       let launched;
       try {
         const batch = await rpc("agent.worker.startMany",{actorSessionId:actorId,workers:[{
-          provider:"codex",cwd:root,sandbox:"read-only",approvalMode:"prompt",
+          provider:"codex",...(selected ?? {}),cwd:root,sandbox:"read-only",approvalMode:"prompt",
           name:"501 workspace job "+job.id,
           prompt:"Perform only this operator-approved task, in this workspace. Do not modify files, access other projects, use secrets, or send external messages. Return a brief result.\n\n"+job.brief,
           budget:{resource:"session",allocation:{unit:"wall-clock-ms",amount:budgetMs}},
@@ -190,6 +198,11 @@ export function createRunner({ receiptDb, actorId, root, rpc }) {
         return finalize(result("unknown"));
       }
       save.run(launched.sessionId,launched.completionTarget,job.id);
+      if (selected && (launched.model !== selected.model || launched.effort !== selected.effort)) {
+        const unknown = finalize(result("unknown"));
+        await observe(launched.sessionId);
+        return unknown;
+      }
       row = get.get(job.id);
     }
     if (!row.session_id || (job.sessionId && job.sessionId !== row.session_id)) return finalize(result("unknown"));
