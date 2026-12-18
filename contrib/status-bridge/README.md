@@ -106,3 +106,54 @@ before the launch call, and the poller exits after one claim or a bounded wait. 
 observation fails, check the receipt and broker locally before explicitly arming a fresh one.
 No hosted service, automatic startup, live provider verification, or workspace-write mode
 is included in this pilot.
+
+## 501 pilot: one approved Cyberdeck regression-test review
+
+This is a distinct, opt-in action. It is not a general remote prompt or terminal
+tool. It asks a read-only Cursor Composer Scout to inspect the Codex persistent
+composer footer and relevant tests at Cyberdeck commit
+`812f5b11ba06ca9d7ab4b35dba21fc964792f0b0`. It must not edit files or run tests.
+One Scout can consume Cursor usage; the broker wall-clock budget is 90 seconds,
+not a token or spending cap. The operator must explicitly approve the live run.
+
+1. Use a fresh, clean checkout of the public repo at that exact commit. The
+   bridge code and checkout being reviewed are separate. In Cyberdeck, select
+   a dedicated actor for 501 whose broker binding is **workspace** scope for
+   this exact checkout; record its session ID. This prototype does not create
+   that actor or change its grant. It refuses Fleet/resident bindings and never
+   looks up or acts as Strigoi. Only this fixed read-only Scout capability is
+   exposed by the poller, regardless of what other grants the local actor has.
+2. Confirm `scout-egress status --root /absolute/repository` and grant read-only
+   Cursor Scout access to that exact root only if separately approved. The
+   broker's egress scope is the checkout, not a file-level sandbox. Do not use
+   a private checkout or one containing local material. Revoke a trial-only
+   grant after the run. The review does not change policy.
+3. Pick one fresh dispatch ID (`Date.now() + "-" + crypto.randomUUID()`).
+   After approval, arm the queue and Mac poller with that exact
+   `BRIDGE_REVIEW_JOB_ID`. Set `BRIDGE_REVIEW_WORKER_TOKEN` on both sides, a
+   separate secret from every existing role. The Mac also needs
+   `BRIDGE_REVIEW_ACTOR` (the workspace actor's session ID),
+   `BRIDGE_REVIEW_ROOT`, and `BRIDGE_REVIEW_RECEIPT` (an unused absolute path
+   inside an owner-only directory). Use the existing HTTPS origin and broker
+   socket settings. Like the other pilot modes, the operator starts
+   `node contrib/status-bridge/bridge.mjs review-worker` manually. No
+   installer, remote configuration, standing authorization, or broker
+   restart is part of this change.
+4. Via the private dispatcher, POST `{ "id": "<approved-id>", "kind": "persistent-footer-review" }`
+   to `/v1/jobs`, then use `GET /v1/jobs/<approved-id>`. Keep the dispatcher
+   private; an unauthenticated route cannot arm a run. The Mac does not accept
+   a remote actor, repo, prompt, provider, or override. The queue checks the
+   same approval ID independently, and retries must keep that ID unchanged.
+
+A finished review returns its broker session ID and one bounded code:
+`typescript-test`, `rust-test`, `both-tests`, `covered`, or `inconclusive`.
+The actual evidence card remains local. The UI for worker status is not a
+review dispatcher. A one-use write-ahead receipt prevents a second launch.
+If the launch reply is lost, the poller tries to recover the exact attempt by
+its unique name, exact checkout, parent identity and verified Scout state.
+A retained start-failure row is not a review result. If no exact job can be
+recovered, report **launch unconfirmed** and investigate the same receipt and
+session history; never issue a replacement automatically. Stop the poller and
+remove the temporary queue after acceptance. A Mac/real-provider live run
+must separately prove arming, launch, result and cleanup; fixture coverage
+only exercises the control path.

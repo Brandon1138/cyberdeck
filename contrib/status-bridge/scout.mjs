@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { open, realpath, stat, lstat } from "node:fs/promises";
@@ -11,6 +13,38 @@ export const scoutFailures = Object.freeze([
   "launch-unconfirmed", "result-unavailable", "observation-timed-out",
 ]);
 export const scoutOutcomes = Object.freeze(["documented", "not-documented", "inconclusive"]);
+export const reviewKind = "persistent-footer-review";
+export const reviewCommit = "812f5b11ba06ca9d7ab4b35dba21fc964792f0b0";
+export const reviewOutcomes = Object.freeze(["typescript-test", "rust-test", "both-tests", "covered", "inconclusive"]);
+export const reviewFailures = Object.freeze([...scoutFailures, "actor-not-ready", "checkout-mismatch", "launch-failed"]);
+const reviewQuestion = "Do the existing Rust and TypeScript tests cover the Codex persistent-effort composer footer?";
+const reviewBrief = {
+  objective: reviewQuestion,
+  scope: [
+    "src/runtime/composer-state.ts", "tests/runtime/composer-state.test.ts", "tests/runtime/replay-digest.test.ts",
+    "native/broker/src/runtime/terminal/composer.rs", "native/broker/src/runtime/terminal/tests.rs",
+    "native/broker/src/runtime/observe/tests/adapter.rs",
+  ],
+  questions: [reviewQuestion],
+  stopCondition: "Read only the checked-out composer parser and its tests. Do not execute tests, edit files, follow links, or inspect other projects. " +
+    "Start FINDING with exactly one code on a line by itself: typescript-test, rust-test, both-tests, covered, or inconclusive. " +
+    "Use a gap code only for missing direct test coverage and covered only if both parsers have a direct test. " +
+    "Report observed evidence, not assumptions. Do not include secrets.",
+  budget: { maxWallClockMs: 90_000 },
+};
+const runFile = promisify(execFile);
+async function pinnedCheckout(cwd) {
+  const run = async (...args) => (await runFile("/usr/bin/git", ["--no-optional-locks", "-C", cwd, ...args], {
+    timeout: 3000, maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+  })).stdout.trim();
+  return await run("rev-parse", "--show-toplevel") === cwd &&
+    await run("rev-parse", "HEAD") === reviewCommit &&
+    await run("-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all", "--ignored") === "";
+}
+function reviewFromCard(text) {
+  const code = /^QUESTION\r?\n[^\r\n]+\r?\n\r?\nVERDICT\r?\n[A-Z_]+\r?\n\r?\nBASIS\r?\ndirect-source\r?\n\r?\nFINDING\r?\n([a-z-]+)(?:\r?\n|$)/.exec(text)?.[1];
+  return reviewOutcomes.includes(code) ? code : "inconclusive";
+}
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const pause = 1500;
 const observationMs = 110_000;
@@ -100,9 +134,14 @@ async function readOwnedCard(artifactRoot, sessionId, reportedPath) {
  */
 export async function createScoutRunner({
   socketPath, root, receiptPath, artifactRoot = defaultArtifactRoot(), rpc, clock = Date.now, delay = sleep,
+  review, verifyCheckout = pinnedCheckout,
 }) {
   if (![socketPath, root, receiptPath, artifactRoot].every((p) => typeof p === "string" && isAbsolute(p))) {
     throw new Error("Set absolute broker socket, approved repository root, and one-use receipt path");
+  }
+  if (review && (!uuid.test(review.actorSessionId ?? "") ||
+      !/^\d{13}-[0-9a-f-]{36}$/.test(review.approvedJobId ?? ""))) {
+    throw new Error("Review requires a locally selected workspace actor and an approved job ID");
   }
   const cwd = await realpath(root);
   const parent = await stat(dirname(receiptPath));
@@ -112,27 +151,46 @@ export async function createScoutRunner({
   }
   const call = rpc ?? connectBroker(socketPath);
   return async (jobId) => {
+    const bad = (reason, sessionId) => review
+      ? { status: "review-unavailable", reason, ...(sessionId ? { sessionId } : {}) }
+      : failure(reason);
+    if (review && jobId !== review.approvedJobId) return bad("not-armed");
     let actorSessionId;
     try {
-      if (await realpath(root) !== cwd || !(await lstat(join(cwd, "README.md"))).isFile()) return failure("not-armed");
-    } catch { return failure("not-armed"); }
-    try {
-      const state = await call("strigoi.inspect", {}, 3000);
-      actorSessionId = state?.state?.activeBinding?.sessionId;
-      if (!["passive", "ready"].includes(state?.readiness) || state.ownership !== "owned" ||
-          state.state?.desired !== "enabled" || typeof actorSessionId !== "string" || !uuid.test(actorSessionId)) {
-        return failure("strigoi-not-ready");
-      }
-    } catch { return failure("strigoi-not-ready"); }
+      if (await realpath(root) !== cwd || !(await lstat(join(cwd, "README.md"))).isFile()) return bad("not-armed");
+    } catch { return bad("not-armed"); }
+    if (review) {
+      try {
+        if (!await verifyCheckout(cwd)) return bad("checkout-mismatch");
+      } catch { return bad("checkout-mismatch"); }
+      actorSessionId = review.actorSessionId;
+      try {
+        const actor = await call("agent.actor.describe", { actorSessionId }, 3000);
+        if (actor?.actorSessionId !== actorSessionId || actor.familyHolderSessionId !== actorSessionId ||
+            actor.status !== "bound" || actor.bound !== true || actor.executionState !== "active" ||
+            actor.scope?.kind !== "workspace" || actor.scope.cwd !== cwd ||
+            typeof actor.familyKey !== "string" || !actor.familyKey.startsWith("workspace:") ||
+            !actor.capabilities?.includes("worker.start")) return bad("actor-not-ready");
+      } catch { return bad("actor-not-ready"); }
+    } else {
+      try {
+        const state = await call("strigoi.inspect", {}, 3000);
+        actorSessionId = state?.state?.activeBinding?.sessionId;
+        if (!["passive", "ready"].includes(state?.readiness) || state.ownership !== "owned" ||
+            state.state?.desired !== "enabled" || typeof actorSessionId !== "string" || !uuid.test(actorSessionId)) {
+          return bad("strigoi-not-ready");
+        }
+      } catch { return bad("strigoi-not-ready"); }
+    }
 
     try {
       const approval = await call("scout.egress", { root: cwd }, 3000);
       if (approval?.enabled !== true || approval.root !== cwd || approval.grant?.root !== cwd ||
           approval.grant?.authority !== "operator" || approval.grant?.profile !== "scout" ||
           approval.grant?.provider !== "cursor" || approval.grant?.access !== "read-only") {
-        return failure("egress-not-granted");
+        return bad("egress-not-granted");
       }
-    } catch { return failure("egress-not-granted"); }
+    } catch { return bad("egress-not-granted"); }
 
     // The broker's start RPC is not idempotent. Persist a one-use marker before any launch attempt.
     // Even a timeout, interrupted process, or lost receipt must never submit a replacement.
@@ -144,45 +202,65 @@ export async function createScoutRunner({
         const directory = await open(dirname(receiptPath), "r");
         try { await directory.sync(); } finally { await directory.close(); }
       } finally { await marker.close(); }
-    } catch { return failure("not-armed"); }
+    } catch { return bad("not-armed"); }
 
+    const name = review ? "501 persistent footer review " + jobId : "501 README test-instructions pilot";
+    const expected = (row) => row?.profile === "scout" && row.provider === "cursor" &&
+      row.effectiveState?.permissions === "read-only" && row.effectiveState?.leasePolicy === "expire-and-discard";
     let sessionId;
     try {
       const started = await call("agent.worker.start", {
         actorSessionId, cwd, profile: "scout", leasePolicy: "expire-and-discard",
-        name: "501 README test-instructions pilot", brief: structuredClone(brief),
+        name, brief: structuredClone(review ? reviewBrief : brief),
       }, 45_000);
-      sessionId = started?.sessionId;
-      if (typeof sessionId !== "string" || !uuid.test(sessionId) ||
-          started.profile !== "scout" || started.provider !== "cursor" ||
-          started.effectiveState?.permissions !== "read-only" ||
-          started.effectiveState?.leasePolicy !== "expire-and-discard") return failure("launch-unconfirmed");
-      const marker = await open(receiptPath, "a");
+      if (typeof started?.sessionId === "string" && uuid.test(started.sessionId) && expected(started)) {
+        sessionId = started.sessionId;
+      }
+    } catch { /* The broker may have accepted the request. Never send it again. */ }
+    if (!sessionId && review) {
+      // Recover only the exact attempt, never an arbitrary row or a replacement launch.
+      try {
+        const rows = await call("session.list", {}, 3000);
+        const matches = Array.isArray(rows) ? rows.filter((row) =>
+          row.name === name && row.cwd === cwd && row.parentSessionId === actorSessionId &&
+          typeof row.id === "string" && uuid.test(row.id) && expected(row)) : [];
+        if (matches.length === 1) sessionId = matches[0].id;
+      } catch { /* Missing evidence does not establish that nothing ran. */ }
+    }
+    if (!sessionId) return bad("launch-unconfirmed");
+    try {
+      const marker = await open(receiptPath, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
       try { await marker.writeFile(JSON.stringify({ sessionId }) + "\n"); await marker.sync(); }
       finally { await marker.close(); }
-    } catch { return failure("launch-unconfirmed"); }
+    } catch { return bad("launch-unconfirmed", sessionId); }
 
     const deadline = clock() + observationMs;
     for (let attempt = 0; attempt < Math.ceil(observationMs / pause) && clock() < deadline; attempt++) {
       try {
         const s = await call("local.worker.v1.snapshot", { schemaVersion: 1 }, 3000);
         const row = s?.schemaVersion === 1 && s.workers?.find((r) => r.sessionId === sessionId);
-        if (row && row.parent?.sessionId !== actorSessionId) return failure("result-unavailable");
+        if (row && row.parent?.sessionId !== actorSessionId) return bad("result-unavailable");
         if (row?.lifecycle?.terminal === true) {
           // agent.scout.read shares Strigoi's artifact cursor. The operator path must not advance it.
           const sessions = await call("session.list", {}, 3000);
           const worker = Array.isArray(sessions) && sessions.find((r) => r.id === sessionId);
+          if (review && worker?.scout?.launchFailure && expected(worker) &&
+              worker.parentSessionId === actorSessionId) return bad("launch-failed", sessionId);
           if (!worker || worker.profile !== "scout" || worker.parentSessionId !== actorSessionId ||
+              (review && (!expected(worker) || worker.name !== name || worker.cwd !== cwd)) ||
               worker.scout?.terminalState !== "complete" || worker.scout.reportState !== "complete") {
-            return failure("result-unavailable");
+            return bad("result-unavailable", sessionId);
           }
           const text = await readOwnedCard(artifactRoot, sessionId, worker.scout.reportPath);
+          if (review) return text
+            ? { status: "review-complete", sessionId, outcome: reviewFromCard(text) }
+            : bad("result-unavailable", sessionId);
           const outcome = text && outcomeFromCard(text);
           return outcome ? { status: "scout-complete", outcome } : failure("result-unavailable");
         }
-      } catch { return failure("result-unavailable"); }
+      } catch { return bad("result-unavailable", sessionId); }
       if (clock() < deadline) await delay(pause);
     }
-    return failure("observation-timed-out");
+    return bad("observation-timed-out", sessionId);
   };
 }

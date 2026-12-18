@@ -6,7 +6,7 @@ import { isAbsolute } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createScoutRunner, scoutKind, scoutFailures, scoutOutcomes } from "./scout.mjs";
+import { createScoutRunner, scoutKind, scoutFailures, scoutOutcomes, reviewKind, reviewOutcomes, reviewFailures } from "./scout.mjs";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const token = /^[a-f0-9]{64}$/;
@@ -48,7 +48,20 @@ async function readJson(req) {
   }
 }
 
+const validSessionId = (v) => typeof v === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
 function validatedResult(value, jobKind) {
+  if (jobKind === reviewKind) {
+    if (value?.status === "review-complete" && Object.keys(value).length === 3 &&
+        validSessionId(value.sessionId) && reviewOutcomes.includes(value.outcome)) {
+      return { status: value.status, sessionId: value.sessionId, outcome: value.outcome };
+    }
+    const hasSession = value?.sessionId !== undefined;
+    if (value?.status === "review-unavailable" && Object.keys(value).length === (hasSession ? 3 : 2) &&
+        reviewFailures.includes(value.reason) && (!hasSession || validSessionId(value.sessionId))) {
+      return { status: value.status, reason: value.reason, ...(hasSession ? { sessionId: value.sessionId } : {}) };
+    }
+    throw new BadRequest();
+  }
   if (jobKind === scoutKind) {
     if (value?.status === "scout-complete" && Object.keys(value).length === 2 &&
         scoutOutcomes.includes(value.outcome)) return { status: value.status, outcome: value.outcome };
@@ -66,12 +79,18 @@ function validatedResult(value, jobKind) {
   throw new BadRequest();
 }
 
-export function createQueue({ dbPath, dispatcherToken, workerToken, scoutWorkerToken, clock = Date.now }) {
+export function createQueue({ dbPath, dispatcherToken, workerToken, scoutWorkerToken, reviewWorkerToken, reviewJobId, clock = Date.now }) {
   assertToken(dispatcherToken);
   assertToken(workerToken);
   if (scoutWorkerToken !== undefined) assertToken(scoutWorkerToken);
-  if (dispatcherToken === workerToken || scoutWorkerToken === workerToken ||
-      scoutWorkerToken === dispatcherToken) throw new Error("Use different role tokens");
+  if (reviewWorkerToken !== undefined) assertToken(reviewWorkerToken);
+  if ((reviewWorkerToken !== undefined || reviewJobId !== undefined) &&
+      (reviewWorkerToken === undefined || !validId(reviewJobId))) {
+    throw new Error("Review mode requires its own token and one exact approved job ID");
+  }
+  const credentials = [dispatcherToken, workerToken, scoutWorkerToken, reviewWorkerToken].filter((v) => v !== undefined);
+  if (new Set(credentials).size !== credentials.length) throw new Error("Use different role tokens");
+  const reviewWorker = reviewWorkerToken === undefined ? null : digest("Bearer " + reviewWorkerToken);
   const scoutWorker = scoutWorkerToken === undefined ? null : digest("Bearer " + scoutWorkerToken);
   const dispatcher = digest("Bearer " + dispatcherToken);
   const worker = digest("Bearer " + workerToken);
@@ -91,7 +110,7 @@ export function createQueue({ dbPath, dispatcherToken, workerToken, scoutWorkerT
   const insert = db.prepare(`INSERT INTO bridge_jobs(id, created, deadline, state, kind)
     SELECT ?, ?, ?, 'queued', ? WHERE (SELECT COUNT(*) FROM bridge_jobs) < ? ON CONFLICT(id) DO NOTHING`);
   const claim = db.prepare(`UPDATE bridge_jobs SET state='running', deadline=?, claim_hash=?
-    WHERE id=(SELECT id FROM bridge_jobs WHERE state='queued' AND deadline>? AND kind=? ORDER BY created, id LIMIT 1)
+    WHERE id=(SELECT id FROM bridge_jobs WHERE state='queued' AND deadline>? AND kind=? AND (? IS NULL OR id=?) ORDER BY created, id LIMIT 1)
     RETURNING id`);
   const complete = db.prepare(`UPDATE bridge_jobs SET state='complete', result=?, claim_hash=NULL
     WHERE id=? AND state='running' AND deadline>? AND claim_hash=? AND kind=?`);
@@ -118,14 +137,18 @@ export function createQueue({ dbPath, dispatcherToken, workerToken, scoutWorkerT
       }
       const auth = req.headers.authorization;
       const isWorker = req.url === "/v1/claim" || req.url === "/v1/complete";
-      const workerKind = equals(auth, worker) ? kind : scoutWorker && equals(auth, scoutWorker) ? scoutKind : null;
+      const workerKind = equals(auth, worker) ? kind : scoutWorker && equals(auth, scoutWorker) ? scoutKind
+        : reviewWorker && equals(auth, reviewWorker) ? reviewKind : null;
       if (isWorker ? !workerKind : !equals(auth, dispatcher)) return send(401, { error: "unauthorized" });
 
       if (req.method === "POST" && req.url === "/v1/jobs") {
         const { id, kind: jobKind = kind, ...extra } = await readJson(req);
         if (!validId(id) || Object.keys(extra).length ||
-            (jobKind !== kind && jobKind !== scoutKind)) throw new BadRequest();
+            ![kind, scoutKind, reviewKind].includes(jobKind)) throw new BadRequest();
         if (jobKind === scoutKind && !scoutWorker) return send(403, { error: "scout-not-enabled" });
+        if (jobKind === reviewKind && (!reviewWorker || id !== reviewJobId)) {
+          return send(403, { error: "review-not-armed" });
+        }
         const now = clock();
         prune.run(now - retentionMs);
         expire.run(now);
@@ -151,7 +174,9 @@ export function createQueue({ dbPath, dispatcherToken, workerToken, scoutWorkerT
         const now = clock();
         expire.run(now);
         const claimToken = randomBytes(32).toString("hex");
-        const row = claim.get(now + (workerKind === scoutKind ? scoutClaimMs : claimMs), digest(claimToken), now, workerKind);
+        const eligibleId = workerKind === reviewKind ? reviewJobId : null;
+        const row = claim.get(now + (workerKind === kind ? claimMs : scoutClaimMs), digest(claimToken),
+          now, workerKind, eligibleId, eligibleId);
         return send(200, { job: row ? { id: row.id, kind: workerKind, claimToken } : null });
       }
       if (req.method === "POST" && req.url === "/v1/complete") {
@@ -215,8 +240,9 @@ export function readWorkerStatus(socketPath, connect = createConnection) {
   });
 }
 
-export function workerPoll({ queueUrl, workerToken, socketPath, connect, runScout }) {
-  const expectedKind = runScout === undefined ? kind : scoutKind;
+export function workerPoll({ queueUrl, workerToken, socketPath, connect, runScout, runReview }) {
+  if (runScout && runReview) throw new Error("Select one worker role");
+  const expectedKind = runReview ? reviewKind : runScout ? scoutKind : kind;
   assertToken(workerToken);
   if (!isAbsolute(socketPath ?? "")) throw new Error("Set an absolute Cyberdeck broker socket path");
   const url = new URL(queueUrl);
@@ -239,7 +265,8 @@ export function workerPoll({ queueUrl, workerToken, socketPath, connect, runScou
     if (job === null) return false;
     if (job?.kind !== expectedKind || !validId(job.id) ||
         !validToken(job.claimToken)) throw new Error("Invalid claim");
-    const result = await (runScout ? runScout(job.id) : readWorkerStatus(socketPath, connect));
+    const run = runReview ?? runScout;
+    const result = await (run ? run(job.id) : readWorkerStatus(socketPath, connect));
     await post("/v1/complete", { id: job.id, claimToken: job.claimToken, result });
     return true;
   };
@@ -252,7 +279,8 @@ async function main(mode, env) {
     const port = Number(env.BRIDGE_PORT ?? 8751);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid BRIDGE_PORT");
     createQueue({ dbPath: env.BRIDGE_DB, dispatcherToken: env.BRIDGE_DISPATCH_TOKEN,
-      workerToken: env.BRIDGE_WORKER_TOKEN, scoutWorkerToken: env.BRIDGE_SCOUT_WORKER_TOKEN }).listen(port, "127.0.0.1", () => {
+      workerToken: env.BRIDGE_WORKER_TOKEN, scoutWorkerToken: env.BRIDGE_SCOUT_WORKER_TOKEN,
+      reviewWorkerToken: env.BRIDGE_REVIEW_WORKER_TOKEN, reviewJobId: env.BRIDGE_REVIEW_JOB_ID }).listen(port, "127.0.0.1", () => {
       console.log("Status queue listening on loopback at port " + port);
     });
   } else if (mode === "worker") {
@@ -284,8 +312,22 @@ async function main(mode, env) {
       await sleep(3000);
     }
     console.log("No Scout was claimed; poller stopped");
+  } else if (mode === "review-worker") {
+    const socketPath = env.BRIDGE_BROKER_SOCKET;
+    const runReview = await createScoutRunner({
+      socketPath, root: env.BRIDGE_REVIEW_ROOT, receiptPath: env.BRIDGE_REVIEW_RECEIPT,
+      review: { actorSessionId: env.BRIDGE_REVIEW_ACTOR, approvedJobId: env.BRIDGE_REVIEW_JOB_ID },
+    });
+    const poll = workerPoll({ queueUrl: env.BRIDGE_URL, workerToken: env.BRIDGE_REVIEW_WORKER_TOKEN,
+      socketPath, runReview });
+    const deadline = Date.now() + queueMs;
+    while (Date.now() < deadline) {
+      if (await poll()) { console.log("Review result sent; poller stopped"); return; }
+      await sleep(3000);
+    }
+    console.log("No review was claimed; poller stopped");
   } else {
-    throw new Error("Usage: node bridge.mjs queue|worker|scout-worker");
+    throw new Error("Usage: node bridge.mjs queue|worker|scout-worker|review-worker");
   }
 }
 
