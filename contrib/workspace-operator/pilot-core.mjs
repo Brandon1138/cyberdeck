@@ -1,7 +1,8 @@
 // Outbound, opt-in conversational relay. Queue data can select a local alias,
-// never a broker method, launch grant, model, directory, executable or shell.
+// never a broker method, launch grant, directory, executable or shell.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { nameOK } from "./pilot-catalog.mjs";
 
 const execute = promisify(execFile);
 const lifetime = 15 * 60_000;
@@ -24,6 +25,24 @@ export function readCommand(issue, config, now = Date.now()) {
   if (cmd?.kind !== "cyberdeck-pilot-v1" || typeof cmd.id !== "string" || !uuid.test(cmd.id) ||
       issue.title !== prefix + cmd.id) return null;
   const keys = Object.keys(cmd).sort().join(",");
+  if (cmd.action === "models") {
+    if (keys === "action,id,kind") return cmd;
+    if (!nameOK(cmd.provider) || Object.keys(cmd).some(k=>!["action","id","kind","provider","search","page"].includes(k))) return null;
+    if (Object.hasOwn(cmd,"page") && (!Number.isSafeInteger(cmd.page) || cmd.page<0 || cmd.page>1000)) return null;
+    if (Object.hasOwn(cmd,"search") && (typeof cmd.search!=="string" || !/^[a-zA-Z0-9._-]{1,100}$/.test(cmd.search))) return null;
+    return cmd;
+  }
+  if (cmd.action === "status" && keys === "action,id,kind,target" && nameOK(cmd.target)) return cmd;
+  if (cmd.action === "result" && keys === "action,id,kind,requestId" &&
+      typeof cmd.requestId === "string" && uuid.test(cmd.requestId) && cmd.requestId !== cmd.id) return cmd;
+  if (["start-worker","start-orc"].includes(cmd.action)) {
+    if (Date.parse(issue.createdAt) < (config.direct?.armedAt ?? Infinity) ||
+        !["action,id,kind,model,provider,target,text,workspace","action,effort,id,kind,model,provider,target,text,workspace"].includes(keys) ||
+        ![cmd.provider,cmd.workspace,cmd.target].every(nameOK) || !clean(cmd.text) ||
+        typeof cmd.model!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(cmd.model) ||
+        (Object.hasOwn(cmd,"effort") && !nameOK(cmd.effort))) return null;
+    return cmd;
+  }
   if (cmd.action === "ping" || cmd.action === "status") {
     return keys === "action,id,kind" ? cmd : null;
   }
@@ -57,7 +76,7 @@ export function reply(ledger, id, status, raw) {
   if (!uuid.test(id) || !["reply","decision","progress"].includes(status) || !clean(raw))
     throw new Error("Provide a request ID, reply/decision/progress and 1–3000 safe characters");
   const entry = ledger.get(id);
-  if (!entry || !["message","request-orc"].includes(entry.command.action))
+  if (!entry || !["message","request-orc","start-worker","start-orc"].includes(entry.command.action))
     throw new Error("No matching request");
   return ledger.append(id, status, raw.trim(), status !== "progress");
 }
@@ -96,6 +115,22 @@ export function createDeck({ cyberdeckPath, targets, run = execute }) {
     });
   }
   return {
+    async rows() {
+      const value = JSON.parse(await cli(["list","--json"]));
+      const rows = Array.isArray(value) ? value : value.sessions;
+      if (!Array.isArray(rows)) throw new Error("Unexpected Fleet response");
+      return rows;
+    },
+    async launchWorker(plan) {
+      const args=["start","--provider",plan.provider,"--model",plan.model,
+        "--cwd",plan.cwd,"--name",plan.name,"--sandbox",plan.sandbox,"--approval-mode",plan.approvalMode];
+      if (plan.effort) args.push("--effort",plan.effort);
+      return cli(args);
+    },
+    async promptSession(id,message) {
+      if (!uuid.test(id)) throw new Error("Invalid session");
+      await cli(["send",id,message]);
+    },
     async status() {
       const out = [["strigoi", await resident().catch(() => "unknown")]];
       if (Object.keys(targets).length) out.push(...await peers().catch(() =>
@@ -124,12 +159,14 @@ export function createDeck({ cyberdeckPath, targets, run = execute }) {
   };
 }
 
-export function createRelay({ api, ledger, deck, config, replyCommand, clock = Date.now, warn = () => {} }) {
+export function createRelay({ api, ledger, deck, config, direct, replyCommand, clock = Date.now, warn = () => {} }) {
   function recover() {
     // A crash between reserving and recording the CLI result is ambiguous.
     // Reconcile in Fleet instead of sending the prompt twice.
     for (const { command, events } of ledger.unfinished()) {
-      if (!events.length) ledger.append(command.id, "unknown", "Relay restarted during handoff. Check this ID before any retry.");
+      const last = events.at(-1)?.packet.status;
+      if (!last || (command.action !== "start-orc" && ["started","sending"].includes(last)))
+        ledger.append(command.id, "unknown", "Relay restarted during handoff. Check this ID before any retry.");
     }
   }
 
@@ -139,7 +176,24 @@ export function createRelay({ api, ledger, deck, config, replyCommand, clock = D
     let rejection;
     let inboxOnly = false;
     let summary;
-    if (cmd.action === "status") summary = JSON.stringify(await deck.status());
+    if (direct?.handles(cmd)) {
+      await api.check(issue);
+      if (!readCommand(issue,config,clock()) || !ledger.reserve(issue,cmd)) return;
+      try { await direct.dispatch(cmd,issue); }
+      catch {
+        if (!ledger.get(cmd.id).events.at(-1)?.close)
+          ledger.append(cmd.id,"unknown","Unconfirmed operation. Check this ID before any retry.");
+        warn("dispatch",issue.number);
+      }
+      return;
+    }
+    if (["start-worker","start-orc","models","result"].includes(cmd.action) ||
+        (cmd.action==="status" && cmd.target)) return;
+    if (cmd.action === "status") {
+      const status = await deck.status();
+      if (direct) status.direct = await direct.roster();
+      summary = JSON.stringify(status);
+    }
     if (cmd.target) {
       if (cmd.inReplyTo) {
         const previous = ledger.get(cmd.inReplyTo);
@@ -190,6 +244,7 @@ export function createRelay({ api, ledger, deck, config, replyCommand, clock = D
 
   async function tick() {
     const issues = await api.list();
+    if (direct) await direct.collect();
     for (const issue of issues) {
       try { await admit(issue); } catch { warn("pickup",issue.number); }
     }

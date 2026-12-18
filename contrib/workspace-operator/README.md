@@ -1,9 +1,11 @@
 # Cyberdeck workspace operator
 
-For two-way phone conversations with Strigoi and selected Orcs, use the
-[501 relay](PILOT.md). It uses the owner's existing private Issues queue,
-separate commands and a separate local ledger. Status checks take no model
-turns. Neither of the following legacy job runners is required for the relay.
+Use the [501 phone relay](PILOT.md) to start and prompt Cyberdeck workers,
+request a Fleet Orc for individual operator approval, or talk to an existing
+Orc. The Mac can handle launches, follow-ups and result lookups directly.
+Only explicitly addressing Strigoi routes a message to the resident. The
+relay uses a dedicated private Issues queue and its own local ledger.
+Both legacy job runners below are independent of it.
 
 ## Legacy single-workspace jobs
 

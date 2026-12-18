@@ -7,6 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { alias, createDeck, createRelay, reply, uuid } from "./pilot-core.mjs";
 import { createGitHub } from "./pilot-github.mjs";
 import { openLedger } from "./pilot-ledger.mjs";
+import { loadDirect } from "./pilot-catalog.mjs";
+import { createDirect } from "./pilot-direct.mjs";
+import { listenForAnswers } from "./pilot-answer.mjs";
 
 function privateFile(path, directory = false) {
   const stat = lstatSync(path);
@@ -53,6 +56,8 @@ function acquire(root) {
 // Only the Mac operator can add a peer, by editing the local pin map.
 // Picking up a new roster must never redirect pending replies to another repo.
 export function refreshTargets(config, fresh) {
+  if (JSON.stringify(config.direct)!==JSON.stringify(fresh.direct))
+    throw new Error("Restart required for direct control changes");
   for (const key of ["repo","repoId","ownerId","ghPath","cyberdeckPath","armedAt"]) {
     if (fresh[key] !== config[key]) throw new Error("Restart required for configuration changes");
   }
@@ -77,16 +82,19 @@ export async function main([mode, root, ...args]) {
   if (!["check","run","reply","pending"].includes(mode) || args.length !== (mode === "reply" ? 2 : 0))
     throw new Error("Usage: pilot.mjs check|run|pending STATE or reply STATE ID reply|progress|decision");
   const config = readConfig(root);
+  const settings = loadDirect(root,config.direct);
   const deck = createDeck(config);
   const api = createGitHub(config);
   if (mode === "check") {
     await api.verify();
     const open = await api.list();
-    console.log(JSON.stringify({ privateQueue:true, open:open.length, targets:await deck.status() }));
+    console.log(JSON.stringify({ privateQueue:true, open:open.length, targets:await deck.status(),
+      direct:settings?.catalog.map(p=>p.provider) }));
     return;
   }
   const lock = mode === "run" ? acquire(root) : null;
   const ledger = openLedger(join(root, "pilot.sqlite"));
+  let answers;
   try {
     if (mode === "pending") {
       console.log(JSON.stringify({
@@ -102,7 +110,11 @@ export async function main([mode, root, ...args]) {
       return;
     }
     const replyCommand = [process.execPath,fileURLToPath(import.meta.url),"reply",root].map(quote).join(" ");
-    const relay = createRelay({ api, ledger, deck, config, replyCommand, warn:report });
+    const answerCommand = [process.execPath,fileURLToPath(new URL("./pilot-answer.mjs",import.meta.url)),
+      join(root,"answer.sock")].map(quote).join(" ");
+    const direct = settings ? createDirect({api,ledger,deck,config,settings,answerCommand,warn:report}) : null;
+    if (settings) answers = await listenForAnswers(root,{settings,ledger});
+    const relay = createRelay({ api, ledger, deck, config, direct, replyCommand, warn:report });
     relay.recover();
     let failures = 0, first = true;
     for (;;) {
@@ -119,6 +131,7 @@ export async function main([mode, root, ...args]) {
       await delay(Math.min(300_000, 15_000 * (2 ** failures)));
     }
   } finally {
+    answers?.close();
     ledger.close();
     lock?.close();
   }
