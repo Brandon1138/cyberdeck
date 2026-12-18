@@ -15,8 +15,10 @@ result lookup take no model turns. Address Strigoi only when requested.
 2. Use `models` for providers and workspace aliases. Use `models` with
    `provider` and an optional `search` to obtain exact model IDs and efforts.
    Check `approvalMode` and `sandbox` for the pinned worker policy. They
-   are read-only fields. Antigravity currently offers only prompt approval
-   through Cyberdeck, even if its own interface lists other modes.
+   are read-only fields. The updated broker starts interactive Antigravity
+   sessions in native Auto mode with the sandbox enabled. The relay keeps
+   `approvalMode` set to `prompt` so the provider can still request approval
+   for individual commands. Existing sessions keep their original mode.
    Follow `nextPage` with a zero-based `page`. Use the operator’s choice.
    If a requested selection is unavailable, report it without substituting.
 3. For a new worker use `start-worker`. To contact that worker again use

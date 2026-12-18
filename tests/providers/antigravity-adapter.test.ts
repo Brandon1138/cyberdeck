@@ -185,7 +185,7 @@ describe("Antigravity command construction", () => {
     });
     expect(command).toEqual({
       executable: "agy",
-      args: ["--mode", "plan", "--sandbox"],
+      args: ["--mode", "auto", "--sandbox"],
       cwd: "/tmp/repo",
       env: {
         PATH: "",
@@ -210,7 +210,7 @@ describe("Antigravity command construction", () => {
       "--prompt-interactive",
       "Ping back",
       "--mode",
-      "plan",
+      "auto",
       "--sandbox",
       "--effort",
       "low",

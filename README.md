@@ -331,8 +331,9 @@ Worker starts may explicitly set provider-neutral `approvalMode` to `auto` for C
 Cursor. Cursor maps it to verified post-launch `/run-everything`: Cyberdeck waits for Composer input,
 commits the command, reads the enabled state back through the command menu, and always closes that
 menu before submitting the task. MCP-started workers inherit the persisted `/permissions` policy
-when `approvalMode` is omitted. Antigravity rejects `auto` rather than ignoring it. The operator CLI
-exposes the same explicit override as `--approval-mode auto`.
+when `approvalMode` is omitted. Interactive Antigravity sessions use native `--mode auto --sandbox`.
+The provider can still ask for approval, so Cyberdeck rejects `--approval-mode auto` for Antigravity.
+Use `--approval-mode auto` on the operator CLI only for providers supporting that override.
 
 An Orc may instead set `profile: "scout"` and pass a structured brief (`objective`, relative
 path/glob `scope`, lookup-shaped `questions`, `stopCondition`, optional `hypothesisId`, and optional
@@ -630,7 +631,7 @@ That is the complete zero-call workflow. No test or probe resolves a real provid
 | --- | --- | --- | --- | --- | --- |
 | `claude` | `claude` | broker-owned PTY | one-shot per job, not durable | `--permission-mode plan` | `--permission-mode manual` |
 | `cursor` | `agent` | broker-owned PTY | one-shot per job, not durable | `--mode plan --sandbox enabled` | unsupported — no `--mode` emitted |
-| `antigravity` | `agy` | broker-owned PTY | one-shot per job, not durable | `--mode plan --sandbox` | **refused** — `ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED` before argv is built |
+| `antigravity` | `agy` | broker-owned PTY | one-shot per job, not durable | `--mode auto --sandbox` interactive, `--mode plan --sandbox` headless | **refused** — `ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED` before argv is built |
 | `codex` | `codex` | broker-owned PTY | Phase 1 session only | `-s read-only -a on-request` | `-s workspace-write -a on-request` |
 
 Headless is **one-shot per job for every provider**: each bounded job is a fresh invocation that claims no conversation continuity. No `--resume`, `--continue`, or session-continuation flag is emitted, and no `--fallback-model` or automatic-selection flag exists anywhere.

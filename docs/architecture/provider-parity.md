@@ -19,7 +19,7 @@ and `docs/architecture/antigravity-adapter.md`.
 | --- | --- | --- | --- | --- |
 | Adapter | `src/providers/codex.ts:24` | `src/providers/claude.ts:13` | `src/providers/cursor/session-adapter.ts:49` | `src/providers/antigravity/session-adapter.ts:9` |
 | Executable | `codex` | `claude` | `agent` | `agy` |
-| Permission/approval flags | `-s <sandbox> -a never\|on-request` | `--permission-mode auto\|plan\|manual` | `--sandbox enabled` + `--mode plan\|ask` when read-only | `--mode plan --sandbox` always |
+| Permission/approval flags | `-s <sandbox> -a never\|on-request` | `--permission-mode auto\|plan\|manual` | `--sandbox enabled` + `--mode plan\|ask` when read-only | `--mode auto --sandbox` interactive, `--mode plan --sandbox` headless |
 | Resolved by | `src/domain/permission-resolution.ts` for all four — see [the resolution table](#the-resolution-table) | ← | ← | ← |
 | `workspace-write` supported | yes | yes (`manual`) | yes (no `--mode`) | **no** — throws `ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED` (`antigravity/commands.ts:83-85`) |
 | Writable roots outside cwd | `--add-dir` | `--add-dir` | `--add-dir` | `--add-dir` (unreachable: read-only only) |
@@ -75,7 +75,7 @@ Every cell is asserted in `tests/domain/permission-resolution.test.ts`.
 | `cursor` | `read-only` | `auto` | `--sandbox enabled --mode plan` | denied / **interactive** | `APPROVAL_PROMPTS_REMAIN` |
 | `cursor` | `workspace-write` | `prompt` | `--sandbox enabled` | workspace / interactive | — |
 | `cursor` | `workspace-write` | `auto` | `--sandbox enabled` + post-launch `/run-everything` | workspace / never | — |
-| `antigravity` | `read-only` | `prompt` | `--mode plan --sandbox` | denied / interactive | — |
+| `antigravity` | `read-only` | `prompt` | `--mode auto --sandbox` interactive, `--mode plan --sandbox` headless | denied / interactive | — |
 | `antigravity` | `read-only` | `auto` | **refused** `PROVIDER_APPROVAL_MODE_UNSUPPORTED` | — | — |
 | `antigravity` | `workspace-write` | any | **refused** `PROVIDER_SANDBOX_UNSUPPORTED` | — | — |
 

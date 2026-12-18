@@ -62,7 +62,7 @@ export function buildAntigravityHeadlessCommand(
   const args = [
     "--print",
     applyWorkerMode(request.instruction, request.workerMode),
-    ...antigravitySandboxArgs(request.sandbox),
+    ...antigravitySandboxArgs(request.sandbox, true),
   ];
   appendExplicitModel(args, request.model);
   const built = command(request, args, options);
@@ -101,8 +101,8 @@ function command(
  * parity table and the argv cannot drift. Its two refusals keep their own error identities, because
  * callers already discriminate on them.
  */
-function antigravitySandboxArgs(sandbox: Sandbox): string[] {
-  const plan = resolveProviderPermissionPlan("antigravity", { sandbox });
+function antigravitySandboxArgs(sandbox: Sandbox, antigravityHeadless = false): string[] {
+  const plan = resolveProviderPermissionPlan("antigravity", { sandbox, antigravityHeadless });
   if (!plan.ok) {
     if (plan.code === "PROVIDER_SANDBOX_UNSUPPORTED") throw new AntigravityUnsupportedSandboxError();
     throw new AntigravityLaunchSafetyError(plan.message);

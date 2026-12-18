@@ -46,7 +46,9 @@ fn build(
             "ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED: agy documents accept-edits, but committed evidence does not establish that it preserves workspace-write without automatic approval",
         ));
     }
-    args.extend(["--mode".into(), "plan".into(), "--sandbox".into()]);
+    // Native Auto still allows agy to ask for approval. Keep one-shot jobs in Plan.
+    let mode = if headless { "plan" } else { "auto" };
+    args.extend(["--mode".into(), mode.into(), "--sandbox".into()]);
     if let Some(id) = model {
         args.extend(["--model".into(), id.into()]);
     }
