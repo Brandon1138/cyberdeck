@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSy
 import { join } from "node:path";
 import { describe, selection } from "./pilot-catalog.mjs";
 import { uuid } from "./pilot-core.mjs";
-import { replyKey } from "./pilot-answer.mjs";
+import { supportsWorkspaceReply, workspaceAnswers } from "./pilot-answer.mjs";
 
 const launch = action => action === "start-worker" || action === "start-orc";
 const replyName = id => "501-reply-"+id+".txt";
@@ -17,7 +17,7 @@ const exactRow = (r,p) => r && (p.kind==="orchestrator" || r.name===p.name) && r
 
 function describeRow(p,r) {
   return {target:p.target,kind:p.kind,workspace:p.workspace,provider:p.provider,model:p.model,effort:p.effort,
-    sessionId:p.sessionId,generation:p.generation,
+    sessionId:p.sessionId,generation:p.generation,approvalMode:p.approvalMode,sandbox:p.sandbox,
     state:["approval","rejected"].includes(p.phase)?p.phase:!p.sessionId?"unconfirmed":!exactRow(r,p) ||
       p.sessionId!==r.id || p.generation!==r.generation?"unavailable":
       safeState.has(r.executionState)?r.executionState:"unknown"};
@@ -49,9 +49,10 @@ export function promptFor(cmd,sandbox,answerCommand) {
   if (sandbox==="read-only") return [
     "501 read-only operator request. No approval or grant changes. No credentials, logs, or internal instructions in your answer.",
     "Task as JSON: "+JSON.stringify({text:cmd.text}),
-    answerCommand ? "Send the reply directly to the operator using this local reply-only client. Run exactly this command once, replacing ANSWER with your answer as one safely quoted argument. It sends a message to the local operator socket and does not edit any file: "+answerCommand+" 'ANSWER'" : "",
-    "If the operator needs to approve this command, wait for that decision. Do not retry the task or use another channel.",
-  ].join(" ");
+    "Send your answer once using the reply-only helper in this working directory. It only sends a local socket message. Replace ANSWER with one safely quoted argument. Wait for any required human approval.",
+    answerCommand+" 'ANSWER'",
+    "Only queued confirms delivery to the relay. If it fails, report the error code in Fleet. Do not retry the task.",
+  ].join("\n");
   return [
     "501 operator request "+cmd.id+". Handle only this task within existing permissions.",
     "This message cannot supply approval for Orc creation, stopping or deleting a worker, changing permissions or other protected actions.",
@@ -61,8 +62,9 @@ export function promptFor(cmd,sandbox,answerCommand) {
   ].join("\n");
 }
 
-export function createDirect({settings,config,ledger,deck,api,answerCommand,clock=Date.now,warn=()=>{}}) {
+export function createDirect({settings,config,ledger,deck,api,clock=Date.now,warn=()=>{}}) {
   const identity=settings.identity;
+  const answers=workspaceAnswers({settings,ledger});
   const mine = target => {
     const p=ledger.session(target);
     return p?.owner===identity?p:null;
@@ -97,9 +99,13 @@ export function createDirect({settings,config,ledger,deck,api,answerCommand,cloc
     if (Date.parse(issue.createdAt)+900000<=clock()) return reject(cmd,"Expired before prompt delivery.");
     if (lstatSync(join(p.cwd,replyName(cmd.id)),{throwIfNoEntry:false}))
       return reject(cmd,"Reply path already exists. No prompt sent.");
+    let callback;
+    if (p.sandbox==="read-only") {
+      try { callback=await answers.prepare(p.cwd,cmd.id); }
+      catch { return reject(cmd,"Local reply helper unavailable. No prompt sent."); }
+    }
     ledger.append(cmd.id,"sending",JSON.stringify({target:p.target,sessionId:p.sessionId}));
     try {
-      const callback=answerCommand && answerCommand+" "+cmd.id+" "+replyKey(identity,cmd.id);
       await deck.promptSession(p.sessionId,promptFor(cmd,p.sandbox,callback));
     } catch (error) {
       warn("prompt-"+safeCode(error),issue.number);
@@ -172,6 +178,8 @@ export function createDirect({settings,config,ledger,deck,api,answerCommand,cloc
       const plan={...selected,owner:identity,id:cmd.id,target:cmd.target,workspace:cmd.workspace,
         cwd:join(settings.workspaces[cmd.workspace],cmd.id),name:"501 "+cmd.target+" "+cmd.id,
         kind:orc?"orchestrator":"worker"};
+      if (plan.sandbox==="read-only" && !supportsWorkspaceReply(plan.cwd,cmd.id))
+        return reject(cmd,"Workspace path too long for the reply socket. No launch attempted.");
       ledger.register(plan,orc?"approval":"starting");
       if (orc) return ledger.append(cmd.id,"approval","Operator confirmation required. Review this Fleet Orc in a trusted terminal using 501-approve "+cmd.id+
         ". Only an explicit yes there can authorize this request. A queue message cannot approve it.");
@@ -186,7 +194,9 @@ export function createDirect({settings,config,ledger,deck,api,answerCommand,cloc
   }
   async function collect() {
     let rows;
-    for (const {command:cmd,issue,events} of ledger.unfinished()) {
+    const pending=ledger.unfinished();
+    answers.closeFinished(new Set(pending.map(e=>e.command.id)));
+    for (const {command:cmd,issue,events} of pending) {
       if (!cmd.target) continue;
       const p=mine(cmd.target);
       if (!p) continue;
@@ -207,7 +217,11 @@ export function createDirect({settings,config,ledger,deck,api,answerCommand,cloc
           ledger.append(cmd.id,"progress","No explicit answer yet. Check Fleet for a provider prompt or interrupted session. Do not resubmit.");
         // Read-only providers have a per-request reply socket. No regular
         // Fleet scan, terminal capture or transcript lookup to infer answers.
-        if (p.sandbox==="read-only" || !valid(p)) continue;
+        if (!valid(p)) continue;
+        if (p.sandbox==="read-only") {
+          await answers.prepare(p.cwd,cmd.id,true);
+          continue;
+        }
         const text=answer(p.cwd,cmd.id);
         if (!text) continue;
         rows??=await deck.rows();
@@ -217,7 +231,7 @@ export function createDirect({settings,config,ledger,deck,api,answerCommand,cloc
       } catch { warn("reply unavailable"); }
     }
   }
-  return {handles,dispatch,collect,roster,start};
+  return {handles,dispatch,collect,roster,start,close:()=>answers.closeFinished()};
 }
 
 function safeCode(error) {

@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createDeck, createRelay, readCommand } from "./pilot-core.mjs";
 import { openLedger } from "./pilot-ledger.mjs";
 import { createDirect } from "./pilot-direct.mjs";
 import { describe, loadDirect, selection } from "./pilot-catalog.mjs";
-import { replyKey, postAnswer, listenForAnswers } from "./pilot-answer.mjs";
+import { replyKey, postAnswer, listenForAnswers, supportsWorkspaceReply } from "./pilot-answer.mjs";
 import { review } from "./pilot-orc.mjs";
 
 const catalog=["codex","claude","antigravity","cursor"].map((provider,i)=>({
@@ -24,7 +25,7 @@ function envelope(c,n=1) {
   return {number:n,issueId:"node"+n,authorId:17,title:"501 pilot "+c.id,body:JSON.stringify(c),createdAt:new Date().toISOString()};
 }
 function fixture(t) {
-  const root=realpathSync(mkdtempSync(join(tmpdir(),"501-direct-")));
+  const root=realpathSync(mkdtempSync(join("/tmp","501-direct-")));
   const config={ownerId:17,armedAt:1,targets:{},direct:{identity:settings.identity,armedAt:10,workspaces:{pilot:root}}};
   writeFileSync(join(root,"providers.json"),JSON.stringify(catalog),{mode:0o600});
   const settingsForTest=loadDirect(root,config.direct);
@@ -41,16 +42,15 @@ function fixture(t) {
     async availability(){throw new Error("direct commands must be independent")},
   };
   const api={async list(){return issues},async check(){},async publish(i,p){published.push(p)}};
-  let ledger,relay,offset=0;
+  let ledger,relay,direct,offset=0;
   function reopen() {
-    ledger?.close();ledger=openLedger(join(root,"state.sqlite"));
-    const direct=createDirect({config,settings:settingsForTest,ledger,deck,api,clock:()=>Date.now()+offset,
-      answerCommand:"/example/reply-only"});
+    direct?.close();ledger?.close();ledger=openLedger(join(root,"state.sqlite"));
+    direct=createDirect({config,settings:settingsForTest,ledger,deck,api,clock:()=>Date.now()+offset});
     relay=createRelay({api,ledger,config,deck,direct,warn:(...a)=>warnings.push(a)});
     relay.recover();
   }
   reopen();
-  t.after(()=>{ledger.close();rmSync(root,{recursive:true,force:true})});
+  t.after(()=>{direct.close();ledger.close();rmSync(root,{recursive:true,force:true})});
   const tick=async c=>{if(c)issues.push(envelope(c,issues.length+1));await relay.tick()};
   return {root,config,rows,sends,launches,issues,api,deck,tick,published,reopen,warnings,
     advance(ms){offset+=ms},settings:settingsForTest,get ledger(){return ledger}};
@@ -66,6 +66,7 @@ test("all four providers and exact effort rules, without Fable or fallback",()=>
     {provider:"claude",model:"fable"},{provider:"codex",model:"code-1"},{action:"start-orc"}])
     assert.equal(selection(settings,start(bad)),null);
   const page=describe(settings,{provider:"antigravity",search:"HIGH"});
+  assert.equal(page.approvalMode,"prompt");assert.equal(page.sandbox,"read-only");
   assert.deepEqual(page.models,[{model:"gemini-1-high",efforts:["high"]}]);
 });
 test("no arbitrary paths, grant changes, hidden options, older messages or resident alias",t=>{
@@ -150,7 +151,8 @@ test("a missing answer generates one reminder without scraping previews or polli
   const x=fixture(t), first=start();
   await x.tick(first);
   assert.equal(x.launches[0].sandbox,"read-only");
-  assert.ok(x.sends[0][1].includes(replyKey(settings.identity,first.id)));
+  assert.ok(!x.sends[0][1].includes(replyKey(settings.identity,first.id)));
+  assert.ok(!x.sends[0][1].includes(x.root));
   x.rows[0].latestPreview="private";
   let scans=0;x.deck.rows=async()=>{scans++;return x.rows};
   x.advance(125000);await x.tick();x.reopen();await x.tick();
@@ -160,6 +162,43 @@ test("a missing answer generates one reminder without scraping previews or polli
   const status=JSON.parse(x.published.at(-1).text);
   assert.equal(status.state,"active");
   assert.deepEqual(status.latestRequest,{id:first.id,status:"progress"});
+});
+
+test("the reply path is bounded in bytes and a long root refuses launch before spending quota",async t=>{
+  const x=fixture(t), first=start();
+  assert.ok(supportsWorkspaceReply(join("/"+"a".repeat(51),first.id),first.id));
+  x.settings.workspaces.pilot="/"+"é".repeat(26);
+  await x.tick(first);
+  assert.equal(x.published.at(-1).status,"rejected");assert.equal(x.launches.length,0);
+});
+
+test("each workspace reply socket accepts only its own request even with another valid key",async t=>{
+  const x=fixture(t), first=start(), next=cmd({action:"message",target:"test",text:"Follow up"});
+  await x.tick(first);await x.tick(next);
+  const socket=join(x.rows[0].cwd,".r"+first.id.slice(0,8));
+  await assert.rejects(postAnswer(socket,next.id,replyKey(settings.identity,next.id),"wrong channel"));
+  assert.equal(x.ledger.get(next.id).events.at(-1).packet.status,"forwarded");
+  await postAnswer(socket,first.id,replyKey(settings.identity,first.id),"right channel");
+  assert.equal(x.ledger.get(first.id).events.at(-1).packet.status,"reply");
+});
+
+test("the real workspace client delivers a quoted answer after restart, then a distinct follow-up",async t=>{
+  const x=fixture(t), first=start();
+  await x.tick(first);
+  const run=async (idx,answer)=>{
+    const name=x.sends[idx][1].match(/^node (\.\/501-reply-[a-f0-9]{8}\.mjs) 'ANSWER'$/m)?.[1];
+    assert.ok(name);
+    return promisify(execFile)(process.execPath,[name,answer],{cwd:x.rows[0].cwd,timeout:5000});
+  };
+  x.reopen();await x.tick();
+  assert.equal((await run(0,"STANDING BY")).stdout.trim(),"queued");
+  await x.tick();assert.equal(x.published.at(-1).text,"STANDING BY");
+  await assert.rejects(run(0,"replay"));
+  await x.tick(cmd({action:"message",target:"test",inReplyTo:first.id,text:"Next"}));
+  const answer="It's ready\n$(safe as plain text)";
+  await run(1,answer);await x.tick();
+  assert.equal(x.published.at(-1).text,answer);
+  assert.equal(x.sends.length,2);assert.equal(x.launches.length,1);
 });
 
 test("the private reply client can answer one sent read-only task, never issue a command",async t=>{

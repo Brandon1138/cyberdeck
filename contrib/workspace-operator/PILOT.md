@@ -14,6 +14,9 @@ result lookup take no model turns. Address Strigoi only when requested.
    The Mac accepts only fresh, unedited owner issues for 15 minutes.
 2. Use `models` for providers and workspace aliases. Use `models` with
    `provider` and an optional `search` to obtain exact model IDs and efforts.
+   Check `approvalMode` and `sandbox` for the pinned worker policy. They
+   are read-only fields. Antigravity currently offers only prompt approval
+   through Cyberdeck, even if its own interface lists other modes.
    Follow `nextPage` with a zero-based `page`. Use the operator’s choice.
    If a requested selection is unavailable, report it without substituting.
 3. For a new worker use `start-worker`. To contact that worker again use
@@ -180,7 +183,13 @@ bound automatically to the exact session, generation and launch parameters.
 
 Workspace-write sessions receive a per-request plain text reply filename.
 The relay checks the file and launch pin before accepting a reply. Read-only
-providers get a one-way local reply command for the specific sent request.
+providers get a short, one-way Node reply command for that request. Its
+helper and private Unix socket live in the session directory. Keep the
+workspace root short enough for the socket path (at most 52 UTF-8 bytes
+for the root). The helper requires one quoted answer and cannot run a job.
+If the provider requests permission, review that exact command in Fleet.
+`queued` confirms local receipt. A reply visible only in Fleet is still
+unconfirmed on the phone. Check `result` before sending any follow-up.
 The Mac publishes only intentional answers and receipts. It never reads a
 terminal transcript to infer a result. The private repo, local state,
 workspace and CLI arguments may contain prompt or answer text.

@@ -94,7 +94,7 @@ export async function main([mode, root, ...args]) {
   }
   const lock = mode === "run" ? acquire(root) : null;
   const ledger = openLedger(join(root, "pilot.sqlite"));
-  let answers;
+  let answers,direct;
   try {
     if (mode === "pending") {
       console.log(JSON.stringify({
@@ -110,9 +110,8 @@ export async function main([mode, root, ...args]) {
       return;
     }
     const replyCommand = [process.execPath,fileURLToPath(import.meta.url),"reply",root].map(quote).join(" ");
-    const answerCommand = [process.execPath,fileURLToPath(new URL("./pilot-answer.mjs",import.meta.url)),
-      join(root,"answer.sock")].map(quote).join(" ");
-    const direct = settings ? createDirect({api,ledger,deck,config,settings,answerCommand,warn:report}) : null;
+    direct = settings ? createDirect({api,ledger,deck,config,settings,warn:report}) : null;
+    // Keep outstanding requests from earlier releases reachable.
     if (settings) answers = await listenForAnswers(root,{settings,ledger});
     const relay = createRelay({ api, ledger, deck, config, direct, replyCommand, warn:report });
     relay.recover();
@@ -131,6 +130,7 @@ export async function main([mode, root, ...args]) {
       await delay(Math.min(300_000, 15_000 * (2 ** failures)));
     }
   } finally {
+    direct?.close();
     answers?.close();
     ledger.close();
     lock?.close();

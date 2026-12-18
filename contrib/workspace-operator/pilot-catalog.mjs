@@ -44,6 +44,9 @@ function enabled(p, model) {
   return !isFable(model) && (p.provider === "cursor" || efforts(p,model).length > 0);
 }
 
+const workerPolicy = p => ({approvalMode:"prompt",
+  sandbox:p.provider==="antigravity"?"read-only":"workspace-write"});
+
 export function selection(settings,cmd) {
   const p = settings.catalog.find(x=>x.provider===cmd.provider);
   if (!p || !id(cmd.model) || !p.models.includes(cmd.model) || !enabled(p,cmd.model)) return null;
@@ -52,23 +55,22 @@ export function selection(settings,cmd) {
     return null;
   // The catalog's Cursor auto setting concerns orchestrator-delegated jobs.
   // A top-level operator session uses the normal interactive approval mode.
-  const approvalMode = "prompt";
-  if (p.provider!=="cursor" && !p.approvalModes.includes(approvalMode)) return null;
-  const sandbox=p.provider==="antigravity"?"read-only":"workspace-write";
-  return {provider:p.provider,model:cmd.model,effort:cmd.effort,approvalMode,sandbox};
+  const policy=workerPolicy(p);
+  if (p.provider!=="cursor" && !p.approvalModes.includes(policy.approvalMode)) return null;
+  return {provider:p.provider,model:cmd.model,effort:cmd.effort,...policy};
 }
 
 export function describe(settings, cmd) {
   const workspaces=Object.keys(settings.workspaces);
   if (!cmd.provider) return {
     workspaces,providers:settings.catalog.map(p=>({provider:p.provider,models:p.models.filter(m=>enabled(p,m)).length,
-      source:p.source,observedAt:p.observedAt,orc:p.provider!=="antigravity"})),
+      source:p.source,observedAt:p.observedAt,orc:p.provider!=="antigravity",...workerPolicy(p)})),
   };
   const p=settings.catalog.find(p=>p.provider===cmd.provider);
   if (!p) return {error:"Provider unavailable"};
   const hits=p.models.filter(m=>enabled(p,m) && m.toLowerCase().includes((cmd.search??"").toLowerCase()));
   const offset=(cmd.page??0)*20;
-  return {provider:p.provider,source:p.source,observedAt:p.observedAt,workspaces,total:hits.length,
+  return {provider:p.provider,source:p.source,observedAt:p.observedAt,...workerPolicy(p),workspaces,total:hits.length,
     models:hits.slice(offset,offset+20).map(model=>({model,efforts:efforts(p,model)})),
     nextPage:offset+20<hits.length?offset/20+1:null};
 }
