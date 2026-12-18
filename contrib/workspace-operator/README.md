@@ -1,4 +1,11 @@
-# Cyberdeck workspace operator MVP
+# Cyberdeck workspace operator
+
+For two-way phone conversations with Strigoi and selected Orcs, use the
+[501 relay](PILOT.md). It uses the owner's existing private Issues queue,
+separate commands and a separate local ledger. Status checks take no model
+turns. Neither of the following legacy job runners is required for the relay.
+
+## Legacy single-workspace jobs
 
 One owner-approved workspace, one native Codex job at a time. This is separate
 from the Cursor Scout prototypes and does not create or use Strigoi. The operator
