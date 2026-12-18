@@ -63,9 +63,12 @@ pub(crate) fn shown(root: &Path, session: &str) -> Option<u64> {
     let row = jsjson::document(&String::from_utf8_lossy(&body)).ok()?;
     if row["schemaVersion"] != 1
         || !attention::timestamp(row["shownAt"].as_str()?)
-        || row
-            .get("via")
-            .is_some_and(|v| !matches!(v.as_str(), Some("claude" | "codex" | "cursor")))
+        || row.get("via").is_some_and(|v| {
+            !matches!(
+                v.as_str(),
+                Some("claude" | "codex" | "cursor" | "antigravity")
+            )
+        })
     {
         return None;
     }

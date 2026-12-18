@@ -76,18 +76,19 @@ matches native Bash. This narrow distinction is documented in `docs/linux-shell.
 **Trigger:** requiring exact automatic-loader behavior for that top-level return; preserve the
 operator's prompt and tracing traps when addressing it.
 
-### Cursor and Antigravity model columns can only ever be launch values
+### Cursor model columns can only ever be launch values
 
 Fleet reads a session's running model out of the provider's own transcript — Claude's JSONL names
-it on every assistant frame, Codex's rollout names it on every `turn_context`. Cursor and
-Antigravity write no native transcript at all; Cyberdeck already falls back to terminal replay for
-their *turns*, and a screen scrape cannot say which model produced it. So a Cursor or Antigravity
-row shows the model the session was launched with, marked `~` to say exactly that.
+it on every assistant frame, Codex's rollout names it on every `turn_context`, and Antigravity's
+bound `transcript.jsonl` names it on every `PLANNER_RESPONSE` frame. Cursor writes no native
+transcript at all; Cyberdeck already falls back to terminal replay for its *turns*, and a screen
+scrape cannot say which model produced it. So a Cursor row shows the model the session was launched
+with, marked `~` to say exactly that.
 
 Deferred because there is nothing to read: this is not an unimplemented parser, it is a provider
-that records nothing. **Trigger:** either CLI gaining a session log that names its model. The fix is
-a parser in `src/runtime/observed-model.ts` and a row in `observedModelParser`, not a heuristic over
-pane bytes.
+that records nothing. **Trigger:** the Cursor CLI gaining a session log that names its model. The
+fix is a parser in `src/runtime/observed-model.ts` and a row in `observedModelParser`, not a
+heuristic over pane bytes.
 
 ### A provider's model list is only as current as its CLI on the broker's PATH
 

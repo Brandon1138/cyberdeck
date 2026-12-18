@@ -630,6 +630,7 @@ describe("OrchestratorPeerService", () => {
   it("tells the caller which providers reach the phone", () => {
     expect(peerRemoteControlNote("claude")).toContain("Remote Control");
     expect(peerRemoteControlNote("codex")).toContain("Codex app");
+    expect(peerRemoteControlNote("antigravity")).toContain("Antigravity Remote Control");
     expect(peerRemoteControlNote("cursor")).toContain("no phone-reachable surface");
   });
 

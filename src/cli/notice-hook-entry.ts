@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { NoticeHookFormatSchema, type NoticeHookFormat } from "../domain/orchestrator-notice-file.js";
-import { runNoticeHook } from "./notice-hook.js";
+import { recordAntigravityConversationFromHook, runNoticeHook } from "./notice-hook.js";
 
 /**
  * The provider hook command, as a process of its own.
@@ -24,12 +24,18 @@ export interface NoticeHookArguments {
   stateDirectory: string;
   format: NoticeHookFormat;
   event: string;
+  bindOnly: boolean;
 }
 
 export function parseNoticeHookArguments(argv: readonly string[]): NoticeHookArguments | undefined {
   const values = new Map<string, string>();
+  let bindOnly = false;
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
+    if (flag === "--bind-only") {
+      bindOnly = true;
+      continue;
+    }
     const value = argv[index + 1];
     if (flag?.startsWith("--") && value !== undefined && !value.startsWith("--")) {
       values.set(flag.slice(2), value);
@@ -40,14 +46,20 @@ export function parseNoticeHookArguments(argv: readonly string[]): NoticeHookArg
   const stateDirectory = values.get("state-directory");
   const format = NoticeHookFormatSchema.safeParse(values.get("format") ?? "claude");
   if (sessionId === undefined || stateDirectory === undefined || !format.success) return undefined;
-  return { sessionId, stateDirectory, format: format.data, event: values.get("event") ?? "PostToolUse" };
+  return {
+    sessionId,
+    stateDirectory,
+    format: format.data,
+    event: values.get("event") ?? "PostToolUse",
+    bindOnly,
+  };
 }
 
-/** Claude re-fires Stop with this flag set; a notice buys one extra turn, never a loop (D16). */
+/** Claude (`stop_hook_active`) and Antigravity (`continuationActive`) re-fire Stop; never loop (D16). */
 function stopHookAlreadyActive(payload: string): boolean {
   try {
-    const parsed = JSON.parse(payload) as { stop_hook_active?: unknown };
-    return parsed.stop_hook_active === true;
+    const parsed = JSON.parse(payload) as { stop_hook_active?: unknown; continuationActive?: unknown };
+    return parsed.stop_hook_active === true || parsed.continuationActive === true;
   } catch {
     return false;
   }
@@ -56,7 +68,18 @@ function stopHookAlreadyActive(payload: string): boolean {
 export async function runNoticeHookEntry(io: NoticeHookEntryIo): Promise<void> {
   const parsed = parseNoticeHookArguments(io.argv);
   if (parsed === undefined) return;
-  if (parsed.event === "Stop" && stopHookAlreadyActive(await io.stdin().catch(() => ""))) return;
+  const needsStdin = parsed.event === "Stop" || parsed.format === "antigravity";
+  const payload = needsStdin ? await io.stdin().catch(() => "") : "";
+  if (parsed.format === "antigravity" && payload !== "") {
+    await recordAntigravityConversationFromHook({
+      sessionId: parsed.sessionId,
+      stateDirectory: parsed.stateDirectory,
+      payload,
+      ...(io.now === undefined ? {} : { now: io.now }),
+    }).catch(() => undefined);
+  }
+  if (parsed.bindOnly) return;
+  if (parsed.event === "Stop" && stopHookAlreadyActive(payload)) return;
   const output = await runNoticeHook({
     sessionId: parsed.sessionId,
     stateDirectory: parsed.stateDirectory,

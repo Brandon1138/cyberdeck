@@ -136,7 +136,7 @@ function isWorkingLine(provider: ProviderId, line: string): boolean {
 
 function isWaitingLine(provider: ProviderId, line: string): boolean {
   if (provider === "cursor") return /^(?:No matches|\/(?:run-everything|model \[filter\])(?:\s+.*)?)$/iu.test(line);
-  if (provider === "antigravity") return /^\? for shortcuts\b/iu.test(line) || /^> Plan mode:/iu.test(line);
+  if (provider === "antigravity") return /^\? for shortcuts\b/iu.test(line) || /^> (?:Plan|Auto|Accept edits) mode:/iu.test(line);
   return false;
 }
 
@@ -488,12 +488,12 @@ function isTerminalChrome(line: string): boolean {
     || /^Working(?:…|\.\.\.)?$/i.test(content)
     || /esc to interrupt|ctrl\+g to edit|ctrl\+c to stop|permission mode|plan mode on|shift\+tab to cycle|Add a follow-up|Composing(?: \d+ tokens)?$/i.test(content)
     || /^(?:›\s*)?(?:Explain this codebase|Describe a task for a new session|Ask about this codebase)$/i.test(content)
-    || /Cursor is waiting for you|Composer \d|Gemini .* · (?:low|medium|high)$/i.test(content)
+    || /Cursor is waiting for you|Composer \d|Gemini .* · (?:low|medium|high|xhigh|max)(?:\s+\([^)]+\))?$/i.test(content)
     || /^(?:Worked|Cogitated|Reasoned) for \d/i.test(content)
     || content === "";
 }
 
 function isUserPromptLine(line: string): boolean {
   return /^(?:›|❯|>)\s+\S/u.test(line)
-    && !/^>\s*Plan mode:/iu.test(line);
+    && !/^>\s*(?:Plan|Auto|Accept edits) mode:/iu.test(line);
 }

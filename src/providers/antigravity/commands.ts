@@ -26,23 +26,41 @@ export interface AntigravityCommandOptions {
   sourceEnvironment?: Readonly<NodeJS.ProcessEnv>;
   /** Provider-documented interactive prompt mode; omitted for a promptless TUI launch. */
   initialPrompt?: string;
+  /** Native Antigravity conversation UUID to reopen with `--conversation`. */
+  conversationId?: string;
+  /** Session-scoped customization directory carrying `.agents/{mcp_config,hooks,rules}`. */
+  hostDirectory?: string;
+  /** Session-only settings file passed via `--settings` (never persisted to operator config). */
+  settingsPath?: string;
+  /** Isolate this session in an embedded language server (`--no-server`). */
+  isolatedServer?: boolean;
+  /** Enable Antigravity Remote Control on start up (`--remote-control`, orchestrators only). */
+  remoteControl?: boolean;
 }
 
 /**
  * Interactive command suitable for a broker-owned PTY.
  *
  * The session adapter consumes this builder after explicit provider registration. No continuation,
- * agent, or automatic model is added; an optional initial prompt uses the documented interactive
- * prompt flag.
+ * agent, or automatic model is added unless explicitly provided; an optional initial prompt uses
+ * the documented interactive prompt flag.
  */
 export function buildAntigravityInteractiveCommand(
   request: AntigravityInteractiveRequest,
   options: AntigravityCommandOptions = {},
 ): AntigravityCommand {
   assertAntigravityRequest(request);
-  const args = options.initialPrompt === undefined
-    ? antigravitySandboxArgs(request.sandbox)
-    : ["--prompt-interactive", options.initialPrompt, ...antigravitySandboxArgs(request.sandbox)];
+  const args: string[] = [];
+  if (options.conversationId !== undefined) {
+    args.push("--conversation", options.conversationId);
+  } else if (options.initialPrompt !== undefined) {
+    args.push("--prompt-interactive", options.initialPrompt);
+  }
+  args.push(...antigravitySandboxArgs(request.sandbox));
+  if (options.isolatedServer === true) args.push("--no-server");
+  if (options.hostDirectory !== undefined) args.push("--add-dir", options.hostDirectory);
+  if (options.settingsPath !== undefined) args.push("--settings", options.settingsPath);
+  if (options.remoteControl === true) args.push("--remote-control");
   appendExplicitModel(args, request.model);
   appendExplicitEffort(args, request.effort);
   return command(request, args, options);
@@ -62,7 +80,7 @@ export function buildAntigravityHeadlessCommand(
   const args = [
     "--print",
     applyWorkerMode(request.instruction, request.workerMode),
-    ...antigravitySandboxArgs(request.sandbox),
+    ...antigravitySandboxArgs(request.sandbox, true),
   ];
   appendExplicitModel(args, request.model);
   const built = command(request, args, options);
@@ -101,8 +119,8 @@ function command(
  * parity table and the argv cannot drift. Its two refusals keep their own error identities, because
  * callers already discriminate on them.
  */
-function antigravitySandboxArgs(sandbox: Sandbox): string[] {
-  const plan = resolveProviderPermissionPlan("antigravity", { sandbox });
+function antigravitySandboxArgs(sandbox: Sandbox, antigravityHeadless = false): string[] {
+  const plan = resolveProviderPermissionPlan("antigravity", { sandbox, antigravityHeadless });
   if (!plan.ok) {
     if (plan.code === "PROVIDER_SANDBOX_UNSUPPORTED") throw new AntigravityUnsupportedSandboxError();
     throw new AntigravityLaunchSafetyError(plan.message);
@@ -116,8 +134,16 @@ function appendExplicitModel(args: string[], model: string | undefined): void {
 
 function appendExplicitEffort(args: string[], effort: ReasoningEffort | undefined): void {
   if (effort === undefined) return;
-  if (effort !== "low" && effort !== "medium" && effort !== "high") {
-    throw new AntigravityLaunchSafetyError(`unsupported effort ${effort}; agy supports low, medium, or high`);
+  if (
+    effort !== "low"
+    && effort !== "medium"
+    && effort !== "high"
+    && effort !== "xhigh"
+    && effort !== "max"
+  ) {
+    throw new AntigravityLaunchSafetyError(
+      `unsupported effort ${effort}; agy supports low, medium, high, xhigh, or max`,
+    );
   }
   args.push("--effort", effort);
 }

@@ -161,7 +161,7 @@ describe("the cross-provider resolution parity table", () => {
       provider: "antigravity",
       sandbox: "read-only",
       approvalMode: "prompt",
-      args: ["--mode", "plan", "--sandbox"],
+      args: ["--mode", "auto", "--sandbox"],
       achieved: { writes: "denied", prompts: "interactive" },
       shortfalls: [],
       postLaunch: [],

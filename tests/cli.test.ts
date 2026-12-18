@@ -247,8 +247,8 @@ describe("Cyberdeck CLI", () => {
       .exitOverride()
       .configureOutput({ writeOut: () => {}, writeErr: () => {} });
 
-    await expect(cockpit.parseAsync(["--orchestrator", "antigravity"], { from: "user" }))
-      .rejects.toThrow("orchestrator provider must be codex, claude, cursor");
+    await expect(cockpit.parseAsync(["--orchestrator", "unknown-provider"], { from: "user" }))
+      .rejects.toThrow("orchestrator provider must be codex, claude, cursor, antigravity");
     expect(ensureOrchestrator).not.toHaveBeenCalled();
   });
 

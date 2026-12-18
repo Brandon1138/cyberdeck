@@ -121,6 +121,9 @@ async fn exact_workspace_trust_and_antigravity_plans() {
     let agy = antigravity::AntigravityProviderAdapter {
         source: f.source(),
         workspace_trust: Arc::new(AntigravityWorkspaceTrust::new(settings.clone())),
+        mcp: None,
+        state_directory: None,
+        directory: None,
     };
     let s = &f.get("agy0")["session"];
     for _ in 0..2 {

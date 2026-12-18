@@ -94,6 +94,8 @@ export interface ProviderPermissionRequest {
   mcpInjected?: boolean | undefined;
   /** Cursor's read-only mode differs between an interactive worker (`plan`) and a Scout (`ask`). */
   cursorReadOnlyMode?: "plan" | "ask" | undefined;
+  /** One-shot agy jobs stay in Plan. Interactive Auto still permits provider prompts. */
+  antigravityHeadless?: boolean | undefined;
 }
 
 /** Claude's `--permission-mode` values Cyberdeck is willing to emit. `bypassPermissions` and
@@ -113,7 +115,8 @@ const MCP_APPROVAL_AUTOMATIC: Record<ProviderId, boolean> = {
   // The session-scoped `cli-config.json` allows exactly `Mcp(plugin-cyberdeck-cyberdeck:*)`, so MCP
   // approval is granted at launch rather than by the approval mode.
   cursor: true,
-  // No MCP surface exists to approve.
+  // The session-scoped `--settings` file allows exactly `mcp(cyberdeck/*)`, so MCP approval is
+  // granted at launch without widening shell or file permissions.
   antigravity: true,
 };
 
@@ -170,7 +173,7 @@ export function resolveProviderPermissionPlan(
         provider,
         requested,
         achieved: requested,
-        args: ["--mode", "plan", "--sandbox"],
+        args: ["--mode", request.antigravityHeadless ? "plan" : "auto", "--sandbox"],
         postLaunch: [],
         shortfalls: [],
       },

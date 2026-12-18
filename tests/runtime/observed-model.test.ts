@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   observedModelParser,
+  parseAntigravityModelLine,
   parseClaudeModelLine,
   parseCodexModelLine,
 } from "../../src/runtime/observed-model.js";
@@ -57,10 +58,36 @@ describe("observed model", () => {
     expect(parseCodexModelLine(JSON.stringify({ type: "event_msg", payload: { model: "x" } }))).toBeUndefined();
   });
 
+  it("reads the model and slug-derived effort an Antigravity PLANNER_RESPONSE frame ran with", () => {
+    const line = JSON.stringify({
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-18T16:09:47Z",
+      model: "gemini-4-neon-xhigh",
+    });
+    expect(parseAntigravityModelLine(line)).toEqual({
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+      observedAt: "2026-12-18T16:09:47Z",
+    });
+    expect(parseAntigravityModelLine(JSON.stringify({
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      model: "gemini-pro-orchestrator-neon",
+    }))).toEqual({ model: "gemini-pro-orchestrator-neon" });
+    expect(parseAntigravityModelLine(JSON.stringify({
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      model: "gemini-4-neon-high",
+    }))).toBeUndefined();
+  });
+
   it("offers no parser for a provider that keeps no transcript to observe", () => {
     expect(observedModelParser("claude")).toBe(parseClaudeModelLine);
     expect(observedModelParser("codex")).toBe(parseCodexModelLine);
+    expect(observedModelParser("antigravity")).toBe(parseAntigravityModelLine);
     expect(observedModelParser("cursor")).toBeUndefined();
-    expect(observedModelParser("antigravity")).toBeUndefined();
   });
 });

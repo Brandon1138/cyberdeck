@@ -49,6 +49,11 @@ describe("Codex orchestrator launch discovery", () => {
         source: "provider-query",
         models: ["gpt-6-astra", "future-codex-model", "empty-efforts", "future-efforts"],
       }),
+      expect.objectContaining({
+        provider: "antigravity",
+        source: "provider-query",
+        models: ["gpt-6-astra", "future-codex-model", "empty-efforts", "future-efforts"],
+      }),
     ]);
     const probes = list.mock.calls.length;
     const result = await manager.create({ ...request, model });

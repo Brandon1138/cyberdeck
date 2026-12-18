@@ -9,10 +9,20 @@ fn unsafe_launch(reason: &str) -> ProviderError {
         format!("ANTIGRAVITY_LAUNCH_UNSAFE: {reason}"),
     )
 }
+#[derive(Default)]
+pub struct InteractiveOptions<'a> {
+    pub prompt: Option<&'a str>,
+    pub conversation_id: Option<&'a str>,
+    pub host_directory: Option<&'a str>,
+    pub settings_path: Option<&'a str>,
+    pub isolated_server: bool,
+    pub remote_control: bool,
+}
+
 fn build(
     r: &Value,
     source: &Environment,
-    prompt: Option<&str>,
+    options: InteractiveOptions<'_>,
     headless: bool,
 ) -> Result<LaunchSpec> {
     let provider = field(r, "provider")?;
@@ -37,7 +47,9 @@ fn build(
     let mut args = Vec::new();
     if headless {
         args.extend(["--print".into(), instruction(r)?]);
-    } else if let Some(text) = prompt {
+    } else if let Some(conversation_id) = options.conversation_id {
+        args.extend(["--conversation".into(), conversation_id.into()]);
+    } else if let Some(text) = options.prompt {
         args.extend(["--prompt-interactive".into(), text.into()]);
     }
     if r["sandbox"] == "workspace-write" {
@@ -46,14 +58,30 @@ fn build(
             "ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED: agy documents accept-edits, but committed evidence does not establish that it preserves workspace-write without automatic approval",
         ));
     }
-    args.extend(["--mode".into(), "plan".into(), "--sandbox".into()]);
+    // Native Auto still allows agy to ask for approval. Keep one-shot jobs in Plan.
+    let mode = if headless { "plan" } else { "auto" };
+    args.extend(["--mode".into(), mode.into(), "--sandbox".into()]);
+    if !headless {
+        if options.isolated_server {
+            args.push("--no-server".into());
+        }
+        if let Some(dir) = options.host_directory {
+            args.extend(["--add-dir".into(), dir.into()]);
+        }
+        if let Some(settings) = options.settings_path {
+            args.extend(["--settings".into(), settings.into()]);
+        }
+        if options.remote_control {
+            args.push("--remote-control".into());
+        }
+    }
     if let Some(id) = model {
         args.extend(["--model".into(), id.into()]);
     }
     if !headless && let Some(e) = r["effort"].as_str() {
-        if !matches!(e, "low" | "medium" | "high") {
+        if !matches!(e, "low" | "medium" | "high" | "xhigh" | "max") {
             return Err(unsafe_launch(&format!(
-                "unsupported effort {e}; agy supports low, medium, or high"
+                "unsupported effort {e}; agy supports low, medium, high, xhigh, or max"
             )));
         }
         args.extend(["--effort".into(), e.into()]);
@@ -79,8 +107,23 @@ pub fn build_interactive_command(
     source: &Environment,
     prompt: Option<&str>,
 ) -> Result<LaunchSpec> {
-    build(r, source, prompt, false)
+    build(
+        r,
+        source,
+        InteractiveOptions {
+            prompt,
+            ..Default::default()
+        },
+        false,
+    )
+}
+pub fn build_interactive_command_with_options(
+    r: &Value,
+    source: &Environment,
+    options: InteractiveOptions<'_>,
+) -> Result<LaunchSpec> {
+    build(r, source, options, false)
 }
 pub fn build_headless_command(r: &Value, source: &Environment) -> Result<LaunchSpec> {
-    build(r, source, None, true)
+    build(r, source, InteractiveOptions::default(), true)
 }

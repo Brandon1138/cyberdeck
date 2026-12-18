@@ -35,13 +35,13 @@ export const NoticeShownFileSchema = z.object({
   cursor: z.number().int().nonnegative(),
   shownAt: z.iso.datetime(),
   /** Which hook showed it, for diagnostics only. */
-  via: z.enum(["claude", "codex", "cursor"]).optional(),
+  via: z.enum(["claude", "codex", "cursor", "antigravity"]).optional(),
 });
 
 export type NoticeFile = z.infer<typeof NoticeFileSchema>;
 export type NoticeShownFile = z.infer<typeof NoticeShownFileSchema>;
 
-export const NoticeHookFormatSchema = z.enum(["claude", "codex", "cursor"]);
+export const NoticeHookFormatSchema = z.enum(["claude", "codex", "cursor", "antigravity"]);
 export type NoticeHookFormat = z.infer<typeof NoticeHookFormatSchema>;
 
 /**
@@ -75,5 +75,11 @@ export function renderNoticeHookOutput(
   hookEventName = "PostToolUse",
 ): string {
   if (format === "cursor") return JSON.stringify({ additional_context: text });
+  if (format === "antigravity") {
+    if (hookEventName === "Stop") return JSON.stringify({ decision: "continue", reason: text });
+    return JSON.stringify({
+      injectSteps: [{ systemMessage: { systemMessage: text } }],
+    });
+  }
   return JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: text } });
 }

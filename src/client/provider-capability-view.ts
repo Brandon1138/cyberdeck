@@ -57,8 +57,18 @@ const ANTIGRAVITY_CAPABILITIES: readonly AntigravityCapabilityView[] = [
   },
   {
     capability: "conversation-resume",
-    support: "live-unverified",
-    reason: "continuation flags are advertised but their identifiers and durability require a live session",
+    support: "supported",
+    reason: "reopens the bound native conversation via --conversation once captured by hook metadata; fails closed when unbound",
+  },
+  {
+    capability: "mcp-hosting",
+    support: "supported",
+    reason: "session-scoped --add-dir .agents/mcp_config.json and --settings mcp(cyberdeck/*) allowlist with --no-server isolation",
+  },
+  {
+    capability: "orchestrator-remote-control",
+    support: "supported",
+    reason: "orchestrator launches pass --remote-control for phone/web session handoff without blocking the TUI",
   },
   {
     capability: "plain-text-result-interpretation",
