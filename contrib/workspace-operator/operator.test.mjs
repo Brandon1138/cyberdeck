@@ -45,6 +45,10 @@ async function setup(t, overrides={}) {
 
 test("operator dispatch, Mac claim, scoped Codex action and correlated result",async t=>{
   const f=await setup(t),brief="Review the composer tests and report a gap.";
+  const address = (await f.api("/healthz")).url;
+  const health = await fetch(address);
+  assert.deepEqual(await health.json(), { ok: true });
+  assert.equal((await fetch(new URL("/jobs/" + f.id, address))).status, 401);
   assert.equal((await f.api("/jobs",{id:f.id,brief},true)).status,401);
   assert.equal((await f.api("/jobs",{id:f.id,brief,root:"/"})).status,400);
   assert.equal((await f.api("/jobs",{id:f.id,brief})).status,201);

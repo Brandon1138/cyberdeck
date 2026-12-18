@@ -70,3 +70,36 @@ workspace grant stub, normal Codex launch contract, durable receipt, and
 worker wait API. They don't connect to a real Mac or provider. First live
 acceptance is one useful user-approved job in the selected workspace: capture
 the real broker session ID and its completed output in the original chat.
+
+## Prepared persistent relay deployment (Fly.io example)
+
+The Docker context contains only the queue and entrypoint. The entrypoint refuses
+to boot if the state volume is missing and drops to the node user. The sole
+unauthenticated route, `GET /healthz`, returns only liveness. All dispatch,
+polling and results routes still require their separate bearer roles. The app
+can use a public TLS endpoint with private authenticated access; never expose
+the SQLite file or put the Mac broker on the internet.
+
+After explicit hosting approval, choose one account and app name, confirm the
+regional quote, provision one shared Machine and one 1 GB persistent volume
+named `operator_data` in the same region, and keep replica count at one. Use the
+provided `fly.toml.example` and set both role secrets through Fly's secret
+facility, not in TOML. Do not mount credentials into the source tree. No default
+machine will be provisioned by this repo. Don't use a production/client account
+or a temporary sandbox for the standing queue.
+
+Before enabling a standing relay, verify a supported durable sign-in/secret
+path for the dispatcher runtime. The Mac token and dispatcher token are
+different: store the Mac token only in the relay and a local secret manager;
+put the dispatcher's token only in the relay and that verified runtime.
+Do not paste tokens into chat, repo files, CI logs, or internal task notes.
+If that path is unavailable, stop before paying for hosting rather than cycling
+ephemeral pairing as a workaround.
+
+Bind the existing workspace actor and start one poller manually once; add
+login startup only if separately approved. First prove the published endpoint
+answers `/healthz` and rejects unauthenticated job requests; verify the approved
+roles cannot cross paths. Then do one actual user-approved job and observe its
+session and real result. No more demo reviews are necessary. To turn the
+connection off, stop the poller and remove routing or rotate secrets; keep the
+receipt databases until any accepted work is reconciled.

@@ -52,6 +52,7 @@ export function createQueue({ dbPath, dispatcherToken, macToken, clock = Date.no
     res.setHeader("Cache-Control", "no-store");
     const send = (status, data) => { res.writeHead(status, {"Content-Type":"application/json"}); res.end(JSON.stringify(data)); };
     try {
+      if (req.method === "GET" && req.url === "/healthz") return send(200, { ok: true });
       const mac = ["/mac/next", "/mac/observe", "/mac/finish"].includes(req.url);
       const auth = req.headers.authorization;
       if (typeof auth !== "string" || !timingSafeEqual(sha(auth), mac ? mh : dh)) return send(401, { error: "unauthorized" });
@@ -241,7 +242,9 @@ async function main(mode, env) {
   if ((st.mode & 0o077) !== 0 || (process.getuid && st.uid !== process.getuid())) throw new Error("Keep the state directory owner-only");
   if (mode === "queue") {
     const server = createQueue({dbPath:dir+"/queue.sqlite",dispatcherToken:env.OPERATOR_DISPATCH_TOKEN,macToken:env.OPERATOR_MAC_TOKEN});
-    server.listen(8752,"127.0.0.1",()=>console.log("Operator queue ready on loopback"));
+    // External binding is an explicit opt-in for a deployment with a TLS edge.
+    const host = env.OPERATOR_CONTAINER_BIND === "1" ? "0.0.0.0" : "127.0.0.1";
+    server.listen(8752,host,()=>console.log("Operator queue ready"));
   } else if (mode === "mac") {
     const root = await realpath(env.OPERATOR_WORKSPACE);
     const post = client(env.OPERATOR_ORIGIN,env.OPERATOR_MAC_TOKEN);
