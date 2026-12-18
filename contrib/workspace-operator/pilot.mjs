@@ -33,7 +33,7 @@ export function readConfig(root) {
     if (!alias.test(name) || name === "strigoi" || typeof pin?.sessionId !== "string" ||
         !uuid.test(pin.sessionId) || sessions.has(pin.sessionId) ||
         !Number.isSafeInteger(pin.generation) || pin.generation < 1 ||
-        !["cursor","claude","codex"].includes(pin.provider) || typeof pin.model !== "string" || !pin.model)
+        !["cursor","claude","codex","antigravity"].includes(pin.provider) || typeof pin.model !== "string" || !pin.model)
       throw new Error("Invalid peer pin");
     sessions.add(pin.sessionId);
   }

@@ -20,8 +20,9 @@ const check = ok => { if (!ok) throw new Error("Unverified operator request"); }
 // This is the human Fleet request. No actor, borrowed binding, control token,
 // approved-by flag or arbitrary method comes from the queue.
 export function fleetRequest(plan) {
-  check(plan.kind==="orchestrator" && ["codex","cursor","claude"].includes(plan.provider));
-  return {projectRoot:null,scope:"fleet",cwd:plan.cwd,provider:plan.provider,model:plan.model,
+  check(plan.kind==="orchestrator" && plan.approvalMode==="prompt" &&
+    ["codex","cursor","claude","antigravity"].includes(plan.provider));
+  return {projectRoot:null,scope:"fleet",cwd:plan.cwd,provider:plan.provider,model:plan.model,approvalMode:plan.approvalMode,
     ...(plan.effort?{effort:plan.effort}:{})};
 }
 
@@ -45,7 +46,7 @@ export async function review({id,api,ledger,settings,config,deck,ask,enabled,cre
   }
   await revalidate();
   const request=fleetRequest(p);
-  const quote=await ask({id,issue:issue.number,target:p.target,workspace:p.workspace,
+  const quote=await ask({id,issue:issue.number,target:p.target,workspace:p.workspace,sandbox:p.sandbox,
     ...request,brief:cmd.text});
   if (typeof quote!=="string" || !/^yes$/i.test(quote)) {
     ledger.append(id,"rejected","The operator declined this Fleet Orc request.",true,"approval");

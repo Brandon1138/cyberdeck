@@ -63,7 +63,7 @@ test("all four providers and exact effort rules, without Fable or fallback",()=>
   assert.equal(selection(settings,start()).effort,"high");
   assert.equal(selection(settings,{provider:"cursor",model:"grok-1-high"}).approvalMode,"prompt");
   for (const bad of [{model:"default"},{effort:"low"},{provider:"cursor",model:"grok-1-high"},
-    {provider:"claude",model:"fable"},{provider:"codex",model:"code-1"},{action:"start-orc"}])
+    {provider:"claude",model:"fable"},{provider:"codex",model:"code-1"}])
     assert.equal(selection(settings,start(bad)),null);
   const page=describe(settings,{provider:"antigravity",search:"HIGH"});
   assert.equal(page.approvalMode,"prompt");assert.equal(page.sandbox,"read-only");
@@ -219,9 +219,11 @@ test("the private reply client can answer one sent read-only task, never issue a
   } finally {await new Promise(resolve=>server.close(resolve));}
 });
 
-async function operator(t) {
+async function operator(t,provider="claude") {
   const x=fixture(t);
-  const request=start({action:"start-orc",model:"sonnet",provider:"claude"});
+  const model={claude:"sonnet",cursor:"grok-1-high",antigravity:"gemini-1-high"}[provider];
+  const request=start({action:"start-orc",model,provider});
+  if (provider==="cursor") delete request.effort;
   const calls=[];
   await x.tick(request);
   const context={...x,id:request.id,ask:async()=>"yes",enabled:async()=>true,
@@ -229,7 +231,7 @@ async function operator(t) {
       calls.push(params);
       const id=randomUUID();
       x.rows.push({...params,kind:"orchestrator",id,name:"Fleet Orc",generation:1,executionState:"active",
-        orchestratorScope:"fleet",sandbox:"workspace-write"});
+        orchestratorScope:"fleet",sandbox:provider==="claude"?"workspace-write":"read-only"});
       return {sessionId:id};
     }};
   return {x,context,calls,request};
@@ -240,14 +242,45 @@ test("operator confirms the displayed brief once and the alias follows the verif
   assert.equal(await review({...context,ask:async shown=>{
     assert.equal(shown.brief,request.text);assert.equal(shown.id,request.id);
     assert.equal(shown.provider,"claude");return "YES";
-  }}),"forwarded");
-  assert.deepEqual(calls,[{scope:"fleet",projectRoot:null,cwd:join(x.root,request.id),provider:"claude",model:"sonnet",effort:"high"}]);
+  }}),"ready");
+  assert.deepEqual(calls,[{scope:"fleet",projectRoot:null,cwd:join(x.root,request.id),provider:"claude",model:"sonnet",effort:"high",approvalMode:"prompt"}]);
+  assert.equal(x.sends.length,0);
+  await x.tick();
   assert.equal(x.ledger.session("test").sessionId,x.rows[0].id);
   assert.equal(x.sends[0][0],x.rows[0].id);
   await assert.rejects(review(context));
   await x.tick(cmd({action:"message",target:"test",text:"Follow up"}));
   assert.equal(x.sends[1][0],x.rows[0].id);
   assert.equal(calls.length,1);
+});
+for (const provider of ["cursor","antigravity"]) {
+  test(provider+" Fleet Orc hands off one brief and receives an answer after the approver exits",async t=>{
+    const {x,context,calls,request}=await operator(t,provider);
+    assert.equal(describe(x.settings,{provider}).orcSandbox,"read-only");
+    assert.equal(await review(context),"ready");
+    assert.equal(calls[0].approvalMode,"prompt");assert.equal(x.sends.length,0);
+    x.reopen();await x.tick();await x.tick();
+    assert.equal(x.sends.length,1);
+    const helper=x.sends[0][1].match(/^node (\.\/501-reply-[a-f0-9]{8}\.mjs) 'ANSWER'$/m)?.[1];
+    assert.ok(helper);
+    await promisify(execFile)(process.execPath,[helper,"ready"],{cwd:x.rows[0].cwd,timeout:5000});
+    await x.tick();assert.equal(x.ledger.get(request.id).events.at(-1).packet.status,"reply");
+    assert.equal(calls.length,1);
+  });
+}
+test("a mismatched Orc permission at launch or before delivery never receives the brief",async t=>{
+  for (const phase of ["launch","handoff"]) {
+    const {x,context}=await operator(t);
+    const launch=context.create;
+    await review({...context,create:async params=>{
+      const r=await launch(params);
+      if (phase==="launch") x.rows[0].approvalMode="auto";
+      return r;
+    }});
+    if (phase==="handoff") x.rows[0].approvalMode="auto";
+    await x.tick();assert.equal(x.sends.length,0);
+    assert.equal(x.published.at(-1).status,phase==="launch"?"unknown":"rejected");
+  }
 });
 test("a decline cannot be reopened by a later yes",async t=>{
   for (const answer of ["no","yes to any","",null]) {

@@ -11,8 +11,8 @@ const replyName = id => "501-reply-"+id+".txt";
 const safeState = new Set(["active","starting","exited","stopped","cancelled","failed","interrupted","completed"]);
 const exactRow = (r,p) => r && (p.kind==="orchestrator" || r.name===p.name) && r.cwd===p.cwd && r.kind===p.kind &&
   r.provider===p.provider && r.model===p.model && (r.effort??undefined)===p.effort &&
-  r.sandbox===p.sandbox && (p.kind==="orchestrator" ? r.orchestratorScope==="fleet"
-    : r.approvalMode===p.approvalMode && !r.parentSessionId) &&
+  r.sandbox===p.sandbox && r.approvalMode===p.approvalMode &&
+  (p.kind==="orchestrator" ? r.orchestratorScope==="fleet" : !r.parentSessionId) &&
   typeof r.id==="string" && uuid.test(r.id) && Number.isSafeInteger(r.generation) && r.generation>0;
 
 function describeRow(p,r) {
@@ -145,6 +145,10 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     const r=matches[0];
     ledger.bind(cmd.id,r.id,r.generation);
     const bound=mine(p.target);
+    // The operator terminal exits after approval. Only the running relay can
+    // own the per-request reply socket for the entire lifetime of the brief.
+    if (p.kind==="orchestrator" && r.executionState==="active")
+      return ledger.append(cmd.id,"ready",JSON.stringify(describeRow(bound,r)));
     ledger.append(cmd.id,"started",JSON.stringify(describeRow(bound,r)));
     if (r.executionState!=="active") return uncertain(cmd,"Session is not active. No prompt sent.");
     await deliver(bound,cmd,issue);
@@ -203,6 +207,11 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       const age=clock()-Date.parse(issue.createdAt);
       const last=events.at(-1)?.packet.status;
       try {
+        if (last==="ready" && cmd.action==="start-orc" && p.id===cmd.id && p.phase==="bound") {
+          try { await deliver(p,cmd,issue); }
+          catch { uncertain(cmd,"Could not verify the approved Orc before delivery."); }
+          continue;
+        }
         if (last==="approval" && p.phase==="approval" && cmd.id===p.id && age>=900000) {
           ledger.append(cmd.id,"rejected","The approval window expired. No Orc created.",true,"approval");
           continue;

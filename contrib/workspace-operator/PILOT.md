@@ -71,7 +71,8 @@ Use 1–3000 safe plain text characters for `text`.
 
 - `completed` answers a local query. Parse its `text` as JSON for discovery,
   status and results. A `completed` lookup may return `status: "progress"`.
-- `started` records a verified session. `sending` precedes prompt delivery.
+- `started` records a verified worker. `ready` records an approved, verified
+  Orc awaiting its first brief from the relay. `sending` precedes delivery.
   `forwarded` records a successful CLI return. `active` is the broker’s
   session execution state. None establishes a model answer.
 - `progress` includes a one-time notice if a forwarded request has no answer
@@ -85,7 +86,10 @@ Use 1–3000 safe plain text characters for `text`.
 
 ## Fleet Orcs
 
-`start-orc` accepts Codex, Claude and Cursor. It posts `approval` and waits.
+`start-orc` accepts Codex, Claude, Cursor and Antigravity on the updated
+broker. It posts `approval` and waits. The relay pins prompt approval and
+verifies the actual mode before sending a brief. Check `orcSandbox` for the
+Orc policy. Cursor and Antigravity Orcs use read-only workspaces.
 Only the person operating the Mac can approve in their own trusted interactive
 terminal, including an existing private terminal connection from a phone.
 The alias is local to the relay. The new Orc receives the Fleet grant.
