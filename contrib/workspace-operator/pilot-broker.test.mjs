@@ -41,7 +41,7 @@ async function fixture(t) {
     ghPath:join(root,"no-gh"),cyberdeckPath:join(root,"no-cli"),
     direct:{armedAt:now-1000,brokerSocket:socketPath,identity:"a".repeat(32),workspaces:{scratch:root},
       dot:{armedAt:now-1000,publicKey:key.publicKey.export({format:"der",type:"spki"}).toString("base64url")}}};
-  const catalog=[{provider:"claude",models:["sonnet"],efforts:["high","low"],approvalModes:["auto"],
+  const catalog=[{provider:"claude",models:["sonnet","haiku"],efforts:["high","low"],approvalModes:["auto"],
     source:"fallback-catalog"}];
   const save=(file,data)=>writeFileSync(join(root,file),JSON.stringify(data),{mode:0o600});
   save("config.json",local);save("providers.json",catalog);
@@ -127,8 +127,8 @@ async function fixture(t) {
     await relay.tick();
     return c ? packet(c.id) : undefined;
   }
-  async function stage(action="start-worker") {
-    const request=launch(action,{approval:"paired",conversationId:randomUUID()});
+  async function stage(action="start-worker",selection={}) {
+    const request=launch(action,{...selection,approval:"paired",conversationId:randomUUID()});
     const first=await tick(request);
     assert.equal(first.status,"approval");
     assert.deepEqual(launches,[]);
@@ -149,6 +149,22 @@ async function fixture(t) {
     published,warnings,tick,reopen,answer,packet,controls,consent,envelope,key,local,save,root,
     receipt:id=>ledger.receiptByRequest(id),get ledger(){return ledger},get relay(){return relay}};
 }
+
+test("Haiku Low signed peer keeps native Auto and one verified binding through reply",async t=>{
+  const x=await fixture(t);
+  const {request,decide}=await x.stage("start-orc",{model:"haiku",effort:"low"});
+  await x.tick(decide());
+  const confirmation=x.packet(request.id);
+  assert.equal(confirmation.status,"ready");
+  const {sessionId,generation,model,effort,approvalMode,sandbox}=JSON.parse(confirmation.text);
+  assert.equal(x.bindings.get("fleet:peer:"+sessionId).sessionId,sessionId);
+  assert.deepEqual({generation,model,effort,approvalMode,sandbox},
+    {generation:1,model:"haiku",effort:"low",approvalMode:"auto",sandbox:"workspace-write"});
+  await x.tick();
+  x.answer(request.id,"READY");await x.tick();
+  assert.equal(x.packet(request.id).text,"READY");
+  assert.equal(x.launches.length,1);assert.equal(x.prompts.length,1);
+});
 
 for (const action of ["start-worker","start-orc"]) for (const channel of ["text","voice-transcript"]) {
   test(action+" paired "+channel+" launches once, monitors, steers and collects through the broker",async t=>{
@@ -410,6 +426,18 @@ test("two simultaneous collects cannot both submit the first approved brief",asy
   await x.reopen();await x.tick();
   assert.equal(x.prompts.length,1);
 });
+
+for (const code of ["ORCHESTRATOR_SELECTION_UNSUPPORTED","MODEL_NOT_ADVERTISED","EFFORT_NOT_SUPPORTED","INTERNAL_ERROR"]) {
+  test("broker receipt reports "+code+" at the correct certainty level",async t=>{
+    const x=await fixture(t);
+    x.controls.failStart=Object.assign(new Error("private diagnostics"),{code});
+    const packet=await x.tick(launch());
+    assert.equal(packet.status,code==="INTERNAL_ERROR"?"unknown":"rejected");
+    if(code!=="INTERNAL_ERROR") assert.ok(packet.text.includes(code));
+    assert.doesNotMatch(packet.text,/private diagnostics/);
+    assert.equal(x.launches.length,0);assert.equal(x.prompts.length,0);
+  });
+}
 
 test("a correlated broker refusal exposes only the safe code and never falls back to CLI",async t=>{
   const x=await fixture(t);

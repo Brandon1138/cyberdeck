@@ -32,6 +32,17 @@ function setup(unavailable = false) {
 
 const request = { provider: "codex" as const, cwd: "/repo", scope: "fleet" as const };
 
+it("admits the reviewed Claude Haiku Low Fleet selection with native Auto", async () => {
+  const { manager, start } = setup();
+  const selection = { ...request, provider: "claude", model: "haiku", effort: "low", approvalMode: "auto" } as const;
+  await expect(manager.create({ ...selection, effort: "ultra" }))
+    .rejects.toMatchObject({ code: "ORCHESTRATOR_SELECTION_UNSUPPORTED" });
+  expect(start).not.toHaveBeenCalled();
+  const result = await manager.create(selection);
+  expect(result.binding).toMatchObject({ provider: "claude", model: "haiku", effort: "low", kind: "peer" });
+  expect(start.mock.calls[0]![0]).toMatchObject({ approvalMode: "auto", sandbox: "workspace-write" });
+});
+
 describe("Codex orchestrator launch discovery", () => {
   it.each(["gpt-6-astra", "future-codex-model"])("accepts discovered %s without a static entry", async (model) => {
     const { manager, start, list } = setup();
@@ -43,6 +54,12 @@ describe("Codex orchestrator launch discovery", () => {
         provider: "codex",
         source: "provider-query",
         models: ["gpt-6-astra", "future-codex-model", "empty-efforts", "future-efforts"],
+      }),
+      expect.objectContaining({
+        provider: "claude",
+        source: "fallback-catalog",
+        models: expect.arrayContaining(["haiku"]),
+        approvalModes: ["auto"],
       }),
       expect.objectContaining({
         provider: "cursor",

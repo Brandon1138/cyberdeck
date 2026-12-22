@@ -69,6 +69,15 @@ in this example would be `501 pilot 1de08666-aafa-4527-8b10-a81a0274ee14`.
 | `request-orc` | `target` set to `strigoi`, `text`, optional `inReplyTo` | Legacy request for Strigoi’s judgment. This deliberately involves the resident. |
 
 Use `grok` for Grok Build with an exact model from a live provider query.
+The relay intersects the reviewed Cursor and Grok catalogs with the configured
+broker's worker and Orc listings. It checks the selected role again before
+launch. A missing listing disables that route. Existing pins stay unchanged.
+Provider pages include per-model `worker` and `orc` availability for these
+providers. When present, `orcEfforts` replaces `efforts` for that Orc.
+On older brokers the Claude summary lists Haiku in `orcUnavailable`. Its
+worker remains available. Each new peer needs its own approval.
+Explicit selection refusals carry a bounded error code. Lost or ambiguous
+receipts stay unknown and must never trigger automatic relaunch.
 For Grok Build, omit `effort` or use a choice listed for that exact model.
 Omit `effort` for Cursor. Keep existing Cursor pins with Cursor.
 Use one listed effort for Codex and Claude. For Antigravity, match an effort

@@ -22,7 +22,7 @@ export const ORCHESTRATOR_CATALOG: readonly OrchestratorCatalogEntry[] = [
   {
     provider: "claude",
     label: "Claude",
-    models: ["sonnet", "opus", "fable"],
+    models: ["sonnet", "opus", "fable", "haiku"],
     efforts: ["native-default", "low", "medium", "high", "xhigh", "max"],
   },
   {

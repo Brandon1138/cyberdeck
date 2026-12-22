@@ -170,14 +170,13 @@ export class OrchestratorManager {
     return this.createBound(request, scope, true, undefined, origin);
   }
 
-  /**
-   * Fleet and creation validate against the same discovery context (Codex, Cursor, Antigravity).
-   * Claude has no listing command to query.
-   */
+  /** Fleet and creation share discovery. Claude only exposes static aliases. */
   async capabilities(): Promise<ResolvedWorkerCapability[]> {
+    const claude = fallbackWorkerCapabilities("Claude has no model-listing command", "claude");
     if (this.readCapabilities === undefined) {
       return [
         ...fallbackWorkerCapabilities("Codex orchestrator discovery is unavailable", "codex"),
+        ...claude,
         ...fallbackWorkerCapabilities("Grok Build orchestrator discovery is unavailable", "grok"),
         ...fallbackWorkerCapabilities("Cursor orchestrator discovery is unavailable", "cursor"),
         ...fallbackWorkerCapabilities("Antigravity orchestrator discovery is unavailable", "antigravity"),
@@ -186,7 +185,7 @@ export class OrchestratorManager {
     const [codex, cursor, antigravity, grok] = await Promise.all([
       this.readCapabilities("codex"), this.readCapabilities("cursor"), this.readCapabilities("antigravity"), this.readCapabilities("grok"),
     ]);
-    return [...codex, ...cursor, ...antigravity, ...grok];
+    return [...codex, ...claude, ...cursor, ...antigravity, ...grok];
   }
 
   /**

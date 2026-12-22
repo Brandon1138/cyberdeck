@@ -48,9 +48,9 @@ impl RuntimeSession {
         if self.claude_follow_up() {
             return Ok(self.delivery_hold().is_none() && self.inputs.rendered.is_empty());
         }
-        // Grok buffers framed instructions. AGY drops terminal input before
-        // the composer opens, even though its process is already active.
-        Ok(self.provider() != "antigravity"
+        // A live Codex remote client or AGY process can precede its composer.
+        // Grok buffers framed instructions independently.
+        Ok(!matches!(self.provider(), "antigravity" | "codex")
             || (self.composer.input_ready == Some(true)
                 && !self.composer.occupied
                 && self.activity != ProviderTerminalActivity::Working
@@ -79,7 +79,13 @@ impl LiveRegistry {
     ) -> Result<()> {
         self.effects.assert_may_consume(id)?;
         let session = self.session(id)?;
-        let deadline = Instant::now() + LIMIT;
+        // Leave headroom inside the relay's 45s RPC window for persistence.
+        let deadline = Instant::now()
+            + if session.lock().provider() == "codex" {
+                Duration::from_secs(30)
+            } else {
+                LIMIT
+            };
         let mut stable = None;
         let epoch = session.lock().epoch;
         loop {
@@ -92,7 +98,7 @@ impl LiveRegistry {
                     ));
                 }
                 if r.unattended_ready(generation)? && r.human_submissions == 0 {
-                    r.provider() != "antigravity"
+                    !matches!(r.provider(), "antigravity" | "codex")
                         || stable.get_or_insert_with(Instant::now).elapsed() >= STABLE
                 } else {
                     stable = None;

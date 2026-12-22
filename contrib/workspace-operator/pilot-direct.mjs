@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { challengeFor } from "./pilot-dot.mjs";
-import { describe, selection } from "./pilot-catalog.mjs";
+import { discovery, selection, selectionProblem } from "./pilot-catalog.mjs";
 import { uuid } from "./pilot-core.mjs";
 import { enableReplyTool, supportsWorkspaceReply, workspaceAnswers } from "./pilot-answer.mjs";
 
@@ -214,6 +214,8 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     const dir=join(settings.workspaces[p.workspace],p.id);
     if (!current() || dir!==p.cwd || realpathSync(settings.workspaces[p.workspace])!==settings.workspaces[p.workspace])
       return reject(cmd,"Workspace mismatch.");
+    const problem=await selectionProblem(settings,deck,cmd);
+    if (problem) return reject(cmd,problem+". No launch attempted. Refresh models and review the exact provider.");
     mkdirSync(dir,{mode:0o700});
     if (p.replyTool) enableReplyTool(dir);
     try { await api.check(issue); }
@@ -279,7 +281,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
         return reject(cmd,"Decision was not verified or the request is no longer pending.");
       }
     }
-    if (cmd.action==="models") return completed(cmd,describe(settings,cmd));
+    if (cmd.action==="models") return completed(cmd,await discovery(settings,deck,cmd));
     if (cmd.action==="result") {
       const past=ledger.get(cmd.requestId);
       const p=past?.command.target && mine(past.command.target);
@@ -301,6 +303,10 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       if (Object.hasOwn(config.targets,cmd.target) || ledger.session(cmd.target))
         return reject(cmd,"Alias already reserved. Check its status first.");
       const selected=selection(settings,cmd);
+      if (cmd.provider==="cursor" && settings.catalog.find(p=>p.provider==="cursor")?.source==="fallback-catalog")
+        return reject(cmd,"CURSOR_LISTING_UNAVAILABLE. Use models. Grok Build requires a separate reviewed request.");
+      if (cmd.provider==="grok" && !settings.catalog.some(p=>p.provider==="grok"))
+        return reject(cmd,"PROVIDER_NOT_REVIEWED. Grok Build needs its own local catalog entry and a new request.");
       if (!selected || !Object.hasOwn(settings.workspaces,cmd.workspace))
         return reject(cmd,"Workspace or exact model and effort unavailable. Use models. No fallback.");
       const orc=cmd.action==="start-orc";
@@ -313,6 +319,8 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       const paired=cmd.approval==="paired";
       if (paired && (!settings.dot || !reviewDot)) return reject(cmd,"Paired confirmation unavailable.");
       if (orc || paired) {
+        const problem=await selectionProblem(settings,deck,cmd);
+        if (problem) return reject(cmd,problem+". No approval requested. Refresh models and review the exact provider.");
         const approval=settings.dot && reviewDot ? JSON.stringify(challengeFor(config,issue,cmd,plan)) :
           "Operator confirmation required. Review this Fleet Orc in a trusted terminal using 501-approve "+cmd.id+
           ". Only an explicit yes there can authorize this request. A queue message cannot approve it.";
@@ -385,6 +393,8 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
 }
 
 const refused=new Set(["PROVIDER_PERMISSION_MODE_NOT_APPLIED","ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED",
+  "ORCHESTRATOR_SELECTION_UNSUPPORTED","MODEL_NOT_ADVERTISED","EFFORT_NOT_SUPPORTED",
+  "PROVIDER_NOT_REGISTERED","PROVIDER_SANDBOX_UNSUPPORTED","MODEL_ID_NOT_CANONICAL",
   "SELECTION_UNSUPPORTED","UNSUPPORTED_MODEL","MODEL_UNSUPPORTED","METHOD_NOT_FOUND","INVALID_REQUEST",
   "ORCHESTRATOR_PROVIDER_UNSUPPORTED","APPROVAL_MODE_NOT_SUPPORTED"]);
 const submitRefused=new Set(["SESSION_NOT_ACTIVE","SESSION_BUSY","NOT_SESSION_CONTROLLER","SESSION_NOT_FOUND",

@@ -126,6 +126,22 @@ describe("automated provider startup delivery", () => {
   const agyPrompt = "\x1b[2J\x1b[H> Auto mode: edits & runs commands automatically (shift+tab to cycle)\r\n" +
     "─────────────────────────────────\r\n? for shortcuts auto · Gemini Neon · high";
 
+  it("holds a guarded Luna brief until the empty Codex composer survives startup", async () => {
+    const { registry, record, handles: [handle] } = await harness("codex");
+    const send = registry.submit(record.id, undefined, "one request", record.generation!);
+    handle!.emit(CLEAR + "Connecting to app-server…");
+    await new Promise(resolve => setTimeout(resolve, 150));
+    handle!.emit(READY.codex);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    handle!.emit(CLEAR + "› operator draft\r\n? for shortcuts");
+    await new Promise(resolve => setTimeout(resolve, 550));
+    expect(handle!.writes).toHaveLength(0);
+    handle!.emit(CLEAR + "› Ask Codex to do anything\r\nGPT-6-Luna low · /pilot\r\n← for agents · ? for shortcuts");
+    await send;
+    expect(handle!.writes).toHaveLength(1);
+    expect(handle!.writes[0]!.toString()).toContain("one request");
+  });
+
   it("holds a guarded 501 send through a transient Antigravity input field and writes once", async () => {
     const { registry, record, handles: [handle] } = await harness("antigravity");
     const send = registry.submit(record.id, undefined, "one request", record.generation!);

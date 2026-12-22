@@ -20,15 +20,16 @@ export function guardUnattended(runtime: RuntimeSession, generation: number, cur
   };
 }
 
-// A ready AGY composer can disappear briefly during initialization. Never
+// Codex remote and AGY can redraw the composer during initialization. Never
 // replay after a write. Only wait here, before transcript or PTY mutation.
 export async function waitForUnattended(runtime: RuntimeSession, ready: () => boolean): Promise<void> {
-  const deadline = performance.now() + 10_000;
+  const provider = runtime.record.provider;
+  const deadline = performance.now() + (provider === "codex" ? 30_000 : 10_000);
   let stable: number | undefined;
   for (;;) {
     if (ready()) {
       stable ??= performance.now();
-      if (runtime.record.provider !== "antigravity" || performance.now() - stable >= 500) return;
+      if ((provider !== "antigravity" && provider !== "codex") || performance.now() - stable >= 500) return;
     } else stable = undefined;
     if (performance.now() >= deadline) throw new RegistryError("SESSION_BUSY", "No stable provider input field");
     await delay(100);

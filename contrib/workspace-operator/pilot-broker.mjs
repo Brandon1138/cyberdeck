@@ -31,6 +31,11 @@ export function brokerDeck(path,{connect,stat=lstatSync}={}) {
     return rpc(method,params,timeout);
   }
   return {
+    async capabilities(orc) {
+      const rows=await call(orc?"orchestrator.capabilities":"worker.capabilities",{});
+      if (!Array.isArray(rows)) throw new Error("Invalid capability list");
+      return rows;
+    },
     async rows() {
       const rows=await call("session.list",{});
       if (!Array.isArray(rows)) throw new Error("Invalid session list");

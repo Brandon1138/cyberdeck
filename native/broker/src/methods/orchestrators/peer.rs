@@ -28,7 +28,7 @@ fn validate_selection(p: &Value) -> Result<(), RpcError> {
     let effort = text(&p["effort"]);
     let supported = match provider {
         "codex" => matches!(model, "gpt-5.6-sol" | "gpt-5.6-terra"),
-        "claude" => matches!(model, "sonnet" | "opus" | "fable"),
+        "claude" => matches!(model, "sonnet" | "opus" | "fable" | "haiku"),
         "cursor" => matches!(
             model,
             "claude-fable-5-thinking-high"
