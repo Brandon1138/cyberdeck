@@ -113,6 +113,7 @@ const COMPOSER_SCAN_LINES = 200;
  * write into a picker, startup notice, or a future UI this parser does not understand.
  */
 export function frameInputReady(provider: ProviderId, frame: string): boolean {
+  if (provider === "grok") return frame.trimEnd().split("\n").at(-1)?.trim() === "Grok>";
   if (!["codex", "claude", "cursor", "antigravity"].includes(provider)) return false;
   const lines = frame.split("\n");
   const first = Math.max(0, lines.length - COMPOSER_SCAN_LINES);
@@ -171,6 +172,10 @@ export function frameComposerState(
   options: { modalOpen: boolean },
 ): ComposerObservation {
   const { modalOpen } = options;
+  if (provider === "grok") {
+    const content = /^Grok> (.+)$/u.exec(frame.trimEnd().split("\n").at(-1)?.trim() ?? "")?.[1]?.slice(0, 120);
+    return content && !modalOpen ? { modalOpen, occupied: true, content, evidence: content } : { modalOpen, occupied: false };
+  }
   const lines = frame.split("\n");
   // Both passes read upward from the bottom of the frame and stop at the scan window. This runs on
   // every observed frame, so it walks the lines rather than building a trimmed copy of them first.

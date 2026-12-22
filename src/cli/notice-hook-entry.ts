@@ -71,12 +71,17 @@ export async function runNoticeHookEntry(io: NoticeHookEntryIo): Promise<void> {
   const needsStdin = parsed.event === "Stop" || parsed.format === "antigravity";
   const payload = needsStdin ? await io.stdin().catch(() => "") : "";
   if (parsed.format === "antigravity" && payload !== "") {
-    await recordAntigravityConversationFromHook({
-      sessionId: parsed.sessionId,
-      stateDirectory: parsed.stateDirectory,
-      payload,
-      ...(io.now === undefined ? {} : { now: io.now }),
-    }).catch(() => undefined);
+    const data = { sessionId: parsed.sessionId, stateDirectory: parsed.stateDirectory,
+      payload, ...(io.now === undefined ? {} : { now: io.now }) };
+    try {
+      const event = JSON.parse(payload);
+      if (event.rootConversationId && event.rootConversationId !== event.conversationId) return;
+      if (parsed.event !== "Stop") await recordAntigravityConversationFromHook(data);
+      if (parsed.bindOnly && (parsed.event === "Stop" || parsed.event === "PreInvocation")) {
+        const { recordAntigravityTurn } = await import("./antigravity-turn-hook.js");
+        await recordAntigravityTurn({ ...data, event: parsed.event });
+      }
+    } catch { /* An incomplete hook must never publish an answer. */ }
   }
   if (parsed.bindOnly) return;
   if (parsed.event === "Stop" && stopHookAlreadyActive(payload)) return;

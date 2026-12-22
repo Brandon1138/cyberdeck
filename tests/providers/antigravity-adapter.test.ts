@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ANTIGRAVITY_READ_ONLY_SETTINGS } from "../../src/domain/permission-resolution.js";
 import { JobControlPlane } from "../../src/control-plane/job-control-plane.js";
 import { InMemoryProviderRegistry } from "../../src/control-plane/provider-registry.js";
 import { CONTROL_PLANE_SCHEMA_VERSION } from "../../src/domain/control-plane.js";
@@ -185,7 +186,7 @@ describe("Antigravity command construction", () => {
     });
     expect(command).toEqual({
       executable: "agy",
-      args: ["--mode", "auto", "--sandbox"],
+      args: ["--mode", "auto", "--sandbox", "--no-server", "--settings", JSON.stringify(ANTIGRAVITY_READ_ONLY_SETTINGS)],
       cwd: "/tmp/repo",
       env: {
         PATH: "",
@@ -209,9 +210,7 @@ describe("Antigravity command construction", () => {
     expect(command.args).toEqual([
       "--prompt-interactive",
       "Ping back",
-      "--mode",
-      "auto",
-      "--sandbox",
+      "--mode", "auto", "--sandbox", "--no-server", "--settings", JSON.stringify(ANTIGRAVITY_READ_ONLY_SETTINGS),
       "--effort",
       "low",
     ]);
@@ -234,7 +233,7 @@ describe("Antigravity command construction", () => {
     });
     expect(command).toEqual({
       executable: "agy",
-      args: ["--print", "inspect the fixture repository", "--mode", "plan", "--sandbox"],
+      args: ["--print", "inspect the fixture repository", "--mode", "plan", "--sandbox", "--no-server", "--settings", JSON.stringify(ANTIGRAVITY_READ_ONLY_SETTINGS)],
       cwd: "/tmp/repo",
       env: {
         PATH: "",
@@ -254,11 +253,16 @@ describe("Antigravity command construction", () => {
     expect(command.args[1]).toContain("WORKER TASK\ninspect the fixture repository");
   });
 
-  it("rejects workspace-write because accept-edits is not proven equivalent", () => {
+  it("allows interactive editing with explicit review and keeps one-shot jobs read-only", () => {
     const writeRequest = request({ sandbox: "workspace-write" }).request;
-    expect(() => buildAntigravityInteractiveCommand(writeRequest)).toThrow(
-      AntigravityUnsupportedSandboxError,
-    );
+    const { args } = buildAntigravityInteractiveCommand(writeRequest, { initialPrompt: "edit one file" });
+    expect(args.slice(0, 7)).toEqual(["--prompt-interactive", "edit one file", "--mode", "auto", "--sandbox", "--no-server", "--settings"]);
+    expect(JSON.parse(args[7]!)).toEqual({
+      toolPermission: "strict", allowNonWorkspaceAccess: false, enableTerminalSandbox: true,
+      permissions: { allow: [], ask: ["write_file(*)", "command(*)"] },
+    });
+    for (const flag of ["--dangerously-skip-permissions", "accept-edits", "--yolo"])
+      expect(args).not.toContain(flag);
     expect(() => buildAntigravityHeadlessCommand(writeRequest)).toThrow(
       AntigravityUnsupportedSandboxError,
     );
@@ -326,7 +330,7 @@ describe("Antigravity plain-text output", () => {
 describe("Antigravity capability evidence", () => {
   it("reports unsupported and live-unverified behavior honestly", () => {
     expect(antigravityCapability("structured-streaming")?.support).toBe("unsupported");
-    expect(antigravityCapability("workspace-write")?.support).toBe("unsupported");
+    expect(antigravityCapability("workspace-write")?.support).toBe("supported");
     expect(antigravityCapability("agent-selection-from-contract")?.support).toBe("unsupported");
     expect(antigravityCapability("conversation-resume")?.support).toBe("supported");
     expect(antigravityCapability("mcp-hosting")?.support).toBe("supported");
@@ -375,7 +379,7 @@ describe("AntigravityJobDispatchAdapter", () => {
     expect(accepted).toEqual({ schemaVersion: 1, jobId: dispatch.jobId, acceptedAt: NOW });
     expect(observed).toEqual({
       executable: "agy",
-      args: ["--print", "inspect the fixture repository", "--mode", "plan", "--sandbox"],
+      args: ["--print", "inspect the fixture repository", "--mode", "plan", "--sandbox", "--no-server", "--settings", JSON.stringify(ANTIGRAVITY_READ_ONLY_SETTINGS)],
       cwd: workspace,
       env: {
         PATH: "",

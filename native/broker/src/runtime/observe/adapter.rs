@@ -168,7 +168,14 @@ impl<D: ReplayDigest> WorkerTurnObservationAdapter<D> {
             state["modalOpen"] == false
                 && state["occupied"] == false
                 && (provider != "cursor" || activity != "working")
-                && D::frame_input_ready(provider, d.input_frame_text()),
+                && D::frame_input_ready(
+                    provider,
+                    if provider == "grok" {
+                        &frame
+                    } else {
+                        d.input_frame_text()
+                    },
+                ),
         );
         state
     }

@@ -1,8 +1,61 @@
 import { describe, expect, it } from "vitest";
+import { InputScreen } from "../../src/domain/terminal-screen.js";
 import { WorkerTurnObservationAdapter } from "../../src/runtime/worker-turn-observation-adapter.js";
 import { PROVIDER_SCREENS, redraw } from "./provider-screen-fixtures.js";
 
 describe("WorkerTurnObservationAdapter", () => {
+  it("accepts a first-row erase on an empty restored screen only", () => {
+    const reset = "\x1b[?1049h\x1b[H\x1b[2JSign in\r\nWait\x1b[?1049l";
+    const paint = "\r\x1b[9A\x1b[K\r\nLoaded\r\n\x1b[J> \r\n? for shortcuts auto · Gemini Neon · high";
+    const adapter = new WorkerTurnObservationAdapter();
+    for (const [prefix, extra, ready] of [
+      ["", "", true], ["draft\r", "", false], ["", "\x1b[1@", false], ["", "\x1b[?1049l", false],
+    ] as const) {
+      const replay = adapter.createReplay(128 * 1024);
+      for (const byte of Buffer.from(prefix + reset + extra + paint)) replay.appendBytes(Buffer.of(byte));
+      expect(adapter.composer("antigravity", replay).inputReady).toBe(ready);
+    }
+  });
+
+  it("shifts write positions on deletion and respects backward tab stops during a redraw", () => {
+    const screen = new InputScreen();
+    screen.append("01234567--ABC");
+    const pos = screen.snapshot()?.writtenAt(10, 11);
+    screen.append("\x1b[Z\x1b[P\x1b[0P");
+    expect(screen.text()).toBe("01234567ABC");
+    expect(screen.snapshot()?.writtenAt(8, 9)).toBe(pos);
+    screen.append("\x1b[Z!\x1b[18G\x1b[2Z?\x1b[99Z\x1b[2P");
+    expect(screen.text()).toBe("234567?BC");
+    screen.append("\x1b[1;2P");
+    expect(screen.snapshot()).toBeUndefined();
+  });
+
+  it("recognizes the Antigravity sign-in redraw only after the restored origin is cleared", () => {
+    const adapter = new WorkerTurnObservationAdapter();
+    const replay = adapter.createReplay(128 * 1024);
+    for (const byte of Buffer.from("\x1b[?2026$p\x1b[?2027$p\x1b[?1049h\x1b[H\x1b[2JSigning in\r\nWait\x1b[?1049l")) {
+      replay.appendBytes(Buffer.of(byte));
+    }
+    expect(adapter.composer("antigravity", replay).inputReady).toBe(false);
+    const prompt = "\x1b[>5u\x1b[?u\x1b[0 q\r\x1b[J> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n" +
+      "? for shortcuts\x1b[40X\x1b[40Cauto · Gemini Neon · high\r\x1b[1A\x1b[2C\x1b[?25h";
+    for (const byte of Buffer.from(prompt)) replay.appendBytes(Buffer.of(byte));
+    expect(adapter.composer("antigravity", replay).inputReady).toBe(true);
+    replay.appendBytes(Buffer.from("\x1b[?5W\r\x1b[K> \r\n? for shortcuts auto · Gemini Neon · high"));
+    expect(adapter.composer("antigravity", replay).inputReady).toBe(true);
+    replay.appendBytes(Buffer.from("\x1b[?7W"));
+    expect(adapter.composer("antigravity", replay).inputReady).toBe(false);
+
+    const screen = new InputScreen();
+    screen.append("first\r\nuntouched\x1b[?1049h\x1b[H\x1b[2J\x1b[?1049l\r\x1b[J");
+    expect(screen.snapshot()).toBeUndefined();
+    screen.append("\x1b[H\x1b[2JABCDEF\x1b[2G\x1b[3X");
+    expect(screen.text()).toBe("A   EF");
+    expect(screen.snapshot()?.writtenAt(1, 4)).toBe(-1);
+    screen.append("Z");
+    expect(screen.text()).toBe("AZ  EF");
+  });
+
   it("distinguishes Codex MCP startup from model work and ready prompts", () => {
     const adapter = new WorkerTurnObservationAdapter();
     const replay = adapter.createReplay(128 * 1024);
@@ -161,7 +214,7 @@ describe("WorkerTurnObservationAdapter", () => {
   it.each(["codex", "claude", "cursor", "antigravity"])("returns unknown activity after unsupported %s editing", (provider) => {
     const adapter = new WorkerTurnObservationAdapter();
     const replay = adapter.createReplay(128 * 1024);
-    replay.appendBytes(Buffer.from(redraw(["Working", "esc to interrupt"]) + "\u001b[1P"));
+    replay.appendBytes(Buffer.from(redraw(["Working", "esc to interrupt"]) + "\u001b[1@"));
     expect(adapter.activity(provider, replay)).toBe("unknown");
     expect(adapter.composer(provider, replay).inputReady).toBe(false);
   });
@@ -276,7 +329,7 @@ describe("WorkerTurnObservationAdapter", () => {
   it("fails closed after unsupported screen edits until a full redraw, and resets per process", () => {
     const adapter = new WorkerTurnObservationAdapter();
     const replay = adapter.createReplay(128 * 1024);
-    replay.appendBytes(Buffer.from("› \n? for shortcuts\n\u001b[1P"));
+    replay.appendBytes(Buffer.from("› \n? for shortcuts\n\u001b[1@"));
     expect(adapter.composer("codex", replay).inputReady).toBe(false);
     replay.appendBytes(Buffer.from("\u001b[1;1H\u001b[J› \n? for shortcuts\n"));
     expect(adapter.composer("codex", replay).inputReady).toBe(true);
@@ -287,7 +340,7 @@ describe("WorkerTurnObservationAdapter", () => {
   it("preserves the occupied-composer hold when startup screen projection is unsupported", () => {
     const adapter = new WorkerTurnObservationAdapter();
     const replay = adapter.createReplay(128 * 1024);
-    replay.appendBytes(Buffer.from("\u001b[1P│ > operator's unsent draft │\n? for shortcuts\n"));
+    replay.appendBytes(Buffer.from("\u001b[1@│ > operator's unsent draft │\n? for shortcuts\n"));
     expect(adapter.composer("claude", replay)).toMatchObject({
       inputReady: false, occupied: true, content: "operator's unsent draft",
     });

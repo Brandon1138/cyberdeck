@@ -1,91 +1,5 @@
 import { providerExecutionSupport, type ExecutionSupportStatus } from "../domain/execution-support.js";
-
-type AntigravityCapabilitySupport = "supported" | "unsupported" | "live-unverified";
-
-interface AntigravityCapabilityView {
-  readonly capability: string;
-  readonly support: AntigravityCapabilitySupport;
-  readonly reason: string;
-}
-
-const ANTIGRAVITY_CAPABILITIES: readonly AntigravityCapabilityView[] = [
-  {
-    capability: "interactive-command",
-    support: "supported",
-    reason: "fixture-proven command construction for a broker-owned PTY; live launch is unverified",
-  },
-  {
-    capability: "headless-one-shot-mechanics",
-    support: "supported",
-    reason: "fixture-proven bounded process mechanics for the help-advertised --print form",
-  },
-  {
-    capability: "structured-streaming",
-    support: "unsupported",
-    reason: "agy documents no output-format or structured-streaming surface",
-  },
-  {
-    capability: "workspace-write",
-    support: "unsupported",
-    reason:
-      "accept-edits is documented, but committed evidence does not prove equivalence to workspace-write without automatic approval",
-  },
-  {
-    capability: "agent-selection-from-contract",
-    support: "unsupported",
-    reason: "the shared request has no explicit agent field and opaque role is never reinterpreted",
-  },
-  {
-    capability: "automatic-model-or-agent-selection",
-    support: "unsupported",
-    reason: "Cyberdeck neither chooses nor infers a provider-native model or agent",
-  },
-  {
-    capability: "routing-fallback-retry",
-    support: "unsupported",
-    reason: "the adapter runs only the explicitly selected provider once",
-  },
-  {
-    capability: "durable-headless-conversation",
-    support: "unsupported",
-    reason: "each bounded job is a fresh invocation and emits no continuation flag",
-  },
-  {
-    capability: "usage-reporting",
-    support: "unsupported",
-    reason: "no documented usage envelope exists; missing usage remains absent",
-  },
-  {
-    capability: "conversation-resume",
-    support: "supported",
-    reason: "reopens the bound native conversation via --conversation once captured by hook metadata; fails closed when unbound",
-  },
-  {
-    capability: "mcp-hosting",
-    support: "supported",
-    reason: "session-scoped --add-dir .agents/mcp_config.json and --settings mcp(cyberdeck/*) allowlist with --no-server isolation",
-  },
-  {
-    capability: "orchestrator-remote-control",
-    support: "supported",
-    reason: "orchestrator launches pass --remote-control for phone/web session handoff without blocking the TUI",
-  },
-  {
-    capability: "plain-text-result-interpretation",
-    support: "live-unverified",
-    reason: "agy documents neither a result envelope nor exit-code semantics",
-  },
-  {
-    capability: "headless-prompt-and-output-runtime",
-    support: "live-unverified",
-    reason: "verifying prompt arity and actual print output requires a forbidden model call",
-  },
-  {
-    capability: "authentication-status",
-    support: "live-unverified",
-    reason: "agy help documents no authentication-status command",
-  },
-];
+import { ANTIGRAVITY_CAPABILITIES, type AntigravityCapabilitySupport } from "../domain/antigravity-capabilities.js";
 
 /**
  * How a capability claim below was established. The kinds are deliberately never collapsed into a
@@ -102,8 +16,8 @@ const ANTIGRAVITY_CAPABILITIES: readonly AntigravityCapabilityView[] = [
  * - `unsupported` — Cyberdeck deliberately does not do this, or the provider documents no surface
  *   for it.
  *
- * There is no `live-proven` row anywhere in this file. Adding one requires an actual authorized
- * paid call, and the test suite asserts its absence so it cannot be granted by editing prose.
+ * A live-proven row records a dated, authorized provider call. The exact supported cases
+ * and limits are listed in docs/provider-acceptance-20261222.md. Recheck the local runtime.
  */
 export type CapabilityEvidence =
   | "fixture-proven"
@@ -129,6 +43,7 @@ export interface ProviderCapabilityRow {
 export const PROVIDER_EXECUTABLES = {
   claude: "claude",
   cursor: "agent",
+  grok: "grok",
   antigravity: "agy",
 } as const;
 
@@ -145,7 +60,9 @@ const ANTIGRAVITY_ROWS: readonly ProviderCapabilityRow[] = ANTIGRAVITY_CAPABILIT
   (capability) => ({
     provider: "antigravity",
     capability: capability.capability,
-    evidence: ANTIGRAVITY_EVIDENCE[capability.support],
+    evidence: capability.support === "supported" &&
+      ["interactive-command", "workspace-write", "read-only", "mcp-hosting", "conversation-resume"].includes(capability.capability)
+      ? "live-proven" : ANTIGRAVITY_EVIDENCE[capability.support],
     reason: capability.reason,
   }),
 );
@@ -314,17 +231,38 @@ const EXECUTION_ROWS: ProviderCapabilityRow[] = (Object.keys(PROVIDER_EXECUTABLE
   if (support === undefined) return [];
   const evidence = (status: ExecutionSupportStatus): CapabilityEvidence => status === "supported" ? "fixture-proven" : status === "unproved" ? "live-unverified" : "unsupported";
   return [
-    { provider, capability: "host-execution", evidence: evidence(support.host.status), reason: support.host.reason },
+    { provider, capability: "host-execution", evidence: support.host.status === "supported"
+      && (provider === "grok" || provider === "antigravity") ? "live-proven" : evidence(support.host.status), reason: support.host.reason },
     { provider, capability: "container-execution", evidence: evidence(support.container.status), reason: support.container.gate === undefined ? support.container.reason : `${support.container.reason}; gate: ${support.container.gate}` },
   ];
 });
 /** Every presented row, ordered by provider id then capability. Order encodes no preference. */
-export const PROVIDER_CAPABILITY_ROWS: readonly ProviderCapabilityRow[] = [
+export const PROVIDER_CAPABILITY_ROWS: readonly ProviderCapabilityRow[] = ([
   ...ANTIGRAVITY_ROWS,
   ...CLAUDE_ROWS,
   ...CURSOR_ROWS,
+  { provider: "grok", capability: "reasoning-effort", evidence: "live-proven",
+    reason: "Grok Build 2.0.9 confirmed medium on grok-4.7 before two 501 turns and in a separate resume test on 2026-12-22. Available choices vary by model." },
+  { provider: "grok", capability: "interactive-command", evidence: "live-proven",
+    reason: "Grok Build 2.0.9 handled two synthetic requests through an isolated broker on 2026-12-22." },
+  { provider: "grok", capability: "mcp-hosting", evidence: "live-proven",
+    reason: "Grok Build 2.0.9 used a scoped progress tool on both sides of resume on 2026-12-22." },
+  { provider: "grok", capability: "conversation-resume", evidence: "live-proven",
+    reason: "Grok Build 2.0.9 recalled a test value in the bound ACP session on 2026-12-22 after the source file changed." },
+  { provider: "grok", capability: "workspace-write", evidence: "live-proven",
+    reason: "Grok Build 2.0.9 edited a workspace fixture on 2026-12-22. The sandbox denied a sibling edit outside temporary storage. Edits can run without review." },
+  { provider: "grok", capability: "read-only", evidence: "live-proven",
+    reason: "Grok Build 2.0.9 refused a fixture edit in Ask mode on 2026-12-22. Reads can extend outside the workspace." },
+  { provider: "grok", capability: "automatic-model-or-agent-selection", evidence: "unsupported",
+    reason: "Grok Build requires a model from its own provider query." },
+  { provider: "grok", capability: "routing-fallback-retry", evidence: "unsupported",
+    reason: "Cyberdeck uses the selected provider without fallback." },
+  { provider: "grok", capability: "structured-streaming", evidence: "fixture-proven",
+    reason: "Assistant chunks are scoped by the native session and require end_turn." },
+  { provider: "grok", capability: "remote-control", evidence: "live-unverified",
+    reason: "Phone access requires operator pairing in Grok Build." },
   ...EXECUTION_ROWS,
-].sort((left, right) =>
+] satisfies ProviderCapabilityRow[]).sort((left, right) =>
   left.provider === right.provider
     ? left.capability.localeCompare(right.capability)
     : left.provider.localeCompare(right.provider),
@@ -337,7 +275,9 @@ export function capabilityRowsFor(provider: string): ProviderCapabilityRow[] {
 export function renderCapabilityMatrix(rows: readonly ProviderCapabilityRow[]): string {
   const lines = [
     "PROVIDER CAPABILITIES",
-    "  No capability below was proven by a live model call. Evidence kinds are never merged.",
+    rows.some(row => row.evidence === "live-proven")
+      ? "  Live results apply to the stated versions and dates. Verify current account and broker readiness separately."
+      : "  No capability below was proven by a live model call. Evidence kinds are never merged.",
     ["PROVIDER", "EXECUTABLE", "CAPABILITY", "EVIDENCE", "REASON"].join("\t"),
   ];
   for (const row of rows) {

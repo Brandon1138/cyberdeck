@@ -31,6 +31,8 @@ import type {
   WorkerTurnLedger,
   NativeSourceStatus,
 } from "../orchestration/session/worker-turn-ports.js";
+import { observeAntigravityTurn } from "./antigravity-turns.js";
+import { observeGrokTurn } from "./grok-turns.js";
 import { AntigravityConversationBindingStore } from "./antigravity-conversation-bindings.js";
 import { ClaudeConversationBindingStore } from "./claude-conversation-bindings.js";
 import { CodexConversationBindingStore } from "./codex-conversation-bindings.js";
@@ -130,13 +132,8 @@ interface ProviderBudgetTelemetryCursor {
   telemetry: ParsedProviderBudgetTelemetry;
 }
 
-/**
- * Bounded semantic transcript.
- *
- * New events use semantic-transcript.jsonl so broker startup never opens or parses legacy
- * transcript.jsonl. Reads stream retained segments. Provider output is one native final response
- * per turn; Cursor and Antigravity use explicitly marked terminal-replay fallback turns.
- */
+/** Streams retained semantic segments without opening legacy transcript.jsonl at startup.
+ * Native responses and terminal fallback turns retain their own provenance. */
 export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   readonly path: string;
   readonly legacyPath: string;
@@ -217,6 +214,10 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
   async observeProviderTurns(input: CaptureProviderTurns): Promise<WorkerTurnObservation> {
     await this.init();
     await this.hydrateWorkerLedger(input.sessionId);
+    const completed = this.completionLedgers.get(input.sessionId)?.completedTurns ?? 0;
+    const observe = input.provider === "antigravity" ? observeAntigravityTurn : input.provider === "grok" ? observeGrokTurn : undefined;
+    const result = await observe?.(this.stateDirectory, input, completed);
+    if (result !== undefined) return result;
     let native: NativeTurnRead;
     try {
       native = input.provider === "claude" ? await this.readClaudeTurns(input)
@@ -230,14 +231,12 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
       && !nativeAvailable && (native.status === "unbound" || native.status === "missing")
       && !await this.codexConversations.exists(input.sessionId)
       ? await readCodexBootstrapReadiness(input, this.options.codexRemoteHome) : undefined;
-    // Cursor and Antigravity have no native transcript at all, so a fallback is their only turn and
-    // is always allowed. For Claude and Codex the caller controls it, and only permits one after the
-    // native read has been retried and come back empty.
+    // Older Antigravity sessions without managed turn hooks still rely on terminal replay.
     const nativeProvider = input.provider === "claude" || input.provider === "codex";
     const fallbackRequested = nativeProvider ? input.allowFallback === true && native.status === "missing" && !input.allowCodexBootstrap
-      : input.allowFallback ?? (input.provider === "cursor" || input.provider === "antigravity");
+      : input.allowFallback ?? (input.provider === "cursor" || input.provider === "antigravity" || input.provider === "grok");
     const nativeOrdinal = this.semanticKey(input.sessionId, `${input.provider}:${input.turnNumber}`);
-    const fallbackAllowed = fallbackRequested && input.turnNumber > (this.completionLedgers.get(input.sessionId)?.completedTurns ?? 0)
+    const fallbackAllowed = fallbackRequested && input.turnNumber > completed
       && !this.nativeTurnOrdinals.has(nativeOrdinal);
     const turns = nativeAvailable
       ? nativeTurns

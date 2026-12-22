@@ -68,6 +68,8 @@ export function peerRemoteControlNote(provider: ProviderId): string {
       return "Launched with Claude Remote Control; it appears in the operator's phone session list once its first turn starts. The broker does not observe the link itself.";
     case "codex":
       return "Launched with Codex remote control through its managed app-server; open it from the Codex app. The broker does not observe the link itself.";
+    case "grok":
+      return "Grok Build runs on the host. Phone access depends on Remote Control already being enabled and paired. Cyberdeck cannot verify the phone link.";
     case "antigravity":
       return "Launched with Antigravity Remote Control; open it from your phone or another device via the link printed at startup. The broker does not observe the link itself.";
     default:
@@ -259,7 +261,7 @@ export class OrchestratorPeerService {
     const instructionId = request.brief === undefined ? undefined : randomUUID();
     const nativeBrief = request.provider === "claude"
       || request.provider === "codex"
-      || request.provider === "antigravity";
+      || request.provider === "antigravity" || request.provider === "grok";
     const startup: PeerStartupInstruction | undefined = instructionId === undefined ? undefined : {
       id: instructionId,
       message: request.brief!,

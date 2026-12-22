@@ -120,8 +120,12 @@ pub(super) struct Generation {
 
 impl Shared {
     pub fn new(ctx: Arc<ReadContext>) -> Arc<Self> {
+        Self::at(ctx, now_ms())
+    }
+
+    pub(crate) fn at(ctx: Arc<ReadContext>, started: i64) -> Arc<Self> {
         Arc::new(Self {
-            started: now_ms(),
+            started,
             runtime: Default::default(),
             active_workers: AtomicU64::default(),
             bindings: Mutex::new(OrchestratorStore::new(&ctx.state_dir)),

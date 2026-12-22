@@ -1,4 +1,5 @@
 import { execFile, type ExecFileOptions } from "node:child_process";
+import { GROK_CATALOG_ARGS, GROK_INITIALIZE, grokListingEnvironment, grokModelCatalog } from "./grok-model-catalog.js";
 import { CANONICAL_PROVIDER_IDS } from "../domain/provider-registration.js";
 import { ReasoningEffortSchema, type ProviderId, type ReasoningEffort } from "../domain/session.js";
 import {
@@ -9,7 +10,7 @@ import {
 /**
  * Run a listing command and read what it printed.
  *
- * Standard input is closed immediately. `agy models` prints its listing and then waits on an open
+ * Close stdin after the optional initialize frame. `agy models` prints its listing and then waits on an open
  * stdin pipe forever, so a probe that leaves one attached does not read a listing — it times out and
  * reports the provider unaskable, which is a wrong answer written confidently.
  */
@@ -17,13 +18,15 @@ export function runListingCommand(
   executable: string,
   args: readonly string[],
   options: ExecFileOptions,
+  input?: string,
 ): Promise<{ stdout: string }> {
   return new Promise((resolve, reject) => {
     const child = execFile(executable, [...args], options, (error, stdout) => {
       if (error === null) resolve({ stdout: stdout.toString() });
       else reject(error);
     });
-    child.stdin?.end();
+    child.stdin?.on("error", () => { /* An older binary may reject the command before reading. */ });
+    child.stdin?.end(input);
   });
 }
 
@@ -58,12 +61,13 @@ export interface ProviderModelProbe {
  * a provider with no models — it is a provider Cyberdeck has no read-only way to ask, which is why
  * its absence produces a named fallback rather than an empty list. Adding one is a row here.
  */
-export type ProviderListingFormat = "labelled-lines" | "codex-json";
+export type ProviderListingFormat = "labelled-lines" | "codex-json" | "grok-lines";
 
 export const PROVIDER_MODEL_LISTING_COMMANDS: Partial<
   Record<ProviderId, { executable: string; args: readonly string[]; format: ProviderListingFormat }>
 > = {
   // `agent models` printed `<id> - <label>` lines under an "Available models" header, 2026-08-16.
+  grok: { executable: "grok", args: ["models"], format: "grok-lines" },
   cursor: { executable: "agent", args: ["models"], format: "labelled-lines" },
   // `agy models` printed tab-separated `<id>\t<label>` lines after a progress line, 2026-08-16.
   antigravity: { executable: "agy", args: ["models"], format: "labelled-lines" },
@@ -106,9 +110,20 @@ export class CliProviderModelProbe implements ProviderModelProbe {
       };
     }
     let stdout: string;
+    if (provider === "grok") {
+      try {
+        const reply = await runListingCommand(command.executable, GROK_CATALOG_ARGS, {
+          cwd: "/", timeout: Math.ceil(this.timeoutMs / 2), maxBuffer: 8 * 1024 * 1024,
+          env: grokListingEnvironment(process.env),
+        }, GROK_INITIALIZE);
+        const models = grokModelCatalog(reply.stdout);
+        if (models.length) return { models };
+      } catch { /* Older builds can still list IDs without an effort table. */ }
+    }
     try {
       ({ stdout } = await runListingCommand(command.executable, command.args, {
-        timeout: this.timeoutMs,
+        ...(provider === "grok" ? { env: grokListingEnvironment(process.env) } : {}),
+        timeout: provider === "grok" ? Math.ceil(this.timeoutMs / 2) : this.timeoutMs,
         // `codex debug models` printed 355KB on 2026-08-20 — every model embeds its full
         // instruction template — and a listing truncated at the buffer is a parse failure that
         // would read as "this provider offers nothing".
@@ -123,15 +138,43 @@ export class CliProviderModelProbe implements ProviderModelProbe {
         unavailable: `${command.executable} ${command.args.join(" ")} failed: ${message}`,
       };
     }
+    if (provider === "cursor" && isGrokListing(stdout)) {
+      return { unavailable: "agent is Grok Build. Select grok with a current model ID. Cursor pins and Scout grants cannot be reused." };
+    }
     const models = command.format === "codex-json"
       ? parseCodexModelCatalog(stdout)
-      : parseModelListing(stdout);
+      : command.format === "grok-lines" ? parseGrokModelListing(stdout) : parseModelListing(stdout);
     return models.length === 0
       ? {
         unavailable: `${command.executable} ${command.args.join(" ")} printed no recognizable model ids`,
       }
       : { models };
   }
+}
+
+/** Unified agent and grok both emit this format. Never relabel a Cursor pin. */
+export function isGrokListing(output: string): boolean {
+  return /^Available models:\s*$/mu.test(output) && /^(?:Default model:|[ \t]*[-*][ \t]+default\b)/mu.test(output);
+}
+
+export function parseGrokModelListing(output: string): ProviderModel[] {
+  const models: ProviderModel[] = [];
+  const seen = new Set<string>();
+  let listing = false;
+  for (const raw of output.split("\n")) {
+    const line = raw.trim();
+    if (!listing) {
+      listing = line === "Available models:";
+      continue;
+    }
+    if (line === "") continue;
+    if (!/^[-*]\s/u.test(line)) break;
+    const id = /^[-*]\s+([A-Za-z0-9][A-Za-z0-9._:-]*)(?:\s+\(default\))?$/u.exec(line)?.[1];
+    if (!id || ["default", "constructor", "prototype"].includes(id) || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id });
+  }
+  return models;
 }
 
 /**
@@ -312,6 +355,7 @@ export class WorkerCapabilityCatalog {
         void snapshotEfforts;
         return {
           ...contract,
+          ...(provider === "grok" ? { efforts: [...new Set(Object.values(modelEfforts).flat())] } : {}),
           models: listing.models.map((model) => model.id),
           ...(Object.keys(modelLabels).length === 0 ? {} : { modelLabels }),
           ...(Object.keys(modelEfforts).length === 0 ? {} : { modelEfforts }),

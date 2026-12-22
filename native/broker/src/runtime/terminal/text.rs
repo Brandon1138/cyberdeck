@@ -94,8 +94,18 @@ pub fn terminal_fallback_result(replay: &str) -> String {
     ))
 }
 pub fn frame_fallback_result(frame: &str) -> String {
+    let lines = plain_terminal_lines(frame);
+    if lines.first().is_some_and(|s| s == "Grok Build response")
+        && lines.last().is_some_and(|s| s == "Grok>")
+    {
+        return if lines.len() == 2 {
+            "No useful provider output yet".into()
+        } else {
+            lines[1..lines.len() - 1].join("\n")
+        };
+    }
     let mut out = vec![];
-    for line in plain_terminal_lines(frame) {
+    for line in lines {
         if chrome(&line) {
             continue;
         }

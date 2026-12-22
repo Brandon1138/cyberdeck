@@ -28,7 +28,7 @@ impl RuntimeSession {
         }
         Ok(())
     }
-    fn require_active(&self) -> Result<()> {
+    pub(super) fn require_active(&self) -> Result<()> {
         self.settled()?;
         if !self.active() {
             return Err(RegistryError::new(
@@ -154,7 +154,7 @@ impl LiveRegistry {
     }
     pub async fn write(&self, id: &str, client: Option<&str>, data: Bytes) -> Result<()> {
         let session = self.session(id)?;
-        self.write_to(id, client, data, &session, None).await
+        self.write_to(id, client, data, &session, None, None).await
     }
     async fn write_to(
         &self,
@@ -163,6 +163,7 @@ impl LiveRegistry {
         data: Bytes,
         session: &LiveSession,
         epoch: Option<u64>,
+        expected_generation: Option<u64>,
     ) -> Result<()> {
         self.effects.assert_may_consume(id)?;
         let bytes = data.len();
@@ -176,6 +177,9 @@ impl LiveRegistry {
                     "SESSION_NOT_ACTIVE",
                     "Session is not active",
                 ));
+            }
+            if let Some(generation) = expected_generation {
+                r.require_unattended(generation)?;
             }
             // A focus report reaches the PTY unchanged but proves no keyboard activity.
             if bytes > 0 && !matches!(data.as_ref(), b"\x1b[I" | b"\x1b[O") {
@@ -191,6 +195,15 @@ impl LiveRegistry {
             .await
     }
     pub async fn submit(&self, id: &str, client: Option<&str>, message: &str) -> Result<()> {
+        self.submit_inner(id, client, message, None).await
+    }
+    pub(super) async fn submit_inner(
+        &self,
+        id: &str,
+        client: Option<&str>,
+        message: &str,
+        guard: Option<(u64, u64)>,
+    ) -> Result<()> {
         self.effects.assert_may_consume(id)?;
         let session = self.session(id)?;
         let (data, epoch) = {
@@ -198,6 +211,12 @@ impl LiveRegistry {
             r.settled()?;
             r.interactive()?;
             r.control(client)?;
+            if let Some((generation, epoch)) = guard {
+                if !r.is_current(epoch) || r.human_submissions != 0 {
+                    return Err(RegistryError::new("SESSION_BUSY", "Input boundary changed"));
+                }
+                r.require_unattended(generation)?;
+            }
             let data = self
                 .adapter(r.provider())?
                 .submit_input(message, &r.record)?;
@@ -226,7 +245,8 @@ impl LiveRegistry {
             r.record["meaningfulUpdatedAt"] = timestamp().into();
         }
         self.persist(&session).await?;
-        self.write_to(id, client, data, &session, Some(epoch)).await
+        self.write_to(id, client, data, &session, Some(epoch), guard.map(|g| g.0))
+            .await
     }
     pub fn resize(&self, id: &str, client: Option<&str>, cols: u16, rows: u16) -> Result<()> {
         let session = self.session(id)?;

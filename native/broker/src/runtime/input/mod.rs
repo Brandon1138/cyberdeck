@@ -13,6 +13,10 @@ pub fn encode_prompt(provider: &str, message: &str) -> Bytes {
             Bytes::from(format!("\x1b[200~{text}\x1b[201~\x1b[13u"))
         }
         "codex" | "claude" => Bytes::from(format!("{text}\x1b[13u")),
+        "grok" => {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            Bytes::from(format!("CD1 {}\r", STANDARD.encode(text.as_bytes())))
+        }
         "antigravity" => Bytes::from(format!("{text}\r")),
         _ => Bytes::from(format!("{text}\n")),
     }

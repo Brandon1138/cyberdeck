@@ -12,6 +12,7 @@ import {
   writeAntigravityMcpHost,
 } from "./mcp-hosting.js";
 import { AntigravityWorkspaceTrust, type AntigravityWorkspaceTrustOptions } from "./workspace-trust.js";
+import { hasReplyPort } from "../relay-reply.js";
 import { sessionLaunchEnvironment } from "../launch-environment.js";
 import {
   removeSessionLaunchFiles,
@@ -76,7 +77,8 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
   }
 
   private hostsMcp(session: SessionRecord): boolean {
-    return session.kind !== undefined && this.options.mcp !== undefined;
+    return this.options.mcp !== undefined &&
+      (session.kind !== undefined || (session.sandbox === "read-only" && hasReplyPort(session.cwd)));
   }
 
   private interactiveSpec(
@@ -100,7 +102,6 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
       ...(paths === undefined ? {} : {
         hostDirectory: paths.hostDirectory,
         settingsPath: paths.settingsPath,
-        isolatedServer: true,
       }),
       ...(hosted && session.kind === "orchestrator" ? { remoteControl: true } : {}),
       sourceEnvironment: source,

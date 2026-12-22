@@ -1,4 +1,4 @@
-import type { ApprovalMode, ProviderId, ReasoningEffort } from "../domain/session.js";
+import type { ApprovalMode, ProviderId, ReasoningEffort, Sandbox } from "../domain/session.js";
 
 import { PROVIDER_EXECUTION_SUPPORT, type ProviderExecutionSupport } from "../domain/execution-support.js";
 
@@ -7,6 +7,8 @@ export interface WorkerProviderCapability {
   models: readonly string[];
   efforts: readonly ReasoningEffort[];
   approvalModes: readonly ApprovalMode[];
+  /** Known refusals for host workers. Absence never grants launch permission. */
+  unsupportedSandboxes?: readonly Sandbox[];
   modelIdRule: string;
   notes: readonly string[];
   /** The provider's own display name per model id, when its listing printed one. */
@@ -138,13 +140,32 @@ export const WORKER_PROVIDER_CAPABILITIES: readonly WorkerProviderCapability[] =
   {
     provider: "antigravity",
     execution: PROVIDER_EXECUTION_SUPPORT.antigravity,
-    models: ["gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high"],
+    // Both high-effort IDs were returned by the 2026-12-21 AGY provider query.
+    // Keep them available in the explicitly labelled fallback during a listing outage.
+    models: ["gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high",
+      "gemini-4-neon-high", "claude-opus-5-5-high"],
     efforts: ["low", "medium", "high", "xhigh", "max"],
     approvalModes: ["prompt"],
-    modelIdRule: "Use the exact effort-suffixed provider ID and pass the matching effort value.",
+    modelIdRule: "Use the exact provider ID. When it ends in an effort, only that effort matches. Unsuffixed IDs can keep the provider default.",
     notes: [
+      "Interactive Antigravity uses native Auto with a terminal sandbox. Choose approvalMode prompt. In workspace-write, edits and commands require review. Read-only sessions deny both.",
+      "Use only the worker cwd. Headless edits, extra writable roots and automatic approval are unsupported.",
       "Cyberdeck trusts only the exact authorized worker cwd before launch.",
       "Workspace trust never enables dangerously-skip-permissions.",
+    ],
+  },
+  {
+    provider: "grok",
+    execution: PROVIDER_EXECUTION_SUPPORT.grok,
+    models: [],
+    efforts: [],
+    approvalModes: ["prompt"],
+    modelIdRule: "Select an exact live Grok Build ID. Omit effort for the native default or choose a value listed for this exact model.",
+    notes: [
+      "Use grok for Grok Build. Cursor pins and Scout grants do not transfer.",
+      "Delegating a Fable worker requires the operator-controlled worker.start.fable grant.",
+      "Host only. Interactive approval and one workspace are required. No guessed models during a listing outage.",
+      "Read-only requires Ask mode. The sandbox permits reads outside the workspace, plus temporary and provider state writes. Workspace edits can proceed without a prompt.",
     ],
   },
 ] as const;
@@ -223,6 +244,7 @@ export function capabilityModelEfforts(
   // over reading the range back out of the slug — `gpt-5.3-codex-spark` spells no effort at all.
   const named = capability.modelEfforts?.[model];
   if (named !== undefined) return named;
+  if (capability.provider === "grok") return [];
   const suffix = capability.efforts.find((effort) => model.endsWith(`-${effort}`));
   return suffix === undefined ? capability.efforts : [suffix];
 }
@@ -233,6 +255,7 @@ export type WorkerSelectionValidation =
       ok: false;
       code:
         | "MODEL_ID_NOT_CANONICAL"
+        | "PROVIDER_SANDBOX_UNSUPPORTED"
         | "MODEL_NOT_ADVERTISED"
         | "EFFORT_NOT_SUPPORTED"
         | "MODEL_EFFORT_MISMATCH"
@@ -249,6 +272,7 @@ export type WorkerSelectionValidation =
  */
 export function validateWorkerSelection(input: {
   provider: ProviderId;
+  sandbox?: Sandbox;
   model?: string;
   effort?: ReasoningEffort;
   approvalMode?: ApprovalMode;
@@ -259,6 +283,14 @@ export function validateWorkerSelection(input: {
       ok: false,
       code: "MODEL_NOT_ADVERTISED",
       message: `Provider ${input.provider} has no advertised autonomous-worker capability`,
+    };
+  }
+
+  if (input.sandbox !== undefined && capability.unsupportedSandboxes?.includes(input.sandbox)) {
+    return {
+      ok: false,
+      code: "PROVIDER_SANDBOX_UNSUPPORTED",
+      message: `Provider ${input.provider} does not support sandbox ${input.sandbox} for workers. Changing models or effort cannot enable it.`,
     };
   }
 
@@ -286,6 +318,9 @@ export function validateWorkerSelection(input: {
     };
   }
 
+  if (input.provider === "grok" && !input.model) {
+    return { ok: false, code: "MODEL_NOT_ADVERTISED", message: "Choose an exact Grok Build model from cyberdeck_provider_capabilities" };
+  }
   if (input.model !== undefined && !capability.models.includes(input.model)) {
     return {
       ok: false,
@@ -294,6 +329,10 @@ export function validateWorkerSelection(input: {
     };
   }
 
+  if (input.provider === "grok" && input.effort !== undefined &&
+      (!input.model || !capability.modelEfforts?.[input.model])) {
+    return { ok: false, code: "EFFORT_NOT_SUPPORTED", message: "Grok Build requires an effort range for this exact model." };
+  }
   if (input.effort !== undefined && !capability.efforts.includes(input.effort)) {
     const supported = capability.efforts.length === 0 ? "no separate effort values" : capability.efforts.join(", ");
     return {
@@ -333,7 +372,7 @@ export function validateWorkerSelection(input: {
 
   // A slug that names its own effort has already chosen one, so a second, different effort is a
   // contradiction rather than a refinement. Slugs that name none are unconstrained here.
-  if (input.model !== undefined && input.effort !== undefined) {
+  if (input.provider !== "grok" && input.model !== undefined && input.effort !== undefined) {
     const slugEffort = capability.efforts.find((effort) => input.model!.endsWith(`-${effort}`));
     if (slugEffort !== undefined && slugEffort !== input.effort) {
       return {

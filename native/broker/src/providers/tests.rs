@@ -318,6 +318,7 @@ fn ts_probes_use_fake_commands_only() {
     let probes = OrchestratorModelProbe {
         codex: &codex,
         cursor: &CursorModelProbe(&cursor),
+        grok: &models::GrokModelProbe(&cursor),
         antigravity: &AntigravityModelProbe(&cursor),
     };
     assert!(probes.list("claude")["unavailable"].is_string());

@@ -49,6 +49,45 @@ function productionFixture() {
   return { ...f, turns, io, engine, writes, observeProviderTurns };
 }
 describe("real succession instruction transport", () => {
+  it.each(["native", "journal", "detached", "release", "cancelled", "confirmed-abort", "unknown-time", "other-session", "modal", "rebound", "stale", "contradiction"])(
+    "correlates an acknowledged turn during an immediate follow-up, %s", async mode => {
+      const f = fixture();
+      Object.assign(f.record, { executionState: "active", attachmentState: mode === "detached" ? "detached" : "controlled", exitCode: null });
+      const at = f.record.createdAt;
+      const expected = { nativeSessionId: "native", providerTurnId: "interactive", acknowledgedAt: at };
+      const evidence = { id: "n", kind: "task_started", occurredAt: at, nativeSessionId: "native", providerTurnId: "interactive" };
+      const obs: WorkerTurnObservation = {
+        sessionId: f.identity.sessionId, provider: "codex", turnNumber: 1, nativeSessionId: "native",
+        nativeSourceAvailable: true, nativeActivity: "working", nativeActivityEvidence: evidence, turns: [],
+      };
+      f.observeProviderTurns.mockResolvedValue(obs);
+      expect(await f.turns.foregroundActivity(f.identity)).toMatchObject({ kind: "task_started", providerTurnId: "interactive" });
+      expect(await f.turns.foregroundActivity(f.identity, expected)).toBeUndefined();
+      if (mode === "release") Object.assign(f.record, { attachmentState: "detached" });
+      if (mode === "rebound") f.record.generation++;
+      if (mode === "modal") f.registry.workerTruth = () => ({ state: "working", modalOpen: true });
+      if (mode !== "contradiction") evidence.providerTurnId = "next";
+      if (mode === "confirmed-abort") {
+        Object.assign(evidence, { providerTurnId: "interactive", kind: "turn_aborted" });
+        obs.nativeActivity = "idle";
+      }
+      const turn = { providerTurnId: "interactive", transport: "provider-native" as const, text: "done",
+        providerOccurredAt: mode === "stale" ? "2000-01-01T00:00:00Z" : at,
+        data: { nativeSessionId: mode === "other-session" ? "other" : "native", nativeTimestampKnown: mode !== "unknown-time",
+          ...(["cancelled", "confirmed-abort"].includes(mode) ? { outcome: "cancelled" } : {}) } };
+      if (mode === "journal") {
+        f.events.push({ sessionId: f.identity.sessionId, id: randomUUID(), kind: "turn", source: "provider", cursor: 1,
+          occurredAt: at, data: { ...turn.data, semanticTurnId: "codex:interactive", transport: "provider-native", providerOccurredAt: at } });
+      } else obs.turns = [turn];
+      const result = await f.turns.foregroundActivity(f.identity, expected);
+      if (["native","journal","detached","release"].includes(mode)) {
+        expect(result).toEqual({ kind: "task_complete", nativeSessionId: "native", providerTurnId: "interactive", occurredAt: at });
+      } else if (mode === "confirmed-abort") {
+        expect(result).toEqual({ kind: "turn_aborted", nativeSessionId: "native", providerTurnId: "interactive", occurredAt: at });
+      } else expect(result).toBeUndefined();
+      expect(f.submit).not.toHaveBeenCalled();
+    });
+
   it("does not call a readable idle surface safe when native admission is refused", async () => {
     const f = productionFixture();
     try {

@@ -16,6 +16,8 @@ import {
 import type { Readable, Writable } from "node:stream";
 import { CANONICAL_PROVIDER_IDS } from "../domain/provider-registration.js";
 import { diagnoseAgent } from "../orchestration/agent-diagnostics.js";
+import { REMEDIES } from "./remedies.js";
+import { residentDiagnostic } from "./resident-diagnostic.js";
 import { ORCHESTRATOR_CATALOG } from "../orchestration/orchestrator-catalog.js";
 import { PEER_BRIEF_MAX_CHARS } from "../orchestration/orchestrator-peer-service.js";
 import { readWorkerCapabilities } from "../orchestration/worker-capabilities.js";
@@ -86,29 +88,6 @@ export class McpToolError extends Error {
     this.name = "McpToolError";
   }
 }
-
-const REMEDIES: Record<string, string> = {
-  WORKER_ROLE_REQUIRED:
-    "This reporting tool is worker-only. Orchestrators, including peers, report through their canonical reply; no binding or grant change is needed.",
-  CONTROL_PLANE_TIMEOUT:
-    "The caller deadline expired, not the operation. Worker state and mutation outcome remain unknown. Reconcile the original messageId or mutationId before retrying; never resend ambiguous provider input.",
-  CYBERDECK_BROKER_UNREACHABLE:
-    "The Cyberdeck broker is not accepting connections. Start it with `cyberdeck up`, then reconnect this server with /mcp.",
-  ACTOR_NOT_AUTHORIZED:
-    "This session holds no Cyberdeck orchestrator binding. Call cyberdeck_diagnose for the exact state, or relaunch the orchestrator through Cyberdeck.",
-  ACTOR_BINDING_ORPHANED:
-    "This server's scope has been rebound to a different session. Cyberdeck will not transfer the grant, because inheriting a successor's capabilities would widen this session's authority. Relaunch this orchestrator through Cyberdeck.",
-  CAPABILITY_DENIED:
-    "The bound grant does not cover this call. Call cyberdeck_diagnose to see the scope and capabilities actually held.",
-  STALE_THREAD_CURSOR:
-    "Continue from the cursor the previous read returned instead of rereading from zero.",
-  STALE_SCOUT_ARTIFACT_CURSOR:
-    "Continue from the nextByte cursor returned by the previous Scout artifact read.",
-  SCOUT_EGRESS_NOT_GRANTED:
-    "An operator must grant this exact Git repository root with `cyberdeck scout-egress on --root <repo>`; an Orc cannot grant itself source egress.",
-  TRANSFER_TARGET_UNBOUND:
-    "The transfer target holds no stable orchestrator binding, so it cannot receive the lease. Bind it through Cyberdeck first, then retry the transfer.",
-};
 
 export function resolveLaunchConversationId(
   env: NodeJS.ProcessEnv = process.env,
@@ -241,7 +220,7 @@ const TOOLS = [
   },
   {
     name: "cyberdeck_orchestrator_create",
-    description: "Start a peer orchestrator and return its sessionId. Ask the operator first: every create needs their express approval from your current conversation, quoted verbatim in approval.quote; without it the call returns APPROVAL_REQUIRED. The peer receives your grant unchanged and may create peers under the same rule; a workspace caller may only create in its own cwd. The peer launches detached; Claude and Antigravity peers carry Remote Control and a Codex peer its remote app-server so the operator can open them from their phone; a Cursor peer has no phone surface. Refusals are outcomes: DENIED, APPROVAL_REQUIRED, SELECTION_UNSUPPORTED, LAUNCH_FAILED. An optional brief is enqueued as the peer's first instruction; reuse mutationId to retry idempotently.",
+    description: "Start a peer orchestrator and return its sessionId. Ask the operator first: every create needs their express approval from your current conversation, quoted verbatim in approval.quote; without it the call returns APPROVAL_REQUIRED. The peer receives your grant unchanged and may create peers under the same rule; a workspace caller may only create in its own cwd. The peer launches detached; Claude and Antigravity peers carry Remote Control and a Codex peer its remote app-server so the operator can open them from their phone. Grok Build uses the grok provider and needs a paired device with Remote Control enabled. A Cursor peer has no phone surface. Refusals are outcomes: DENIED, APPROVAL_REQUIRED, SELECTION_UNSUPPORTED, LAUNCH_FAILED. An optional brief is enqueued as the peer's first instruction; reuse mutationId to retry idempotently.",
     inputSchema: {
       type: "object",
       properties: {
@@ -820,6 +799,11 @@ async function diagnose(context: McpServerContext): Promise<Record<string, unkno
         }),
       }),
   });
+  const binding = actor as { familyKey?: string; familyHolderSessionId?: string } | null;
+  const resident = status === "healthy" && transport && binding?.familyKey === "resident:strigoi"
+    && binding.familyHolderSessionId === identity.actorSessionId
+    ? residentDiagnostic(identity.actorSessionId, await boundedRequest<import("../orchestration/strigoi-ports.js").StrigoiInspection>(
+      transport, "strigoi.inspect", {}, 5_000).catch(() => undefined)) : undefined;
   return {
     server: { name: "cyberdeck", version: CYBERDECK_VERSION, pid: process.pid },
     status,
@@ -835,8 +819,9 @@ async function diagnose(context: McpServerContext): Promise<Record<string, unkno
       ...(brokerStatus === "outdated" ? { outdated: true } : {}),
       ...(brokerError === undefined ? {} : { error: brokerError }),
     },
-    actor: actor ?? null,
+    actor: resident && "remedy" in resident ? { ...binding, remedy: resident.remedy } : actor ?? null,
     remedy,
+    ...resident,
   };
 }
 

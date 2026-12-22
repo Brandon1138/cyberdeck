@@ -67,9 +67,19 @@ pub fn write_host(
     mcp: &CyberdeckMcpLaunch,
 ) -> Result<()> {
     let agents = paths.host_directory.join(".agents");
+    let mut servers = json!({});
+    let mut allow = vec![];
+    if session["kind"].is_string() {
+        servers["cyberdeck"] = mcp.server(id);
+        allow.push(MCP_PERMISSION);
+    }
+    if let Some(reply) = mcp.relay_server(session) {
+        servers["fleet_reply"] = reply;
+        allow.push("mcp(fleet_reply/reply_to_501)");
+    }
     write_json(
         &agents.join("mcp_config.json"),
-        &json!({"mcpServers":{"cyberdeck":mcp.server(id)}}),
+        &json!({"mcpServers": servers}),
     )?;
     let rules_path = agents.join("rules/AGENTS.md");
     if let Some(instructions) = session["providerInstructions"].as_str() {
@@ -85,15 +95,15 @@ pub fn write_host(
     } else {
         vec![canonical_cwd, canonical_host]
     };
-    write_json(
-        &paths.settings_path,
-        &json!({
-            "trustedWorkspaces": trusted,
-            "permissions": {
-                "allow": [MCP_PERMISSION]
-            }
-        }),
-    )
+    let mut settings = if session["sandbox"] == "workspace-write" {
+        super::commands::workspace_review_settings()
+    } else {
+        let mut policy = super::commands::read_only_settings();
+        policy["permissions"]["allow"] = json!(allow);
+        policy
+    };
+    settings["trustedWorkspaces"] = json!(trusted);
+    write_json(&paths.settings_path, &settings)
 }
 
 fn quote(arg: &str) -> String {
@@ -120,7 +130,8 @@ pub fn write_hooks(
         files::optional(fs::remove_file(path))?;
         return Ok(());
     };
-    if session["kind"].as_str().is_none() {
+    let reply = mcp.relay_server(session);
+    if session["kind"].as_str().is_none() && reply.is_none() {
         files::optional(fs::remove_file(path))?;
         return Ok(());
     }
@@ -152,23 +163,42 @@ pub fn write_hooks(
         parts.into_iter().map(quote).collect::<Vec<_>>().join(" ")
     };
     let orchestrator = session["kind"] == "orchestrator";
-    write_json(
-        &path,
-        &json!({
-            "cyberdeck": {
-                "SessionStart": [{
-                    "type": "command",
-                    "command": command("SessionStart", true),
-                    "timeout": SESSION_START_TIMEOUT
-                }],
-                "PreInvocation": [{
-                    "type": "command",
-                    "command": command("PreInvocation", !orchestrator),
-                    "timeout": PRE_INVOCATION_TIMEOUT
-                }]
-            }
-        }),
-    )
+    let mut hooks = json!({
+        "cyberdeck": {
+            "SessionStart": [{
+                "type": "command",
+                "command": command("SessionStart", true),
+                "timeout": SESSION_START_TIMEOUT
+            }],
+            "PreInvocation": [{
+                "type": "command",
+                "command": command("PreInvocation", !orchestrator),
+                "timeout": PRE_INVOCATION_TIMEOUT
+            }]
+        }
+    });
+    if session["kind"] == "worker" {
+        hooks["cyberdeck"]["Stop"] = json!([{
+            "type":"command", "timeout":10, "command":command("Stop", true)
+        }]);
+    }
+    if session["kind"].as_str().is_none() {
+        hooks = json!({});
+    }
+    if let Some(server) = reply {
+        let parts = std::iter::once(mcp.node_path.as_str())
+            .chain(
+                server["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .chain(std::iter::once("--agy-stop"));
+        let hook = parts.map(quote).collect::<Vec<_>>().join(" ");
+        hooks["fleet_reply"] = json!({"Stop":[{"type":"command","timeout":30,"command":hook}]});
+    }
+    write_json(&path, &hooks)
 }
 
 pub fn read_conversation_binding(state_directory: &str, session_id: &str) -> Option<Value> {

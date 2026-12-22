@@ -27,7 +27,7 @@ import type { JobDispatchAdapter } from "../domain/dispatch.js";
 import type { BrokerEvent } from "../domain/events.js";
 import { appStateDirectory, brokerSocketPath } from "../paths.js";
 import { AntigravityJobDispatchAdapter } from "../providers/antigravity/dispatch-adapter.js";
-import { AntigravityProviderAdapter } from "../providers/antigravity/session-adapter.js";
+import { hostAdapters } from "../providers/host-adapters.js";
 import { ClaudeProviderAdapter } from "../providers/claude.js";
 import { ClaudeJobDispatchAdapter } from "../providers/claude/dispatch-adapter.js";
 import { ClaudeWorkspaceTrust } from "../providers/claude/workspace-trust.js";
@@ -35,7 +35,6 @@ import { CodexProviderAdapter } from "../providers/codex.js";
 import { CodexWorkspaceTrust } from "../providers/codex/workspace-trust.js";
 import { CodexOrchestratorHome } from "../providers/codex/orchestrator-home.js";
 import { CursorJobDispatchAdapter } from "../providers/cursor/dispatch-adapter.js";
-import { CursorProviderAdapter } from "../providers/cursor/session-adapter.js";
 import { captureScoutWorkspaceStateHash } from "../providers/cursor/workspace-state.js";
 import { jobLaunchEnvironment } from "../providers/launch-environment.js";
 import { applyWorkerMode } from "../providers/worker-mode.js";
@@ -254,7 +253,7 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
     adapters: { codex: new CodexProviderAdapter({ mcp, codexConversations, workspaceTrust: grantGatedTrust(codexTrust),
       orchestratorHome: codexOrchestratorHome }),
       claude: new ClaudeProviderAdapter({ mcp, stateDirectory, workspaceTrust: grantGatedTrust(claudeTrust) }),
-      cursor: new CursorProviderAdapter({ mcp, stateDirectory }), antigravity: new AntigravityProviderAdapter({ mcp, stateDirectory }) },
+      ...hostAdapters(mcp, stateDirectory) },
     lookupSession: (id) => { try { return registry?.get(id); } catch { return undefined; } },
     submitEvent: (input) => workerEvents.submit(input),
   });

@@ -3,7 +3,7 @@
 use super::live::*;
 use crate::runtime::{
     contract::RuntimeSession,
-    terminal::{plain_terminal_lines, plain_terminal_text},
+    terminal::{antigravity_review, plain_terminal_lines, plain_terminal_text},
 };
 use sha2::{Digest, Sha256};
 
@@ -34,6 +34,14 @@ fn answers(provider: &str, kind: &str, dialog: &str) -> Vec<Value> {
         .collect::<Vec<_>>();
     let mut a = vec![];
     match (provider, kind) {
+        ("grok", "permission-approval" | "mcp-approval")
+            if rows.len() == 4
+                && rows[2] == "1.allowonce2.deny"
+                && rows[3] == "grokbuildpermission" =>
+        {
+            a.push(option("approve", "Allow once"));
+            a.push(option("deny", "Deny"));
+        }
         ("claude", "workspace-trust")
             if e.starts_with("quicksafetycheck:isthisaproject") && !e.contains("entery/n:") =>
         {
@@ -167,6 +175,14 @@ fn heading(provider: &str, line: &str) -> Option<&'static str> {
     let l = squeeze(line);
     let any = |words: &[&str]| words.iter().any(|s| l.contains(s));
     match provider {
+        "grok"
+            if line
+                .trim()
+                .strip_prefix("Grok Build approval ")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) =>
+        {
+            Some("permission-approval")
+        }
         "claude"
             if any(&[
                 "quicksafetycheck:isthisaproject",
@@ -226,6 +242,17 @@ fn heading(provider: &str, line: &str) -> Option<&'static str> {
 
 pub(super) fn descriptor(provider: &str, tail: &str) -> Value {
     let plain = plain_terminal_text(tail);
+    if provider == "antigravity"
+        && let Some((_, dialog, yes, no)) = antigravity_review(&plain)
+    {
+        let evidence = plain_terminal_lines(dialog).join("\n");
+        return descriptor_value(
+            provider,
+            "permission-approval",
+            &evidence,
+            vec![option("approve", yes), option("deny", no)],
+        );
+    }
     let mut kind = "unknown";
     let mut evidence = plain_terminal_lines(&jsjson::utf16_slice(&plain, -900, None)).join("\n");
     let mut options = vec![];
@@ -305,6 +332,10 @@ pub(super) fn descriptor(provider: &str, tail: &str) -> Value {
         };
         options = answers(provider, kind, dialog);
     }
+    descriptor_value(provider, kind, &evidence, options)
+}
+
+fn descriptor_value(provider: &str, kind: &str, evidence: &str, options: Vec<Value>) -> Value {
     let hash = hex::encode(Sha256::digest(format!("{provider}\0{kind}\0{evidence}")));
     json!({"provider":provider,"kind":kind,"fingerprint":&hash[..16],"evidence":jsjson::utf16_slice(&evidence,0,Some(1000)),"answers":options})
 }

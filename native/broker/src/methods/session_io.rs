@@ -201,10 +201,22 @@ impl SessionIo {
                     registry.write(id, owner, bytes).await.map_err(rpc)?;
                     Ok(json!({"sent":true}))
                 } else {
-                    registry
-                        .submit(id, owner, text(&params["message"]))
-                        .await
-                        .map_err(rpc)?;
+                    if let Some(generation) = params["expectedGeneration"].as_f64() {
+                        registry
+                            .submit_guarded(
+                                id,
+                                owner,
+                                text(&params["readyMessage"]),
+                                generation as u64,
+                            )
+                            .await
+                            .map_err(rpc)?;
+                    } else {
+                        registry
+                            .submit(id, owner, text(&params["message"]))
+                            .await
+                            .map_err(rpc)?;
+                    }
                     self.fleet.invalidate();
                     Ok(json!({"submitted":true}))
                 }

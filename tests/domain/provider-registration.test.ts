@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   BUILTIN_PROVIDER_IDS,
@@ -9,10 +10,17 @@ import {
 } from "../../src/domain/provider-registration.js";
 
 describe("provider registration contract", () => {
+  it("keeps the native worker capability filter aligned with every selectable provider", () => {
+    const manifest = new URL("../../docs/architecture/rust-port/methods.json", import.meta.url);
+    const { methods } = JSON.parse(readFileSync(manifest, "utf8"));
+    const query = methods.find((method: { name: string }) => method.name === "worker.capabilities");
+    expect(query.params.properties.provider.enum).toEqual(CANONICAL_PROVIDER_IDS);
+  });
+
   it("keeps the provider id open beyond the built-ins", () => {
     expect(BUILTIN_PROVIDER_IDS).toEqual(["codex", "claude"]);
     expect(PLANNED_PROVIDER_IDS).toEqual(["cursor", "antigravity"]);
-    expect(CANONICAL_PROVIDER_IDS).toEqual(["codex", "claude", "cursor", "antigravity"]);
+    expect(CANONICAL_PROVIDER_IDS).toEqual(["codex", "claude", "cursor", "antigravity", "grok"]);
     // A future provider id remains syntactically valid without reopening this shared type.
     expect(ProviderIdSchema.parse("cursor")).toBe("cursor");
     expect(ProviderIdSchema.parse("antigravity")).toBe("antigravity");

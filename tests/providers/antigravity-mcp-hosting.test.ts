@@ -78,10 +78,10 @@ describe("Antigravity MCP hosting, hooks, resume, and observed model", () => {
       "auto",
       "--sandbox",
       "--no-server",
-      "--add-dir",
-      paths.hostDirectory,
       "--settings",
       paths.settingsPath,
+      "--add-dir",
+      paths.hostDirectory,
       "--remote-control",
       "--model",
       "gemini-4-neon-high",
@@ -109,6 +109,7 @@ describe("Antigravity MCP hosting, hooks, resume, and observed model", () => {
     const sessionSettings = JSON.parse(await readFile(paths.settingsPath, "utf8"));
     expect(sessionSettings.permissions).toEqual({
       allow: [ANTIGRAVITY_CYBERDECK_MCP_PERMISSION],
+      deny: ["write_file(*)", "command(*)"],
     });
     expect(sessionSettings.trustedWorkspaces.length).toBeGreaterThanOrEqual(2);
     expect((await stat(paths.settingsPath)).mode & 0o777).toBe(0o600);
@@ -150,11 +151,32 @@ describe("Antigravity MCP hosting, hooks, resume, and observed model", () => {
       await readFile(join(paths.hostDirectory, ".agents", "hooks.json"), "utf8"),
     );
     expect(hooks.cyberdeck.PreInvocation[0].command).toContain("--bind-only");
+    expect(hooks.cyberdeck.Stop).toHaveLength(1);
+    expect(hooks.cyberdeck.Stop[0].command).toContain("--bind-only");
+    expect(hooks.cyberdeck.Stop[0].command).toContain("Stop");
+
+    const editing = { ...worker, sandbox: "workspace-write" as const };
+    const spec = adapter.buildLaunchSpec(editing, "edit the fixture");
+    await adapter.prepareLaunch(editing);
+    const args = spec.args;
+    expect(args.filter(x => x === "--settings")).toHaveLength(1);
+    expect(args[args.indexOf("--settings")+1]).toBe(paths.settingsPath);
+    expect(args.filter(x => x === "--no-server")).toHaveLength(1);
+    expect(args).toContain("--sandbox");
+    expect(args[args.indexOf("--mode") + 1]).toBe("auto");
+    expect(args).not.toContain("--remote-control");
+    expect(JSON.parse(await readFile(paths.settingsPath, "utf8"))).toMatchObject({
+      toolPermission: "strict", enableTerminalSandbox: true,
+      allowNonWorkspaceAccess: false, permissions: { allow: [], ask: ["write_file(*)", "command(*)"] },
+    });
 
     const adHoc = sessionRecord({ cwd: workDir, kind: undefined, role: undefined, providerInstructions: undefined });
     const adHocSpec = adapter.buildLaunchSpec(adHoc);
     expect(adHocSpec.args).not.toContain("--add-dir");
-    expect(adHocSpec.args).not.toContain("--settings");
+    expect(adHocSpec.args.filter(x => x === "--settings")).toHaveLength(1);
+    expect(JSON.parse(adHocSpec.args[adHocSpec.args.indexOf("--settings")+1]!)).toMatchObject({
+      permissions: { allow: [], deny: ["write_file(*)", "command(*)"] },
+    });
     expect(adHocSpec.args).not.toContain("--remote-control");
   });
 

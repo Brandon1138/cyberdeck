@@ -18,6 +18,51 @@ export class StrigoiTurns implements StrigoiSuccessionTurns {
     private readonly archivedEvents?: (sessionId: string) => Promise<ThreadEvent[]>,
     private readonly resolveRecoverySourceMap?: (ref: StrigoiArtifactRef) => Promise<unknown>) {}
 
+  async foregroundActivity(identity: StrigoiIdentity, expected?: {
+    nativeSessionId: string; providerTurnId: string; acknowledgedAt: string;
+  }) {
+    const r = this.registry.get(identity.sessionId);
+    // A real operator turn outlives a terminal attachment. Use the bound
+    // native turn as evidence and keep ordinary input admission separate.
+    if (r.provider !== "codex" || r.generation !== identity.generation || r.executionState !== "active"
+      || r.exitCode !== null) return;
+    const obs = await this.transcripts.observeProviderTurns?.({ ...nativeTurnIdentity(r), turnNumber: 1, allowFallback: false });
+    const a = obs?.nativeActivityEvidence;
+    if (!obs?.nativeSourceAvailable || !obs.nativeSessionId || !a?.providerTurnId || a.nativeSessionId !== obs.nativeSessionId
+      || !a.occurredAt || !(Date.parse(a.occurredAt) >= Date.parse(r.createdAt))) return;
+    const working = a.kind === "task_started" && obs.nativeActivity === "working";
+    if (!working && !(obs.nativeActivity === "idle" && ["task_complete","turn_aborted"].includes(a.kind))) return;
+    let occurredAt = a.occurredAt;
+    let kind: "task_started" | "task_complete" | "turn_aborted" = "task_started";
+    if (expected) {
+      const target = expected.providerTurnId;
+      const aborted = a.providerTurnId === target && a.kind === "turn_aborted";
+      if (!target || obs.nativeSessionId !== expected.nativeSessionId ||
+        (a.providerTurnId === target && !aborted && a.kind !== "task_complete")) return;
+      // The next prompt may have arrived before reconciliation. Only the exact
+      // earlier native result, with a known timestamp, can complete recovery.
+      const observed = obs.turns.find(t => t.providerTurnId === target);
+      const stored = observed ? undefined : (await this.events(identity.sessionId)).find(e =>
+        e.kind === "turn" && e.data.semanticTurnId === `codex:${target}`)?.data;
+      const data = observed?.data ?? stored;
+      const timestamp = observed?.providerOccurredAt ?? stored?.providerOccurredAt;
+      if (typeof timestamp !== "string" || (observed?.transport ?? stored?.transport) !== "provider-native"
+        || data?.nativeSessionId !== obs.nativeSessionId || data?.nativeTimestampKnown !== true
+        || (aborted ? data.outcome !== "cancelled" : data.outcome !== undefined && data.outcome !== "completed")) return;
+      const when = Date.parse(timestamp);
+      if (!(when >= Date.parse(r.createdAt) && when >= Date.parse(expected.acknowledgedAt)
+        && when <= Date.parse(a.occurredAt)) || (a.providerTurnId === target && when !== Date.parse(a.occurredAt))) return;
+      occurredAt = timestamp;
+      kind = aborted ? "turn_aborted" : "task_complete";
+    } else if (!working) return;
+    const current = this.registry.get(identity.sessionId);
+    if (current.generation !== identity.generation || current.exitCode !== null || current.executionState !== "active"
+      || current.provider !== r.provider
+      || this.registry.workerTruth(identity.sessionId).modalOpen) return;
+    return { kind, occurredAt, nativeSessionId: obs.nativeSessionId,
+      providerTurnId: expected?.providerTurnId ?? a.providerTurnId } as const;
+  }
+
   async boundary(identity: StrigoiIdentity): Promise<"safe" | "busy" | "modal" | "unknown"> {
     const record = this.registry.get(identity.sessionId);
     if (record.generation !== identity.generation) return "unknown";

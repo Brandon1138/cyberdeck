@@ -23,6 +23,7 @@ import {
   type SessionLaunchFilesOptions,
 } from "../session-launch-files.js";
 import { join } from "node:path";
+import { assertLegacyCursorExecutable } from "./identity.js";
 
 /**
  * A Cursor thread whose conversation identity was never bound cannot be reopened: `agent --resume`
@@ -124,6 +125,7 @@ export class CursorProviderAdapter implements ProviderAdapter {
   }
 
   async prepareLaunch(session: SessionRecord, spec: ProviderLaunchSpec): Promise<void> {
+    assertLegacyCursorExecutable(spec.env);
     if (session.profile === "scout") {
       await (this.options.isolateMcp ?? isolateCursorScoutMcp)(session, spec);
       return;

@@ -3,6 +3,23 @@ use super::super::{
 };
 use serde_json::Value;
 
+pub(super) fn read_only_settings() -> Value {
+    serde_json::json!({
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "permissions": {"allow": [], "deny": ["write_file(*)", "command(*)"]}
+    })
+}
+
+pub(super) fn workspace_review_settings() -> Value {
+    serde_json::json!({
+        "toolPermission": "strict",
+        "permissions": {"allow": [], "ask": ["write_file(*)", "command(*)"]},
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true
+    })
+}
+
 fn unsafe_launch(reason: &str) -> ProviderError {
     ProviderError::coded(
         "ANTIGRAVITY_LAUNCH_UNSAFE",
@@ -15,7 +32,6 @@ pub struct InteractiveOptions<'a> {
     pub conversation_id: Option<&'a str>,
     pub host_directory: Option<&'a str>,
     pub settings_path: Option<&'a str>,
-    pub isolated_server: bool,
     pub remote_control: bool,
 }
 
@@ -52,24 +68,45 @@ fn build(
     } else if let Some(text) = options.prompt {
         args.extend(["--prompt-interactive".into(), text.into()]);
     }
-    if r["sandbox"] == "workspace-write" {
+    let writing = r["sandbox"] == "workspace-write";
+    if writing
+        && (headless
+            || r["writableRoots"]
+                .as_array()
+                .is_some_and(|roots| !roots.is_empty()))
+    {
         return Err(ProviderError::coded(
             "ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED",
-            "ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED: agy documents accept-edits, but committed evidence does not establish that it preserves workspace-write without automatic approval",
+            "ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED: workspace-write requires an interactive worker with a single workspace",
         ));
     }
-    // Native Auto still allows agy to ask for approval. Keep one-shot jobs in Plan.
-    let mode = if headless { "plan" } else { "auto" };
-    args.extend(["--mode".into(), mode.into(), "--sandbox".into()]);
-    if !headless {
-        if options.isolated_server {
-            args.push("--no-server".into());
+    if r["approvalMode"] == "auto"
+        || (options.settings_path.is_some() && options.host_directory.is_none())
+    {
+        return Err(unsafe_launch(
+            "Antigravity requires interactive review and managed settings",
+        ));
+    }
+    let settings = options.settings_path.map(str::to_owned).unwrap_or_else(|| {
+        if writing {
+            workspace_review_settings()
+        } else {
+            read_only_settings()
         }
+        .to_string()
+    });
+    // Auto is the interactive workflow. Explicit Ask or Deny rules override its defaults.
+    args.extend([
+        "--mode".into(),
+        if headless { "plan" } else { "auto" }.into(),
+        "--sandbox".into(),
+        "--no-server".into(),
+        "--settings".into(),
+        settings,
+    ]);
+    if !headless {
         if let Some(dir) = options.host_directory {
             args.extend(["--add-dir".into(), dir.into()]);
-        }
-        if let Some(settings) = options.settings_path {
-            args.extend(["--settings".into(), settings.into()]);
         }
         if options.remote_control {
             args.push("--remote-control".into());

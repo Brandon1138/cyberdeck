@@ -4,6 +4,121 @@ use serde_json::{Value, json};
 use std::hint::black_box;
 
 #[test]
+fn antigravity_resumes_with_a_line_erase_only_over_known_empty_primary() {
+    let reset = "\x1b[?1049h\x1b[H\x1b[2JSign in\r\nWait\x1b[?1049l";
+    let paint =
+        "\r\x1b[9A\x1b[K\r\nLoaded\r\n\x1b[J> \r\n? for shortcuts auto · Gemini Neon · high";
+    for (prefix, extra, ready) in [
+        ("", "", true),
+        ("draft\r", "", false),
+        ("", "\x1b[1@", false),
+        ("", "\x1b[?1049l", false),
+    ] {
+        let mut digest = ReplayDigest::new(65536);
+        for byte in format!("{prefix}{reset}{extra}{paint}").bytes() {
+            digest.append_bytes(&[byte]);
+        }
+        let p = "antigravity";
+        assert_eq!(
+            digest.composer(p, digest.activity(p)).input_ready,
+            Some(ready)
+        );
+    }
+}
+
+#[test]
+fn redraw_deletes_shift_cell_positions_and_back_tabs_visit_prior_stops() {
+    let mut screen = InputScreen::new();
+    screen.append("01234567--ABC");
+    let pos = screen.snapshot().unwrap().written_at(10, 11);
+    screen.append("\x1b[Z\x1b[P\x1b[0P");
+    assert_eq!(screen.text(), "01234567ABC");
+    assert_eq!(screen.snapshot().unwrap().written_at(8, 9), pos);
+    screen.append("\x1b[Z!\x1b[18G\x1b[2Z?\x1b[99Z\x1b[2P");
+    assert_eq!(screen.text(), "234567?BC");
+    screen.append("\x1b[1;2P");
+    assert!(screen.snapshot().is_none());
+}
+
+#[test]
+fn antigravity_restores_the_primary_cursor_and_clears_the_input_field() {
+    let mut digest = ReplayDigest::new(65536);
+    let p = "antigravity";
+    for byte in b"\x1b[?2026$p\x1b[?2027$p\x1b[?1049h\x1b[H\x1b[2JSigning in\r\nWait\x1b[?1049l" {
+        digest.append_bytes(&[*byte]);
+    }
+    assert!(digest.current_screen().is_none());
+    let prompt = "\x1b[>5u\x1b[?u\x1b[0 q\r\x1b[J>\x20Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n? for shortcuts\x1b[40X\x1b[40Cauto · Gemini Neon · high\r\x1b[1A\x1b[2C\x1b[?25h";
+    for part in prompt.as_bytes().chunks(3) {
+        digest.append_bytes(part);
+    }
+    assert_eq!(
+        digest.composer(p, digest.activity(p)).input_ready,
+        Some(true)
+    );
+    digest.append("\x1b[?5W\r\x1b[K> \r\n? for shortcuts auto · Gemini Neon · high");
+    assert_eq!(
+        digest.composer(p, digest.activity(p)).input_ready,
+        Some(true)
+    );
+    digest.append("\x1b[?7W");
+    assert_eq!(
+        digest.composer(p, digest.activity(p)).input_ready,
+        Some(false)
+    );
+    let mut screen = InputScreen::new();
+    screen.append("first\r\nuntouched\x1b[?1049h\x1b[H\x1b[2J\x1b[?1049l\r\x1b[J");
+    assert!(
+        screen.snapshot().is_none(),
+        "ED0 on the second row cannot establish a full clear"
+    );
+    screen.append("\x1b[H\x1b[2JABCDEF\x1b[2G\x1b[3X");
+    assert_eq!(screen.text(), "A   EF");
+    assert_eq!(screen.snapshot().unwrap().written_at(1, 4), -1);
+    screen.append("Z");
+    assert_eq!(screen.text(), "AZ  EF");
+}
+
+#[test]
+fn grok_only_recognizes_the_current_host_marker_across_split_utf8_frames() {
+    use ProviderTerminalActivity::*;
+    assert_eq!(
+        terminal_fallback_result(
+            "1. Allow once    2. Deny\n\x1b[2J\x1b[HGrok Build response\r\n  > result 🧭\r\nGrok> "
+        ),
+        "> result 🧭"
+    );
+    let mut digest = ReplayDigest::new(65536);
+    for (delta, activity, ready) in [
+        ("Grok> ", AwaitingInput, true),
+        ("\r\x1b[2KGrok> draft", AwaitingInput, false),
+        ("\x1b[2J\x1b[HGrok Build working\r\n", Working, false),
+        (
+            "Grok Build approval 6102011c-3559-4712-9aa4-68a88c4fd5de\r\n  Review file\r\n1. Allow once    2. Deny\r\nGrok Build permission\r\n",
+            NeedsInput,
+            false,
+        ),
+        ("\r\nGrok Build working\r\n", Working, false),
+        (
+            "\r\n  Done 🧭 quoted Grok Build permission\r\nGrok> ",
+            AwaitingInput,
+            true,
+        ),
+        ("\r\nGrok Build stopped. Failure\r\n", Unknown, false),
+    ] {
+        for b in delta.as_bytes().chunks(1) {
+            digest.append_bytes(b);
+        }
+        let frame = digest.frame_text();
+        assert_eq!(digest.activity("grok"), activity, "{frame:?}");
+        assert_eq!(frame_input_ready("grok", &frame), ready, "{frame:?}");
+        if delta.contains("draft") {
+            assert!(frame_composer_state("grok", &frame, false).occupied);
+        }
+    }
+}
+
+#[test]
 fn typescript_golden_screens() {
     let mut failures = vec![];
     for (n, line) in include_str!("../../../tests/oracles/rt-spine/terminal.jsonl")

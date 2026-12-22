@@ -28,12 +28,14 @@ pub struct NativeTranscriptReader {
 }
 #[derive(Default)]
 struct Observations {
+    opening: ClaudeOpening,
     model: Option<Value>,
     weekly: Value,
     session: Value,
 }
 #[derive(Default)]
 struct Projection {
+    opening: ClaudeOpening,
     messages: VecDeque<Value>,
     turns: PendingTurns,
     codex_ids: SeenIds,
@@ -135,7 +137,7 @@ impl NativeTranscriptReader {
                 let Ok(frame) = crate::jsjson::document(line) else {
                     return Ok(());
                 };
-                check_frame(source, &frame)?;
+                check_frame(source, &frame, &mut state.opening)?;
                 if let Some(model) = native_telemetry::model(&frame, codex) {
                     state.model = Some(model);
                 }
@@ -185,7 +187,7 @@ impl NativeTranscriptReader {
                 let frame = crate::jsjson::document(line)
                     .map_err(|_| StoreError::Invalid("NATIVE_FRAME_INVALID"))?;
                 let payload = &frame["payload"];
-                check_frame(source, &frame)?;
+                check_frame(source, &frame, &mut state.opening)?;
                 let turns = if codex {
                     let turn = parse_codex_turn(line, now)
                         .or_else(|| parse_codex_abort(line, offset, now));
@@ -305,7 +307,67 @@ impl Projection {
     }
 }
 
-fn check_frame(source: &BoundSource, frame: &Value) -> Result<()> {
+// Claude also writes the local /clear command into the NEW conversation.
+// Only its opening, linked to the bound predecessor, can be a replay.
+#[derive(Default)]
+enum ClaudeOpening {
+    #[default]
+    Header,
+    Derived,
+    Caveat(String),
+    Closed,
+}
+
+impl ClaudeOpening {
+    fn observe(&mut self, source: &BoundSource, frame: &Value) -> Result<()> {
+        let local = frame["sessionId"] == source.native_session_id && frame["cwd"] == source.cwd;
+        if super::observation::is_claude_clear_frame(frame) {
+            if !matches!(self, Self::Caveat(id) if local && frame["rowSource"] == "local"
+                && frame["parentUuid"].as_str() == Some(id.as_str()))
+            {
+                return Err(StoreError::Invalid("NATIVE_CONVERSATION_CLEARED"));
+            }
+            *self = Self::Closed;
+            return Ok(());
+        }
+        match frame["type"].as_str() {
+            Some("derived-from") => {
+                let prior = &frame["sessions"][0];
+                *self = if matches!(self, Self::Header)
+                    && source.native_session_id != source.session_id
+                    && frame["sessionId"] == source.native_session_id
+                    && prior["type"] == "claude_code_session"
+                    && prior["via"] == "clear"
+                    && prior["id"] == source.session_id
+                {
+                    Self::Derived
+                } else {
+                    Self::Closed
+                };
+            }
+            Some("user")
+                if matches!(self, Self::Derived)
+                    && local
+                    && frame["isMeta"] == true
+                    && frame["rowSource"] == "harness"
+                    && frame.get("parentUuid") == Some(&Value::Null)
+                    && frame["message"]["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("<local-command-caveat>")) =>
+            {
+                *self = frame["uuid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map_or(Self::Closed, |id| Self::Caveat(id.into()));
+            }
+            Some("user" | "assistant" | "system") => *self = Self::Closed,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn check_frame(source: &BoundSource, frame: &Value, opening: &mut ClaudeOpening) -> Result<()> {
     let payload = &frame["payload"];
     if source.provider == "codex"
         && frame["type"] == "session_meta"
@@ -316,8 +378,8 @@ fn check_frame(source: &BoundSource, frame: &Value) -> Result<()> {
     {
         return Err(StoreError::Invalid("NATIVE_BINDING_CONFLICT"));
     }
-    if source.provider == "claude" && super::observation::is_claude_clear_frame(frame) {
-        return Err(StoreError::Invalid("NATIVE_CONVERSATION_CLEARED"));
+    if source.provider == "claude" {
+        opening.observe(source, frame)?;
     }
     Ok(())
 }

@@ -10,11 +10,11 @@ const baseRequest: StartSessionRequest = {
 };
 
 describe("isFableModel", () => {
-  it.each(["fable", "claude-fable-5", "CLAUDE-FABLE-5"])("matches %s", (model) => {
+  it.each(["fable", "claude-fable-5", "CLAUDE-FABLE-5", "vendor:fable.5", "claude_fable_5"])("matches %s", (model) => {
     expect(isFableModel(model)).toBe(true);
   });
 
-  it.each(["opus", "sonnet", undefined])("does not match %s", (model) => {
+  it.each(["opus", "sonnet", "unfabled", "fables-2", undefined])("does not match %s", (model) => {
     expect(isFableModel(model)).toBe(false);
   });
 });

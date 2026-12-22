@@ -26,6 +26,8 @@ export class InputScreen {
   private bottom = 199;
   private reliable = true;
   private updating = false;
+  private primaryCursor?: { row: number; column: number; top: number; bottom: number; blank: boolean } | undefined;
+  private restoringBlank = false;
 
   reset(): void {
     this.lines = [];
@@ -39,6 +41,8 @@ export class InputScreen {
     this.bottom = 199;
     this.reliable = true;
     this.updating = false;
+    this.primaryCursor = undefined;
+    this.restoringBlank = false;
   }
 
   text(): string {
@@ -46,7 +50,7 @@ export class InputScreen {
   }
 
   snapshot(): RenderedTerminalScreen | undefined {
-    if (!this.reliable || this.updating || this.uncertainRows.some(Boolean)) return undefined;
+    if (!this.reliable || this.restoringBlank || this.updating || this.uncertainRows.some(Boolean)) return undefined;
     if (this.cached !== undefined) return this.cached;
     const rows = Array.from(this.lines, (line) => line?.join("").trimEnd() ?? "");
     const positions: number[] = [];
@@ -143,11 +147,30 @@ export class InputScreen {
     // Colors, cursor style, queries and keyboard/mouse modes do not edit the screen.
     // Kitty keyboard push/pop/set flags change input encoding, never rendered cells.
     if (intermediate === "" && command === "u" && /^[<=>][\d;]*$/u.test(parameters)) return;
+    if (intermediate === "$" && command === "p" && /^\?\d+$/u.test(parameters)) return;
+    // DECST8C restores the same eight-column tab stops used by print().
+    if (parameters === "?5" && intermediate === "" && command === "W") return;
     if (parameters.startsWith("?") || parameters.startsWith(">") || intermediate !== "") {
       if (parameters === "?2026" && (command === "h" || command === "l")) {
         this.updating = command === "h";
       } else if (/^\?(?:47|1047|1049)$/u.test(parameters) && (command === "h" || command === "l")) {
-        this.lines = []; this.positions = []; this.uncertainRows = []; this.reliable = false;
+        // DECSET 1049 saves the normal cursor. Restore its coordinates
+        // only for a matched pair. Neither buffer authorizes input again
+        // until we observe a clear, including ED0 from the restored origin.
+        const saved = this.primaryCursor;
+        this.primaryCursor = undefined;
+        const blank = !this.restoringBlank && this.lines.length === 0 && this.row === 0 && this.column === 0;
+        this.restoringBlank = false;
+        if (parameters === "?1049" && intermediate === "") {
+          if (command === "h" && !saved && this.reliable && this.columnReliable && !this.updating) {
+            this.primaryCursor = { row: this.row, column: this.column, top: this.top, bottom: this.bottom, blank };
+          } else if (command === "l" && saved) {
+            this.row = saved.row; this.column = saved.column;
+            this.top = saved.top; this.bottom = saved.bottom; this.columnReliable = true;
+            this.restoringBlank = saved.blank;
+          }
+        }
+        this.lines = []; this.positions = []; this.uncertainRows = []; this.reliable = this.restoringBlank;
       } else if (parameters === "?6" && command === "h") {
         this.reliable = false;
       } else if (!("hmnlcu".includes(command) || (intermediate === " " && command === "q"))) {
@@ -171,6 +194,7 @@ export class InputScreen {
         // ED3 removes saved scrollback only; the visible grid and its evidence do not change.
         if (mode === 3) break;
         if (mode === 2 || (mode === 0 && this.row === 0 && this.column === 0)) {
+          this.restoringBlank = false;
           this.lines = []; this.positions = []; this.uncertainRows = []; this.reliable = true; this.clearedAt = at;
         } else if (mode === 0) {
           this.lines.length = Math.min(this.lines.length, this.row + 1);
@@ -180,7 +204,33 @@ export class InputScreen {
         } else this.reliable = false;
         break;
       }
-      case "K": this.eraseLine(values[0] ?? 0); break;
+      case "K": {
+        // On resume Antigravity can redraw the first row with EL, followed
+        // by ED0 farther down. EL alone never recovers an unknown screen.
+        if (this.restoringBlank && this.reliable && this.columnReliable && this.lines.length === 0 &&
+            this.row === 0 && this.column === 0 && /^(?:0|2)?$/u.test(parameters)) {
+          this.restoringBlank = false; this.clearedAt = at;
+        }
+        this.eraseLine(values[0] ?? 0);
+        break;
+      }
+      case "Z": { // CBT moves to an earlier eight-column tab stop.
+        if (!/^\d*$/u.test(parameters) || !this.columnReliable) { this.reliable = false; break; }
+        this.column = Math.max(0, Math.ceil(this.column / 8) - count) * 8;
+        break;
+      }
+      case "P": { // DCH shifts both the remaining text and its original write positions.
+        if (!/^\d*$/u.test(parameters) || !this.columnReliable) { this.reliable = false; break; }
+        this.lines[this.row]?.splice(this.column, count);
+        this.positions[this.row]?.splice(this.column, count);
+        break;
+      }
+      case "X": { // ECH blanks existing cells without moving the cursor.
+        if (!/^\d*$/u.test(parameters) || !this.columnReliable) { this.reliable = false; break; }
+        this.lines[this.row]?.fill(" ", this.column, this.column + count);
+        this.positions[this.row]?.fill(-1, this.column, this.column + count);
+        break;
+      }
       case "r": this.top = count - 1; this.bottom = (values[1] || 200) - 1; break;
       case "h": if (parameters === "4") this.reliable = false; break;
       case "m": case "n": case "c": case "l": break;

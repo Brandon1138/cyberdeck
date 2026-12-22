@@ -115,6 +115,7 @@ const MCP_APPROVAL_AUTOMATIC: Record<ProviderId, boolean> = {
   // The session-scoped `cli-config.json` allows exactly `Mcp(plugin-cyberdeck-cyberdeck:*)`, so MCP
   // approval is granted at launch rather than by the approval mode.
   cursor: true,
+  grok: false,
   // The session-scoped `--settings` file allows exactly `mcp(cyberdeck/*)`, so MCP approval is
   // granted at launch without widening shell or file permissions.
   antigravity: true,
@@ -124,10 +125,28 @@ function addDirArgs(roots: readonly string[]): string[] {
   return roots.flatMap((root) => ["--add-dir", root]);
 }
 
+// command(*) covers shell commands both inside and outside the sandbox.
+// AGY rejects the separate unsandboxed rule on non-enterprise accounts.
+export const ANTIGRAVITY_READ_ONLY_SETTINGS = {
+  allowNonWorkspaceAccess: false,
+  enableTerminalSandbox: true,
+  permissions: { allow: [], deny: ["write_file(*)", "command(*)"] },
+} as const;
+
+// Native Auto selects the interactive workflow. Explicit Ask rules take precedence
+// over Auto's write and terminal defaults. Never translate this into a grant to
+// approve a Cyberdeck action on the operator's behalf.
+export const ANTIGRAVITY_REVIEW_SETTINGS = {
+  toolPermission: "strict",
+  permissions: { allow: [], ask: ["write_file(*)", "command(*)"] },
+  allowNonWorkspaceAccess: false,
+  enableTerminalSandbox: true,
+} as const;
+
 /**
  * Resolves one stored permission request into exactly one provider's launch behavior.
  *
- * This is the only place a sandbox or an approval mode becomes provider-native, so the four
+ * This is the only place a sandbox or an approval mode becomes provider-native, so the
  * adapters cannot drift into meaning different things by the same request. Callers must surface a
  * failure rather than substituting a nearby mode, and must surface `shortfalls` rather than letting
  * a worker discover them at a prompt nobody is watching.
@@ -150,14 +169,29 @@ export function resolveProviderPermissionPlan(
     };
   }
 
+  if (provider === "grok") {
+    if (writableRoots.length > 0) {
+      return { ok: false, code: "PROVIDER_SANDBOX_UNSUPPORTED", message: "Grok Build supports a single workspace." };
+    }
+    if (requested.prompts === "never") {
+      return { ok: false, code: "PROVIDER_APPROVAL_MODE_UNSUPPORTED", message: "Grok Build requires interactive approval." };
+    }
+    return {
+      ok: true,
+      value: {
+        provider, requested, achieved: requested,
+        args: ["--sandbox", requested.writes === "workspace" ? "workspace" : "read-only", "--permission-mode", "default"],
+        postLaunch: [], shortfalls: [],
+      },
+    };
+  }
+
   if (provider === "antigravity") {
-    if (requested.writes === "workspace") {
+    if (requested.writes === "workspace" && (request.antigravityHeadless || writableRoots.length > 0)) {
       return {
         ok: false,
         code: "PROVIDER_SANDBOX_UNSUPPORTED",
-        message:
-          "Antigravity does not support sandbox workspace-write; `agy` advertises accept-edits but "
-          + "no committed evidence shows it preserves workspace-write without automatic approval",
+        message: "Antigravity workspace-write requires an interactive worker with a single workspace.",
       };
     }
     if (requested.prompts === "never") {
@@ -173,7 +207,10 @@ export function resolveProviderPermissionPlan(
         provider,
         requested,
         achieved: requested,
-        args: ["--mode", request.antigravityHeadless ? "plan" : "auto", "--sandbox"],
+        args: [
+          "--mode", request.antigravityHeadless ? "plan" : "auto", "--sandbox", "--no-server", "--settings",
+          JSON.stringify(requested.writes === "workspace" ? ANTIGRAVITY_REVIEW_SETTINGS : ANTIGRAVITY_READ_ONLY_SETTINGS),
+        ],
         postLaunch: [],
         shortfalls: [],
       },

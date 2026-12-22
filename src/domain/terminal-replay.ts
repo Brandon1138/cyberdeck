@@ -1,3 +1,5 @@
+import { terminalOutput } from "./terminal-output.js";
+import { antigravityReview } from "./antigravity-review.js";
 import { CURSOR_BUILD_PROMPT, cursorComposerActivity, cursorFooterStart, isCursorWorkingLine } from "./cursor-composer.js";
 import { startupDialogPosition } from "./startup-dialog-activity.js";
 import type { ProviderId } from "./session.js";
@@ -59,6 +61,8 @@ export interface TerminalMarkerSource {
   blockedPromptIndex(provider: ProviderId): number;
   /** A reliable rendered screen; absent/unsupported projections cannot establish activity. */
   currentScreen?(): RenderedTerminalScreen | undefined;
+  /** Grok's managed line protocol emits a final status line after any wide output. */
+  frameText?(): string;
   /** Raw coordinates, shared with currentScreen().writtenAt(). */
   titlePosition?(): number;
   waitingNotificationPosition?(): number;
@@ -79,10 +83,17 @@ export function markerTerminalActivity(
   provider: ProviderId,
   markers: TerminalMarkerSource,
 ): ProviderTerminalActivity {
-  if (!["claude", "codex", "cursor", "antigravity"].includes(provider)) return "unknown";
+  if (!["claude", "codex", "cursor", "antigravity", "grok"].includes(provider)) return "unknown";
   const screen = markers.currentScreen?.();
-  if (screen === undefined) return "unknown";
+  if (provider === "antigravity" && antigravityReview(screen?.text ?? markers.frameText?.() ?? "")) return "needs-input";
+  if (provider === "grok") {
+    const line = (screen?.text ?? markers.frameText?.() ?? "").trimEnd().split("\n").at(-1)?.trim();
+    if (line === "Grok Build working") return "working";
+    if (line === "Grok Build permission") return "needs-input";
+    return line === "Grok>" || line?.startsWith("Grok> ") ? "awaiting-input" : "unknown";
+  }
 
+  if (screen === undefined) return "unknown";
   // Positions come from the writes still visible on screen, not from append-only history. In-place
   // redraws can update a footer above an older prompt, so row order is not chronological order.
   const blocked = blockedPromptIndexInTail(provider, screen.text);
@@ -190,6 +201,7 @@ export function replayMarkerSource(replay: string): TerminalMarkerSource {
       return at < 0 ? -1 : start + at;
     },
     currentScreen: () => input.snapshot(),
+    frameText: () => plainTerminalText(replay),
     titlePosition: () => titleAt,
     waitingNotificationPosition: () => notificationAt,
   };
@@ -256,17 +268,13 @@ export function compactFrameResult(frame: string, maxChars = 1_200): string {
 
 /** {@link terminalFallbackResult} for a caller that already holds the normalized current frame. */
 export function frameFallbackResult(frame: string): string {
-  const meaningful = plainTerminalLines(frame).filter((line) => !isTerminalChrome(line));
-  const promptIndex = meaningful.findLastIndex(isUserPromptLine);
-  return meaningful.slice(promptIndex + 1).join("\n") || "No useful provider output yet";
+  return terminalOutput(plainTerminalLines(frame));
 }
 
 export function terminalFallbackResult(replay: string): string {
   const lastClear = replay.lastIndexOf("\u001b[2J");
   const frame = lastClear < 0 ? replay : replay.slice(lastClear);
-  const meaningful = terminalLines(frame).filter((line) => !isTerminalChrome(line));
-  const promptIndex = meaningful.findLastIndex(isUserPromptLine);
-  return meaningful.slice(promptIndex + 1).join("\n") || "No useful provider output yet";
+  return terminalOutput(terminalLines(frame));
 }
 
 export function truncateResult(result: string, maxChars = 1_200): string {
@@ -320,6 +328,11 @@ export function lastTerminalTitle(replay: string): string | undefined {
  * printed.
  */
 export function blockedPromptIndexInTail(provider: ProviderId, tail: string): number {
+  if (provider === "antigravity") {
+    const review = antigravityReview(tail);
+    if (review) return review.index;
+  }
+  if (provider === "grok") return tail.trimEnd().endsWith("Grok Build permission") ? tail.lastIndexOf("Grok Build permission") : -1;
   const common = Math.max(
     lastRegexIndex(tail, /^\s*Do you trust the contents of this project\?(?:\s*> Yes, I trust this folder)?\s*$/gimu),
     dialogAffordanceIndexInTail(tail),
@@ -473,27 +486,4 @@ export function lastBrailleIndex(value: string): number {
     }
   }
   return last;
-}
-
-function isTerminalChrome(line: string): boolean {
-  const content = line
-    .replace(/^[\s─━═╭╰│┌└┐┘▀▄]+/u, "")
-    .replace(/[\s─━═╭╰│┌└┐┘▀▄]+$/u, "");
-  return /^(CYBERDECK|Claude Code|OpenAI Codex|Tips for getting|Tip:\s*(?:Use|Try the Desktop app|Paste an image with Ctrl\+V)|What's new|Use \/skills|Try "|← for agents|Starting MCP|Running .* hook|No output yet)/i.test(content)
-    || /^https:\/\/chatgpt\.com\/codex\?app-landing-page=true$/i.test(content)
-    || /^(?:model|directory):\s+/i.test(content)
-    || /^(?:tab to queue message|\d+% context left)$/i.test(content)
-    || /^(?:›|❯|>)\s*$/u.test(content)
-    || /^\? for shortcuts\b/iu.test(content)
-    || /^Working(?:…|\.\.\.)?$/i.test(content)
-    || /esc to interrupt|ctrl\+g to edit|ctrl\+c to stop|permission mode|plan mode on|shift\+tab to cycle|Add a follow-up|Composing(?: \d+ tokens)?$/i.test(content)
-    || /^(?:›\s*)?(?:Explain this codebase|Describe a task for a new session|Ask about this codebase)$/i.test(content)
-    || /Cursor is waiting for you|Composer \d|Gemini .* · (?:low|medium|high|xhigh|max)(?:\s+\([^)]+\))?$/i.test(content)
-    || /^(?:Worked|Cogitated|Reasoned) for \d/i.test(content)
-    || content === "";
-}
-
-function isUserPromptLine(line: string): boolean {
-  return /^(?:›|❯|>)\s+\S/u.test(line)
-    && !/^>\s*(?:Plan|Auto|Accept edits) mode:/iu.test(line);
 }

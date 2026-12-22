@@ -341,15 +341,19 @@ fn wake_wire_and_durable_retry_only_before_render() {
         tmp.path(),
         include_str!("../../tests/oracles/rt-jobs/wake.json"),
     );
-    let service = ControlMethods::for_state(
+    // Both sides must evaluate session retention at the oracle clock. Using
+    // wall time makes this fixture lose its target after the retention window.
+    let shared = Shared::at(
         Arc::new(ReadContext {
             state_dir: tmp.path().into(),
         }),
-        sources(),
+        jsjson::date_parse_ms(NOW).unwrap(),
     );
+    let service = ControlMethods::new(shared.clone(), sources());
     let composer = Arc::new(Composer::default());
-    let feed = Arc::new(notify::Feed::with_ports(
-        tmp.path(),
+    let feed = Arc::new(notify::Feed::new(
+        shared.clone(),
+        Arc::new(crate::projection::agents::AgentsView::new(shared)),
         Arc::new(Fixed(101)),
         composer.clone(),
     ));

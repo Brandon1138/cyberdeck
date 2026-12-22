@@ -14,6 +14,7 @@ export const CONFIGURABLE_PERMISSION_PROVIDERS = [
   "claude",
   "cursor",
   "antigravity",
+  "grok",
 ] as const;
 
 export type ConfigurablePermissionProvider =
@@ -105,7 +106,7 @@ export function resolveProviderPermission(
     };
   }
 
-  if (provider === "antigravity" && policy === "permissioned") {
+  if ((provider === "grok" || provider === "antigravity") && policy === "permissioned") {
     return {
       ok: true,
       value: {
@@ -121,13 +122,14 @@ export function resolveProviderPermission(
   return {
     ok: false,
     code: "PROVIDER_PERMISSION_POLICY_UNSUPPORTED",
-    message: provider === "antigravity"
+    message: provider === "grok" ? "Grok Build requires interactive approval" : provider === "antigravity"
       ? "Antigravity does not support automatic permission policy"
       : `Provider ${provider} has no permission policy mapping`,
   };
 }
 
 export function permissionProviderLabel(provider: ProviderId): string {
+  if (provider === "grok") return "Grok Build";
   return provider === "cursor"
     ? "Composer"
     : provider === "antigravity"

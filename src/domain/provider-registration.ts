@@ -28,6 +28,7 @@ export const PLANNED_PROVIDER_IDS = ["cursor", "antigravity"] as const;
 export const CANONICAL_PROVIDER_IDS = [
   ...BUILTIN_PROVIDER_IDS,
   ...PLANNED_PROVIDER_IDS,
+  "grok",
 ] as const;
 
 export const ProviderDescriptorSchema = z.object({

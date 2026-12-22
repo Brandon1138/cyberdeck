@@ -32,8 +32,6 @@ export interface AntigravityCommandOptions {
   hostDirectory?: string;
   /** Session-only settings file passed via `--settings` (never persisted to operator config). */
   settingsPath?: string;
-  /** Isolate this session in an embedded language server (`--no-server`). */
-  isolatedServer?: boolean;
   /** Enable Antigravity Remote Control on start up (`--remote-control`, orchestrators only). */
   remoteControl?: boolean;
 }
@@ -56,10 +54,14 @@ export function buildAntigravityInteractiveCommand(
   } else if (options.initialPrompt !== undefined) {
     args.push("--prompt-interactive", options.initialPrompt);
   }
-  args.push(...antigravitySandboxArgs(request.sandbox));
-  if (options.isolatedServer === true) args.push("--no-server");
+  const permissions = antigravitySandboxArgs(request.sandbox);
+  // A managed host supplies the same policy with exactly the actor's MCP grants.
+  if (options.settingsPath !== undefined) {
+    if (!options.hostDirectory) throw new AntigravityLaunchSafetyError("Expected managed workspace settings");
+    permissions[permissions.indexOf("--settings") + 1] = options.settingsPath;
+  }
+  args.push(...permissions);
   if (options.hostDirectory !== undefined) args.push("--add-dir", options.hostDirectory);
-  if (options.settingsPath !== undefined) args.push("--settings", options.settingsPath);
   if (options.remoteControl === true) args.push("--remote-control");
   appendExplicitModel(args, request.model);
   appendExplicitEffort(args, request.effort);
@@ -69,8 +71,8 @@ export function buildAntigravityInteractiveCommand(
 /**
  * One bounded `agy` invocation grounded in the committed B1 help evidence.
  *
- * `agy` advertises `--print`/`--prompt`, but no stdin input format and no structured output format.
- * The instruction is therefore the value of `--print`; stdout remains unstructured text.
+ * This one-shot adapter uses `--print` with plain text output. The CLI's stream-json
+ * protocol has a separate input and output contract.
  */
 export function buildAntigravityHeadlessCommand(
   request: JobRequest,
@@ -169,8 +171,7 @@ export class AntigravityUnsupportedSandboxError extends Error {
 
   constructor() {
     super(
-      "ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED: agy documents accept-edits, but committed " +
-        "evidence does not establish that it preserves workspace-write without automatic approval",
+      "ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED: workspace-write requires an interactive approval surface",
     );
     this.name = "AntigravityUnsupportedSandboxError";
   }

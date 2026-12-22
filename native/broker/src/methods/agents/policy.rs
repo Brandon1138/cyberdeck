@@ -105,6 +105,12 @@ impl Live {
             "permission",
         )?;
         let auto = match prefs.approvals.values.get(provider).map(String::as_str) {
+            Some("automatic") if provider == "grok" => {
+                return Err(RpcError::new(
+                    "APPROVAL_MODE_NOT_SUPPORTED",
+                    "Grok Build requires interactive approval",
+                ));
+            }
             Some("automatic") if provider == "antigravity" => {
                 return Err(RpcError::new(
                     "APPROVAL_MODE_NOT_SUPPORTED",

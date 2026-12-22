@@ -24,6 +24,9 @@ pub(crate) struct Catalog {
 }
 
 fn listing(runner: &dyn CommandRunner, provider: &str, orc: bool) -> Value {
+    if provider == "grok" {
+        return providers::models::GrokModelProbe(runner).list(provider);
+    }
     if provider == "cursor" {
         return CursorModelProbe(runner).list(provider);
     }
@@ -107,6 +110,17 @@ fn resolve(mut entry: Value, listing: Value, observed: &str) -> Value {
         map.shift_remove("modelLabels");
         map.shift_remove("modelEfforts");
         entry["models"] = models.into();
+        if entry["provider"] == "grok" {
+            let mut levels = Vec::new();
+            for choices in efforts.as_object().into_iter().flat_map(|m| m.values()) {
+                for value in array(choices) {
+                    if !levels.contains(value) {
+                        levels.push(value.clone());
+                    }
+                }
+            }
+            entry["efforts"] = levels.into();
+        }
         if labels != json!({}) {
             entry["modelLabels"] = labels;
         }
@@ -138,7 +152,10 @@ impl Catalog {
             array(&CONTRACT["workers"])
                 .iter()
                 .filter(|e| {
-                    !orc || matches!(text(&e["provider"]), "codex" | "cursor" | "antigravity")
+                    !orc || matches!(
+                        text(&e["provider"]),
+                        "codex" | "cursor" | "antigravity" | "grok"
+                    )
                 })
                 .map(|entry| {
                     let runner = runner.clone();
@@ -147,7 +164,10 @@ impl Catalog {
                 .collect::<Vec<_>>()
                 .into_iter()
                 .zip(array(&CONTRACT["workers"]).iter().filter(|e| {
-                    !orc || matches!(text(&e["provider"]), "codex" | "cursor" | "antigravity")
+                    !orc || matches!(
+                        text(&e["provider"]),
+                        "codex" | "cursor" | "antigravity" | "grok"
+                    )
                 }))
                 .map(|(task, entry)| {
                     resolve(
@@ -185,7 +205,12 @@ impl Catalog {
             ));
         }
         if let Some(effort) = p["effort"].as_str() {
-            let declared_efforts = declared.map(|c| array(&c["efforts"]));
+            let declared_efforts = if provider == "grok" {
+                live.and_then(|c| c["modelEfforts"][model].as_array())
+                    .map(Vec::as_slice)
+            } else {
+                declared.map(|c| array(&c["efforts"]))
+            };
             let slug_mismatch = provider == "antigravity"
                 && live.is_some()
                 && declared_efforts.is_some_and(|efforts| {
@@ -241,6 +266,12 @@ impl Catalog {
             ));
         }
         let models = array(&c["models"]);
+        if provider == "grok" && model.is_empty() {
+            return Err(RpcError::new(
+                "MODEL_NOT_ADVERTISED",
+                "Choose an exact Grok Build model from cyberdeck_provider_capabilities",
+            ));
+        }
         let join = |a: &[Value]| a.iter().map(text).collect::<Vec<_>>().join(", ");
         if p.get("model").is_some() && !models.contains(&p["model"]) {
             let mut shown = join(&models[..models.len().min(12)]);
@@ -283,6 +314,12 @@ impl Catalog {
             ));
         }
         if !effort.is_empty() {
+            if provider == "grok" && !c["modelEfforts"][model].is_array() {
+                return Err(RpcError::new(
+                    "EFFORT_NOT_SUPPORTED",
+                    "Grok Build requires an effort range for this exact model",
+                ));
+            }
             if let Some(a) = c["modelEfforts"][model].as_array()
                 && !a.contains(&p["effort"])
             {
@@ -300,10 +337,11 @@ impl Catalog {
                     ),
                 ));
             }
-            if let Some(s) = efforts
-                .iter()
-                .map(text)
-                .find(|s| model.ends_with(&format!("-{s}")))
+            if provider != "grok"
+                && let Some(s) = efforts
+                    .iter()
+                    .map(text)
+                    .find(|s| model.ends_with(&format!("-{s}")))
                 && s != effort
             {
                 return Err(RpcError::new(
@@ -327,6 +365,9 @@ impl CommandRunner for NoCommands {
     }
 }
 
+#[cfg(test)]
+mod grok_tests;
+
 #[test]
 fn injected_model_probes_are_cached_and_isolated() {
     #[derive(Default)]
@@ -341,6 +382,7 @@ fn injected_model_probes_are_cached_and_isolated() {
                 .push(format!("{} {}", q.executable, q.args.join(" ")));
             match q.executable {
                 "agent" => Ok("custom-model - Custom label\n".into()),
+                "grok" => Ok("Default model: alpha\nAvailable models:\n  - default\n  * alpha (default)\n  - beta:1\n  - beta:1\n  - --unsafe\n  - label with prose\n".into()),
                 "agy" => Ok("other-model\tOther label\n".into()),
                 _ => Err("fixture unavailable".to_owned().into()),
             }
@@ -362,11 +404,30 @@ fn injected_model_probes_are_cached_and_isolated() {
     assert_eq!(cursor["models"], json!(["custom-model"]));
     let agy = all.iter().find(|c| c["provider"] == "antigravity").unwrap();
     assert_eq!(agy["models"], json!(["other-model"]));
+    assert_eq!(agy["source"], "provider-query");
+    assert!(agy.get("unsupportedSandboxes").is_none());
+    assert_eq!(agy["approvalModes"], json!(["prompt"]));
+    assert!(agy["notes"].as_array().unwrap().iter().any(|note| {
+        note.as_str()
+            .is_some_and(|s| s.contains("workspace-write") && s.contains("approvalMode prompt"))
+    }));
+    assert!(cursor.get("unsupportedSandboxes").is_none());
     assert_eq!(
         all.iter().find(|c| c["provider"] == "codex").unwrap()["source"],
         "fallback-catalog"
     );
-    assert_eq!(orc.all(true).len(), 3);
+    let grok = all.iter().find(|c| c["provider"] == "grok").unwrap();
+    assert_eq!(grok["models"], json!(["alpha", "beta:1"]));
+    assert_eq!(grok["approvalModes"], json!(["prompt"]));
+    assert_eq!(grok["source"], "provider-query");
+    assert_eq!(orc.all(true).len(), 4);
+    let request = json!({"provider":"grok","model":"alpha","approvalMode":"prompt"});
+    assert!(worker.validate_worker(&request).is_ok());
+    assert!(
+        worker
+            .validate_worker(&json!({"provider":"grok","model":"alpha","effort":"high"}))
+            .is_err()
+    );
     let mut captured = probes.0.lock().clone();
     captured.sort();
     assert_eq!(
@@ -376,10 +437,12 @@ fn injected_model_probes_are_cached_and_isolated() {
             "agent models",
             "agy models",
             "agy models",
-            "codex debug models"
+            "codex debug models",
+            "grok models",
+            "grok models"
         ]
     );
     worker.cache.lock().as_mut().unwrap().0 = Instant::now() - Duration::from_secs(301);
     assert!(!Arc::ptr_eq(&all, &worker.all(false)));
-    assert_eq!(probes.0.lock().len(), 8);
+    assert_eq!(probes.0.lock().len(), 11);
 }

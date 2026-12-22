@@ -27,7 +27,8 @@ impl AntigravityProviderAdapter {
     }
 
     fn hosts_mcp(&self, session: &Value) -> bool {
-        session["kind"].as_str().is_some() && self.mcp.is_some()
+        self.mcp.is_some()
+            && (session["kind"].as_str().is_some() || super::super::relay_workspace(session))
     }
 
     fn interactive_spec(
@@ -62,7 +63,6 @@ impl AntigravityProviderAdapter {
                 conversation_id,
                 host_directory: host_dir.as_deref(),
                 settings_path: settings.as_deref(),
-                isolated_server: hosted,
                 remote_control: hosted && session["kind"] == "orchestrator",
             },
         )?;
@@ -192,6 +192,16 @@ mod tests {
         );
         assert!(paths.host_directory.join(".agents/hooks.json").is_file());
         assert!(paths.settings_path.is_file());
+        assert!(spec.args.windows(2).any(|pair| pair == ["--mode", "auto"]));
+        assert!(spec.args.contains(&"--sandbox".to_owned()));
+        let read: Value = serde_json::from_slice(&fs::read(&paths.settings_path).unwrap()).unwrap();
+        assert_eq!(read["enableTerminalSandbox"], true);
+        assert_eq!(read["allowNonWorkspaceAccess"], false);
+        assert_eq!(
+            read["permissions"]["deny"],
+            json!(["write_file(*)", "command(*)"])
+        );
+        assert_eq!(read["permissions"]["allow"], json!(["mcp(cyberdeck/*)"]));
 
         // Unbound resume fails closed.
         assert_eq!(
@@ -235,6 +245,46 @@ mod tests {
         assert_eq!(observed["model"], "gemini-4-carbon-high");
         assert_eq!(observed["effort"], "high");
 
+        let mut worker = session.clone();
+        worker["kind"] = "worker".into();
+        worker["sandbox"] = "workspace-write".into();
+        worker["effort"] = "high".into();
+        for model in ["gemini-4-neon-high", "claude-opus-5-5-high"] {
+            worker["model"] = model.into();
+            let launch = adapter
+                .build_launch_spec(&worker, Some("edit the fixture"))
+                .unwrap();
+            adapter.prepare_launch(&worker).await.unwrap();
+            let policy: Value =
+                serde_json::from_slice(&fs::read(&paths.settings_path).unwrap()).unwrap();
+            assert!(policy.get("agentMode").is_none());
+            assert_eq!(policy["enableTerminalSandbox"], true);
+            assert_eq!(policy["toolPermission"], "strict");
+            assert_eq!(policy["allowNonWorkspaceAccess"], false);
+            assert_eq!(policy["permissions"]["allow"], json!([]));
+            assert_eq!(
+                policy["permissions"]["ask"],
+                json!(["write_file(*)", "command(*)"])
+            );
+            let args = launch.args;
+            assert!(args.windows(2).any(|pair| pair == ["--mode", "auto"]));
+            assert_eq!(args.iter().filter(|s| *s == "--mode").count(), 1);
+            assert!(args.contains(&"--sandbox".into()));
+            assert!(args.contains(&"--no-server".into()));
+            assert!(args.contains(&model.to_owned()));
+            assert_eq!(args.iter().filter(|s| *s == "--settings").count(), 1);
+            let pos = args.iter().position(|v| v == "--settings").unwrap();
+            assert_eq!(args[pos + 1], paths.settings_path.to_string_lossy());
+            for flag in [
+                "accept-edits",
+                "--dangerously-skip-permissions",
+                "--remote-control",
+            ] {
+                assert!(!args.iter().any(|arg| arg == flag));
+            }
+        }
+        worker["approvalMode"] = "auto".into();
+        assert!(adapter.build_launch_spec(&worker, Some("edit")).is_err());
         adapter.cleanup_launch(&session).await.unwrap();
         assert!(!paths.settings_path.exists());
     }

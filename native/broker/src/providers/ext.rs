@@ -5,6 +5,8 @@ pub mod antigravity;
 pub mod codex;
 #[path = "cursor/mod.rs"]
 pub mod cursor;
+#[path = "grok.rs"]
+pub mod grok;
 
 use crate::{
     jsjson,
@@ -89,7 +91,51 @@ pub struct CyberdeckMcpLaunch {
     pub node_path: String,
     pub cli_path: String,
 }
+// The opt-in marker grants no broker operations. The managed reply server only
+// posts an answer to a private socket inside this exact 501 workspace.
+fn relay_workspace(s: &Value) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if s["sandbox"] != "read-only" {
+        return false;
+    }
+    let path = Path::new(s["cwd"].as_str().unwrap_or_default());
+    if !path.is_absolute()
+        || !path.file_name().and_then(|v| v.to_str()).is_some_and(|s| {
+            uuid::Uuid::parse_str(s).is_ok_and(|id| {
+                id.get_version_num() == 4
+                    && id.get_variant() == uuid::Variant::RFC4122
+                    && id.to_string() == s
+            })
+        })
+    {
+        return false;
+    }
+    let (Ok(dir), Ok(flag)) = (
+        path.symlink_metadata(),
+        path.join(".501-reply-v1").symlink_metadata(),
+    ) else {
+        return false;
+    };
+    dir.is_dir()
+        && flag.is_file()
+        && flag.nlink() == 1
+        && flag.len() == 0
+        && dir.uid() == nix::unistd::getuid().as_raw()
+        && flag.uid() == dir.uid()
+        && dir.mode() & 0o077 == 0
+        && flag.mode() & 0o077 == 0
+        && path.canonicalize().is_ok_and(|canonical| canonical == path)
+}
+
 impl CyberdeckMcpLaunch {
+    fn relay_server(&self, session: &Value) -> Option<Value> {
+        relay_workspace(session).then(|| {
+            let script = Path::new(&self.cli_path)
+                .with_file_name("providers")
+                .join("relay-reply.js");
+            json!({"command":self.node_path,"args":[script,session["cwd"]]})
+        })
+    }
     fn server(&self, id: &str) -> Value {
         json!({"command":self.node_path,"args":[self.cli_path,"mcp","--actor-session",id]})
     }

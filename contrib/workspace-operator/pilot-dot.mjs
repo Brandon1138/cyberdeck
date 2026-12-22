@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+// This single file is also the client installed in the operator's Dot workspace.
+// It never calls the broker, opens a listener or sends a message.
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const check = ok => { if (!ok) throw new Error("Unverified 501 decision"); };
+const hash = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const protocol = "cyberdeck-dot-orc-v1";
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const digest = /^[a-f0-9]{64}$/;
+const millis = n => Number.isSafeInteger(n) && n > 0;
+const rawKey = key => key.export({type:"spki",format:"der"}).toString("base64url");
+export const keyId = key => hash([protocol,rawKey(key)]);
+const briefHash = c => hash([c.kind,c.id,c.action,c.target,c.workspace,c.provider,c.model,c.effort??null,c.text]);
+// Include the complete operator-visible request, even fields the client cannot
+// independently derive from the command. A copied challenge beside a different
+// workspace policy, issue number or expiry must never authorize the real plan.
+const decisionBytes = (d,summary) => Buffer.from(JSON.stringify(
+  [protocol,d.id,d.requestId,d.challenge,d.quote,d.issuedAt,
+    Object.keys(summary).sort().map(k=>[k,summary[k]])]),"utf8");
+
+export function pairedKey(pair) {
+  check(pair && Object.keys(pair).sort().join() === "armedAt,publicKey" && millis(pair.armedAt)
+    && typeof pair.publicKey === "string" && /^[A-Za-z0-9_-]{59}$/.test(pair.publicKey));
+  const key = createPublicKey({key:Buffer.from(pair.publicKey,"base64url"),format:"der",type:"spki"});
+  check(key.asymmetricKeyType === "ed25519" && rawKey(key) === pair.publicKey);
+  return key;
+}
+
+// Pairing has its own domain and no broker action. A proof cannot double as
+// an approval, even with a chosen nonce or an outstanding request.
+function proofBytes(key,nonce) {
+  check(key.asymmetricKeyType==="ed25519" && typeof nonce==="string" && digest.test(nonce));
+  return Buffer.from(JSON.stringify(["cyberdeck-dot-pair-v1",keyId(key),nonce]),"utf8");
+}
+
+export function verifyPairing(pair,nonce,answer) {
+  const key=pairedKey(pair);
+  check(answer && Object.keys(answer).sort().join()==="keyId,nonce,signature"
+    && answer.keyId===keyId(key) && answer.nonce===nonce
+    && typeof answer.signature==="string" && /^[A-Za-z0-9_-]{86}$/.test(answer.signature));
+  const bytes=Buffer.from(answer.signature,"base64url");
+  check(bytes.toString("base64url")===answer.signature && verify(null,proofBytes(key,nonce),key,bytes));
+  return keyId(key);
+}
+
+export function challengeFor(config, issue, command, plan) {
+  const pair = config.direct.dot;
+  const key = pairedKey(pair);
+  const created = Date.parse(issue.createdAt);
+  check(millis(config.repoId) && millis(config.ownerId) && created >= pair.armedAt
+    && command.action === "start-orc" && command.id === plan.id);
+  const summary = {protocol,keyId:keyId(key),requestId:command.id,issue:issue.number,
+    target:command.target,workspace:command.workspace,provider:command.provider,model:command.model,
+    effort:command.effort??null,scope:"fleet",sandbox:plan.sandbox,approvalMode:plan.approvalMode,
+    briefHash:briefHash(command),expiresAt:created+900_000};
+  return {...summary,challenge:hash([summary,config.repoId,config.ownerId,issue.issueId,plan.owner,plan.cwd])};
+}
+
+export function isDecision(d) {
+  return d?.kind === "cyberdeck-pilot-v1" && d.action === "dot-decision"
+    && Object.keys(d).sort().join() === "action,challenge,id,issuedAt,kind,quote,requestId,signature"
+    && [d.id,d.requestId].every(v=>typeof v==="string" && uuid.test(v)) && d.id !== d.requestId
+    && typeof d.challenge === "string" && digest.test(d.challenge) && millis(d.issuedAt)
+    && typeof d.quote === "string" && /^(yes|no)[.!]?$/i.test(d.quote)
+    && typeof d.signature === "string" && /^[A-Za-z0-9_-]{86}$/.test(d.signature);
+}
+
+export function verifyDecision({config,decision,issue,pending,plan,now}) {
+  check(isDecision(decision) && issue.authorId === config.ownerId && issue.number > pending.issue.number
+    && JSON.stringify(JSON.parse(issue.body)) === JSON.stringify(decision));
+  const approval = pending.events.at(-1);
+  check(approval?.packet.status === "approval" && !approval.close && approval.sent);
+  const summary = challengeFor(config,pending.issue,pending.command,plan);
+  const issued = decision.issuedAt, posted = Date.parse(issue.createdAt);
+  check(approval.packet.text === JSON.stringify(summary) && decision.requestId === pending.command.id
+    && decision.challenge === summary.challenge && issued >= Date.parse(pending.issue.createdAt)
+    && Math.abs(issued-posted) <= 120_000 && issued <= now+30_000 && now-issued < 120_000
+    && now < summary.expiresAt && now >= config.direct.dot.armedAt);
+  const sig=Buffer.from(decision.signature,"base64url");
+  check(sig.toString("base64url") === decision.signature &&
+    verify(null,decisionBytes(decision,summary),pairedKey(config.direct.dot),sig));
+  return {quote:decision.quote,channel:"other",source:"chatgpt-dot",keyId:summary.keyId,
+    challenge:summary.challenge,decisionId:decision.id,issuedAt:issued};
+}
+
+// The signing key identifies the paired Dot, which must check the actual user
+// response in its own conversation. Never source the quote from queue content.
+export function signDecision(privateKey,{command,approval,quote},now=Date.now()) {
+  const key = createPublicKey(privateKey);
+  check(key.asymmetricKeyType==="ed25519" && approval.protocol === protocol && approval.keyId===keyId(key)
+    && approval.scope==="fleet" && approval.requestId===command.id && millis(approval.issue)
+    && ["read-only","workspace-write"].includes(approval.sandbox)
+    && millis(approval.expiresAt) && approval.expiresAt>now
+    && approval.expiresAt<=now+930_000 && command.action==="start-orc"
+    && approval.briefHash===briefHash(command) && approval.approvalMode==="prompt"
+    && ["target","workspace","provider","model","effort"].every(k=>(command[k]??null)===approval[k]));
+  const d={kind:"cyberdeck-pilot-v1",action:"dot-decision",id:randomUUID(),
+    requestId:command.id,challenge:approval.challenge,quote,issuedAt:now};
+  d.signature=sign(null,decisionBytes(d,approval),privateKey).toString("base64url");
+  check(isDecision(d));
+  return d;
+}
+
+function main([mode,file,...extra]) {
+  process.umask(0o077);
+  check(file && !extra.length);
+  if (mode==="pair") {
+    const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+    writeFileSync(file,privateKey.export({format:"pem",type:"pkcs8"}),{mode:0o600,flag:"wx"});
+    return {publicKey:rawKey(publicKey),keyId:keyId(publicKey)};
+  }
+  check(["decide","public","prove"].includes(mode));
+  const st=lstatSync(file);
+  check(st.isFile() && st.uid===process.getuid() && st.nlink===1 && !(st.mode&0o077) && st.size<1024);
+  if(mode==="public") {
+    const key=createPublicKey(readFileSync(file));
+    check(key.asymmetricKeyType==="ed25519");
+    return {publicKey:rawKey(key),keyId:keyId(key)};
+  }
+  const body=readFileSync(0,"utf8");
+  check(body.length<16_000);
+  if(mode==="prove") {
+    const secret=readFileSync(file), key=createPublicKey(secret), nonce=body.trim();
+    return {keyId:keyId(key),nonce,signature:sign(null,proofBytes(key,nonce),secret).toString("base64url")};
+  }
+  return signDecision(readFileSync(file),JSON.parse(body));
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
+  try { console.log(JSON.stringify(main(process.argv.slice(2)))); }
+  catch { console.error("501 pairing or approval failed. No decision issued."); process.exitCode=1; }
+}

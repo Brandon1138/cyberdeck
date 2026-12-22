@@ -26,6 +26,10 @@ pub trait SessionStarter: Send + Sync {
     fn modal_open(&self, who: &Value) -> Result<bool>;
     fn retired(&self, who: &Value) -> Result<bool>;
     fn boundary(&self, who: &Value) -> Result<Boundary>;
+    /// Only provider-native, binding-checked foreground activity. Never supplied by an RPC.
+    fn foreground_activity(&self, _who: &Value, _expected: Option<&Value>) -> Option<Value> {
+        None
+    }
     fn prepare_resident(&self, selection: &Value) -> MethodResult;
     /// Record the assigned generation before spawn. The final synchronous spawn must
     /// take place inside activate, with no preparation or async I/O under authority.
@@ -336,6 +340,41 @@ impl Live {
 }
 
 impl SessionStarter for Live {
+    fn foreground_activity(&self, who: &Value, expected: Option<&Value>) -> Option<Value> {
+        let r = self.checked(who).ok()?;
+        if r["provider"] != "codex" || r["executionState"] != "active" {
+            return None;
+        }
+        let input = crate::runtime::contract::CaptureWorkerTurns {
+            session_id: text(&who["sessionId"]).into(),
+            provider: "codex".into(),
+            cwd: r["cwd"].as_str()?.into(),
+            created_at: r["createdAt"].as_str()?.into(),
+            turn_number: 1,
+            initial_instruction_id: r["initialInstructionId"].as_str().map(str::to_owned),
+            codex_marker_required: Some(r["codexActorMarker"] == true),
+            allow_fallback: Some(false),
+            ..Default::default()
+        };
+        let obs = self.core.native_observation(&input).ok()?;
+        let activity = foreground::native_activity(&obs, &r["createdAt"], expected, || {
+            self.shared
+                .transcript
+                .lock()
+                .read_completion_ledger(&input.session_id)
+                .ok()
+        })?;
+        let current = self.checked(who).ok()?;
+        if current["generation"] != r["generation"]
+            || current["executionState"] != "active"
+            || current["provider"] != r["provider"]
+            || !current["exitCode"].is_null()
+        {
+            return None;
+        }
+        Some(activity)
+    }
+
     fn get(&self, id: &str) -> Result<Option<Value>> {
         match self.core.get(id) {
             Ok(r) => Ok(Some(r)),
@@ -414,10 +453,11 @@ impl SessionStarter for Live {
     fn observe(&self, binding: &Value, session: &Value) -> Result<()> {
         let control = self.control()?;
         control.feed()?.binding_changed(binding, false)?;
-        crate::methods::leases::lifecycle::binding_session(
+        crate::methods::leases::workers::watch::resident_session(
             self.shared.clone(),
+            &self.core,
             binding,
-            Some(session),
+            session,
         )
         .map(drop)
     }

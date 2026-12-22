@@ -90,7 +90,7 @@ implements WorkerTurnObservationPort, WorkerTurnPreviewPort {
     return {
       ...composer,
       inputReady: !composer.modalOpen && !composer.occupied && (provider !== "cursor" || activity !== "working")
-        && frameInputReady(provider as ProviderId, digest.inputFrameText()),
+        && frameInputReady(provider as ProviderId, provider === "grok" ? frame : digest.inputFrameText()),
     };
   }
 

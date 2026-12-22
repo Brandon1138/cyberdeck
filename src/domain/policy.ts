@@ -26,7 +26,7 @@ export interface StartPolicyContext {
 }
 
 export function isFableModel(model: string | undefined): boolean {
-  return model !== undefined && /(^|-)fable($|-)/i.test(model);
+  return model !== undefined && /(^|[-_.:])fable($|[-_.:])/i.test(model);
 }
 
 export type ClaudeLaunchSafetyCode = "CLAUDE_LAUNCH_REQUIRES_EXPLICIT_MODEL";

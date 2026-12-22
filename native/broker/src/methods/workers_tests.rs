@@ -177,6 +177,57 @@ fn sealed_recovery_fences_stale_effects_and_keeps_tokens_ephemeral() {
 }
 
 #[test]
+fn live_resident_observation_preserves_current_custody_only() {
+    let root = tempfile::tempdir().unwrap();
+    let clock = Arc::new(Clock::default());
+    let mut service = Service::startup(root.path());
+    service.hooks = Box::new(clock.clone());
+    let f = jsjson::parse(FIXTURE).unwrap();
+    let mut b = f["binding"].clone();
+    b["kind"] = "resident".into();
+    let c = controller(&b);
+    let cid = text(&c["controllerId"]);
+    let worker = text(&f["record"]["id"]);
+    let row = Arc::new(json!({"id":b["sessionId"],"generation":2,"exitCode":null}));
+    let active = json!({"activeBinding":b,"activeGeneration":2});
+    service
+        .run(vec![row.clone()], |cx| {
+            cx.observe_resident(&active, &b, true)?;
+            assert_eq!(cx.state().liveness[cid]["state"], "connected");
+            Ok(Value::Null)
+        })
+        .unwrap();
+    launch_with(&service, &f["record"], &b, None).unwrap();
+    service
+        .run(vec![row], |cx| {
+            clock.seconds.store(20, Ordering::Relaxed);
+            cx.observe_resident(&active, &b, true)?;
+            let mut stale = active.clone();
+            stale["activeGeneration"] = 1.into();
+            cx.observe_resident(&stale, &b, false)?;
+            stale["activeGeneration"] = 2.into();
+            stale["activeBinding"]["sessionId"] = "33333333-3333-4333-8333-333333333333".into();
+            cx.observe_resident(&stale, &b, false)?;
+            clock.seconds.store(38, Ordering::Relaxed);
+            assert_eq!(cx.state().liveness[cid]["state"], "connected");
+            let s = cx.subject(worker).unwrap();
+            assert_eq!(s["lease"]["state"], "active");
+            let t = cx.credential(cid, worker).unwrap();
+            assert_eq!(
+                cx.auth_code(&s, &c, &t.token, Some(t.version), &cx.now()),
+                None
+            );
+            cx.observe_resident(&active, &b, false)?;
+            clock.seconds.store(54, Ordering::Relaxed);
+            assert_eq!(cx.subject(worker).unwrap()["lease"]["state"], "orphaned");
+            cx.observe_resident(&active, &b, true)?;
+            assert_eq!(cx.subject(worker).unwrap()["lease"]["state"], "orphaned");
+            Ok(Value::Null)
+        })
+        .unwrap();
+}
+
+#[test]
 fn successor_cannot_extend_grace_on_lost_tokens() {
     let root = tempfile::tempdir().unwrap();
     let clock = Arc::new(Clock::default());

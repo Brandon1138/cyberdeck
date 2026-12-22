@@ -55,6 +55,7 @@ export const DEFAULT_PERMISSION_POLICIES: Readonly<Record<ConfigurablePermission
   claude: "permissioned",
   cursor: "permissioned",
   antigravity: "permissioned",
+  grok: "permissioned",
 };
 export const PERMISSION_POLICIES: readonly ProviderPermissionPolicy[] = [
   "permissioned",

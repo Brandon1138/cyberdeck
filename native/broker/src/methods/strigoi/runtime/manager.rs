@@ -155,7 +155,7 @@ impl Resident {
                     || jsjson::date_parse_ms(text(&row["persistedAt"])).is_none()
                     || !matches!(
                         text(&row["provider"]),
-                        "claude" | "codex" | "cursor" | "antigravity"
+                        "claude" | "codex" | "cursor" | "antigravity" | "grok"
                     )
                 {
                     return Err(invalid);

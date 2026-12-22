@@ -175,6 +175,13 @@ pub(super) fn parse(method: &str, raw: &(impl RequestParams + ?Sized)) -> Method
                     fields.string("detachIdentity", 1, Some(200))
                 }
                 "session.send" => fields.string("data", 0, None),
+                "session.submit"
+                    if input.get("expectedGeneration").is_some()
+                        || input.get("readyMessage").is_some() =>
+                {
+                    fields.positive("expectedGeneration", true);
+                    fields.string("readyMessage", 1, None);
+                }
                 "session.submit" => fields.string("message", 1, None),
                 _ => (),
             }

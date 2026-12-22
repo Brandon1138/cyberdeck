@@ -376,13 +376,13 @@ impl Control {
         let t = &s["transition"];
         let who = &t["successor"];
         let receipt = format!("adopt:{}", text(&t["adoptionTurn"]["id"]));
-        if t["adoptionTurn"]["outcome"] != "completed"
-            || !array(&s["continuityReceipts"]).iter().any(|r| {
+        let automatic = t["adoptionTurn"]["outcome"] == "completed"
+            && array(&s["continuityReceipts"]).iter().any(|r| {
                 r["mutationId"] == receipt
                     && r["adoption"]["identity"] == *who
                     && r["packet"] == t["packet"]
-            })
-        {
+            });
+        if !automatic && !self.confirm_foreground(s)? {
             return self.hold(
                 s,
                 epoch,

@@ -113,6 +113,34 @@ async function harness(provider: ProviderId = "codex", initialPrompt?: string, n
 }
 
 describe("automated provider startup delivery", () => {
+  const agyPrompt = "\x1b[2J\x1b[H> Auto mode: edits & runs commands automatically (shift+tab to cycle)\r\n" +
+    "─────────────────────────────────\r\n? for shortcuts auto · Gemini Neon · high";
+
+  it("holds a guarded 501 send through a transient Antigravity input field and writes once", async () => {
+    const { registry, record, handles: [handle] } = await harness("antigravity");
+    const send = registry.submit(record.id, undefined, "one request", record.generation!);
+    handle!.emit(agyPrompt);
+    await new Promise(resolve => setTimeout(resolve, 160));
+    handle!.emit("\x1b[2J\x1b[HLoading…");
+    await new Promise(resolve => setTimeout(resolve, 550));
+    expect(handle!.writes).toHaveLength(0);
+    handle!.emit(agyPrompt);
+    await send;
+    expect(handle!.writes.map(b => b.toString())).toEqual(["one request\n"]);
+  });
+
+  it("never sends guarded message bytes to a controlled or mismatched generation", async () => {
+    const { registry, record, handles: [handle] } = await harness("antigravity");
+    await expect(registry.submit(record.id, undefined, "different", record.generation! + 1))
+      .rejects.toMatchObject({ code: "SESSION_NOT_ACTIVE" });
+    const send = registry.submit(record.id, undefined, "pending", record.generation!);
+    const refusal = expect(send).rejects.toMatchObject({ code: "NOT_SESSION_CONTROLLER" });
+    await registry.attach(record.id, "operator", "control", vi.fn());
+    handle!.emit(agyPrompt);
+    await refusal;
+    expect(handle!.writes).toHaveLength(0);
+  });
+
   it.each([
     { model: "Opus", footer: "\r\nPlan (shift+tab to cycle)\r\nClaude Opus 5.5 300K High · 41%\r\n~/project · main" },
     { model: "Grok", footer: "\r\nGrok 4.7 256K·   11.8%·   1 file     Run Everything\r\nLow                  edited\r\n~/project · main" },

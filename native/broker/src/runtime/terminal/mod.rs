@@ -15,6 +15,7 @@ pub use super::contract::{
 pub use activity::{marker_terminal_activity, provider_terminal_activity};
 pub use composer::{frame_composer_state, frame_input_ready, terminal_composer_state};
 pub use control::{plain_terminal_text, strip_terminal_control};
+pub(crate) use dialogs::antigravity_review;
 pub use dialogs::blocked_prompt_index_in_tail;
 pub use digest::*;
 pub use liveness::*;

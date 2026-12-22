@@ -771,7 +771,7 @@ export class AgentControlService {
     // and `cyberdeck_provider_capabilities` are served, so an offered model can never be a refused one.
     const advertised = await this.workerCapabilities?.resolve();
     const selection = validateWorkerSelection({
-      provider: request.provider,
+      provider: request.provider, sandbox,
       ...(request.model === undefined ? {} : { model: request.model }),
       ...(request.effort === undefined ? {} : { effort: request.effort }),
       ...(approvalMode === undefined ? {} : { approvalMode }),

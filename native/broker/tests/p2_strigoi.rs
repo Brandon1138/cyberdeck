@@ -442,3 +442,78 @@ fn archived_native_copy_only_covers_a_positively_missing_original() {
     );
     assert!(!offline.held());
 }
+
+#[test]
+fn held_writes_protect_unrelated_sessions_without_requiring_their_provider_history() {
+    struct Absent;
+    impl Environment for Absent {
+        fn capture_native(&self, _: &StrigoiStore, session: &Value) -> store::Result<()> {
+            if session["id"] == OTHER {
+                return Err(store::StoreError::Invalid("NATIVE_SOURCE_MISSING"));
+            }
+            Ok(())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    seed(root, &fixture("agent")["before"]);
+    let catalog = root.join("sessions/catalog.jsonl");
+    let actor = fs::read_to_string(&catalog).unwrap();
+    let mut other = jsjson::parse(actor.trim()).unwrap();
+    other["record"]["id"] = OTHER.into();
+    other["eventId"] = uuid::Uuid::new_v4().to_string().into();
+    fs::write(
+        catalog,
+        format!("{actor}{}\n", jsjson::stringify(&other).unwrap()),
+    )
+    .unwrap();
+    let store = StrigoiStore::with_environment(root, Arc::new(Absent));
+    store.hold_evidence("unavailable", true).unwrap();
+    store
+        .with_references(&[OTHER.into()], None, || Ok(()))
+        .unwrap();
+    // An earlier held replay may already have copied a standalone record.
+    store
+        .capture(
+            "turn",
+            "thread:unrelated",
+            &json!({"text":"old"}),
+            &[OTHER.into()],
+        )
+        .unwrap();
+    let state = store.read().unwrap();
+    let protected = store.verify_continuity(&state, None).unwrap();
+    assert!(protected.contains(OTHER));
+    assert!(
+        store
+            .sources()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "thread:unrelated")
+    );
+    // A real link, even through an intermediate actor, makes the original mandatory.
+    let middle = uuid::Uuid::new_v4().to_string();
+    store
+        .capture(
+            "instruction",
+            "second",
+            &json!({"text":"b"}),
+            &[middle.clone(), OTHER.into()],
+        )
+        .unwrap();
+    store
+        .capture(
+            "instruction",
+            "first",
+            &json!({"text":"a"}),
+            &[ACTOR.into(), middle],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .verify_continuity(&state, None)
+            .unwrap_err()
+            .to_string(),
+        "STRIGOI_NATIVE_SOURCE_UNAVAILABLE"
+    );
+}

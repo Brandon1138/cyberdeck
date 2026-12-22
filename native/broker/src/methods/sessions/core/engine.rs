@@ -1,5 +1,6 @@
 //! One serialized observer per generation. A durable ordinal is reserved
 //! before enqueue, and released only by its exact canonical writer receipt.
+mod antigravity;
 mod screens;
 use super::*;
 use crate::runtime::observe::{CodexScreenProgress, WorkerTurnObservationAdapter};
@@ -23,6 +24,7 @@ pub(super) struct Engine {
 struct State {
     native: super::generation::Generation,
     progress_revision: u64,
+    agy_redraw: Option<antigravity::Redraw>,
     screens: screens::Screens,
     input: bool,
     settled: bool,
@@ -203,7 +205,9 @@ impl SessionCore {
                 return Ok(false);
             };
             let screen = fallback_text.is_some();
-            if !screen && !matches!(r.provider(), "claude" | "codex") {
+            let managed =
+                r.record["kind"] == "worker" && matches!(r.provider(), "antigravity" | "grok");
+            if !screen && !managed && !matches!(r.provider(), "claude" | "codex") {
                 return Ok(true);
             }
             let record = &r.record;
@@ -226,7 +230,11 @@ impl SessionCore {
                 screen,
             )
         };
-        let attempts = if screen && matches!(input.provider.as_str(), "claude" | "codex") {
+        let attempts = if screen
+            && matches!(
+                input.provider.as_str(),
+                "claude" | "codex" | "antigravity" | "grok"
+            ) {
             4
         } else {
             1
@@ -289,6 +297,42 @@ impl SessionCore {
                 r.stall_since = Instant::now();
             }
             let candidate = !obs.turns.is_empty();
+            // The Stop hook can publish its receipt while another hook is
+            // still drawing. Keep the ordinal pending until input reopens
+            // or output goes quiet. Never settle a fresh busy screen from
+            // a previously observed idle receipt.
+            if input.provider == "antigravity"
+                && candidate
+                && obs.native_source_available == Some(true)
+            {
+                let ready = !terminal
+                    && !drain
+                    && !r.outgoing
+                    && !r.stop_requested
+                    && revision == r.revision
+                    && r.activity == AwaitingInput
+                    && r.composer.input_ready == Some(true)
+                    && !r.composer.occupied
+                    && !r.composer.modal_open;
+                if !ready {
+                    obs.native_readiness = None;
+                    if !terminal
+                        && !drain
+                        && !r.outgoing
+                        && !r.stop_requested
+                        && r.activity != NeedsInput
+                        && antigravity::Redraw::defer(
+                            &mut s.agy_redraw,
+                            input.turn_number,
+                            r.revision,
+                            Instant::now(),
+                        )
+                    {
+                        return Ok(false);
+                    }
+                }
+                s.agy_redraw = None;
+            }
             s.native.filter(&mut obs, &r.inputs.rendered);
             let before = (
                 r.native_activity,

@@ -356,7 +356,7 @@ impl<R: Runtime> Orchestrators<R> {
         if p["scope"] == "workspace" {
             scope["cwd"] = p["cwd"].clone();
         }
-        let sandbox = if matches!(text(&p["provider"]), "cursor" | "antigravity") {
+        let sandbox = if matches!(text(&p["provider"]), "cursor" | "antigravity" | "grok") {
             "read-only"
         } else {
             "workspace-write"
@@ -392,7 +392,10 @@ impl<R: Runtime> Orchestrators<R> {
                     session,
                     text(&p["brief"]),
                     id,
-                    matches!(text(&p["provider"]), "claude" | "codex" | "antigravity"),
+                    matches!(
+                        text(&p["provider"]),
+                        "claude" | "codex" | "antigravity" | "grok"
+                    ),
                 )?;
                 *prepared = true;
             }

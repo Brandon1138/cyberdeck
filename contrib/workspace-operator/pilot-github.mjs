@@ -94,6 +94,9 @@ export function createGitHub({repo,repoId,ownerId,ghPath,run}) {
         c?.author?.databaseId === ownerId && c.lastEditedAt === null && c.body === body);
       const node = await current(issue,true);
       if (node.state === "CLOSED" && close && has(node)) return;
+      // The operator closed the issue before this packet was published. Never
+      // reopen it or comment on it; let the relay record the withdrawal.
+      if (node.state === "CLOSED") throw Object.assign(new Error("Issue closed before publish"),{code:"ISSUE_CLOSED"});
       requireOk(node.state === "OPEN");
       if (!has(node)) {
         const result = await graphql(post,{id,body});

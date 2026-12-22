@@ -1,34 +1,15 @@
+import { confirmedForeground, recoveryDecision } from "./strigoi-adoption.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { withLaunchedModel, type StrigoiIdentity, type StrigoiState, type StrigoiTransition } from "../domain/strigoi.js";
-import type { AgentActivityPort } from "./agent-activity-port.js";
-import type { StrigoiContinuity } from "./strigoi-continuity.js";
-import { strigoiLaunchFailureIsPermanent, type StrigoiLifecycle, type StrigoiLifecycleOptions } from "./strigoi-lifecycle.js";
-import type { StrigoiInspection, StrigoiPacketPort, StrigoiSourcePort, StrigoiReconciliationParticipant, StrigoiSuccessionTurns } from "./strigoi-ports.js";
+import { withLaunchedModel, type StrigoiState, type StrigoiTransition } from "../domain/strigoi.js";
+import { strigoiLaunchFailureIsPermanent } from "./strigoi-lifecycle.js";
+import type { StrigoiInspection } from "./strigoi-ports.js";
+import type { StrigoiSuccessionOptions } from "./strigoi-succession-options.js";
 import { loadStrigoiPrompt } from "./strigoi-prompt.js";
 import { resumeRequired, storageFailure, type PollDeadline, type SuccessionWait } from "./strigoi-succession-retry.js";
 
-export interface StrigoiSuccessionOptions extends StrigoiLifecycleOptions {
-  lifecycle: StrigoiLifecycle;
-  continuity: StrigoiContinuity;
-  packets: StrigoiPacketPort;
-  sources: StrigoiSourcePort;
-  registry: StrigoiLifecycleOptions["registry"] & {
-    residentRetirement(sessionId: string, generation: number): Promise<"confirmed" | "unknown">;
-  };
-  turns: StrigoiSuccessionTurns;
-  workers?: StrigoiReconciliationParticipant;
-  delivery?: StrigoiReconciliationParticipant & {
-    /** Close ordinary turn dispatch, not durable input acceptance. Idempotent across restart. */
-    hold(identity: StrigoiIdentity, transitionId: string): Promise<void>;
-    flush?(): Promise<void>;
-    watchesTarget?(sessionId: string): boolean;
-    /** Current durable obligations, not transcript byte counts. Missing evidence never wakes a model. */
-    needsAdoption?(identity: StrigoiIdentity, packet: import("../domain/strigoi.js").StrigoiPacketRef): Promise<boolean>;
-  };
-  activity?: AgentActivityPort;
-  now?: () => number;
-}
+export type { StrigoiSuccessionOptions } from "./strigoi-succession-options.js";
+
 const terminal = (t?: StrigoiTransition) => !t || t.phase === "complete" || t.phase === "aborted";
 const fault = (code: string) => Object.assign(new Error(code), { code });
 const delays = [1000, 5000, 30000];
@@ -169,10 +150,11 @@ export class StrigoiSuccession {
       else { void drain.wait.catch(() => {}); this.o.lifecycle.retry.wait(s, epoch); }
     });
   }
-  private async change(id: string, epoch: number, patch: (s: StrigoiState, t: StrigoiTransition) => Partial<StrigoiState>): Promise<boolean> {
+  private async change(id: string, epoch: number, patch: (s: StrigoiState, t: StrigoiTransition) => Partial<StrigoiState>, expectedRevision?: number): Promise<boolean> {
     return this.authority(async () => {
       const s = await this.o.repository.read(), t = s.transition;
       if (s.desired !== "enabled" || !this.o.lifecycle.permitsSuccession(epoch) || t?.id !== id) return false;
+      if (expectedRevision !== undefined && s.revision !== expectedRevision) return false;
       const next = patch(s, t);
       next.transition = { ...next.transition ?? t, lastMutationId: `succession:${id}:${s.revision + 1}` };
       await this.save(s, next); return true;
@@ -236,18 +218,27 @@ export class StrigoiSuccession {
       }
       case "adopting": {
         if (t.reason === "runtime-recovery" && !t.adoptionTurn) {
-          if (!this.o.delivery?.needsAdoption) return this.hold(t, epoch, "recovery-demand-unavailable", "Task 8 must identify current durable obligations before automatic recovery inference.");
-          if (!await this.o.delivery.needsAdoption(t.successor!, t.packet!)) {
-            if (!t.adoptionDeferred) await this.change(t.id, epoch, (_s, current) => ({ transition: { ...current, adoptionDeferred: true }, hold: undefined }));
-            return false;
+          const decision = await recoveryDecision(s,this.o);
+          if (decision === "unknown") return this.hold(t, epoch, "recovery-demand-unavailable", "Cannot verify outstanding resident obligations.");
+          if (decision === "passive") return false;
+          if (decision === "cancelled") return this.change(t.id, epoch, (_s, current) => ({
+            transition: { ...current, foregroundAdoption: undefined },
+          }), s.revision);
+          if (decision === "defer" || decision === "recheck") {
+            await this.change(t.id,epoch,(_s,current)=>({transition:{...current,adoptionDeferred:decision === "defer"},hold:undefined}),s.revision);
+            return decision === "recheck";
           }
-          if (t.adoptionDeferred) await this.change(t.id, epoch, (_s, current) => ({ transition: { ...current, adoptionDeferred: false }, hold: undefined }));
+          if (decision !== "submit") return this.change(t.id,epoch,(_s,current)=>({
+            transition:this.phase(current,"reconciling",{adoptionDeferred:undefined,foregroundAdoption:decision}),hold:undefined,
+          }),s.revision);
         }
         const result = await this.turn(s, epoch, "adoption");
         if (result !== true) return result;
         return this.change(t.id, epoch, (_s, current) => ({ transition: this.phase(current, "reconciling"), hold: undefined }));
       }
       case "reconciling": {
+        if (!t.adoptionTurn && !await confirmedForeground(s,this.o))
+          return this.hold(t, epoch, "adoption-invalid", "Foreground completion has no matching durable receipt.");
         if (!this.o.workers || !this.o.delivery) return this.hold(t, epoch, "reconciliation-participants-missing", "Task 7 worker/attention and Task 8 delivery participants must both be wired before release.");
         // Keep the same in-flight operation after timeout; a polling tick must not run a
         // second participant invocation concurrently. Restart replay belongs to each durable seam.

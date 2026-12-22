@@ -248,7 +248,50 @@ impl Watch {
             .unwrap_or(i64::MAX))
     }
 }
+/// A live resident observation has registry ownership evidence. The startup
+/// pass over persisted bindings deliberately has none. Keep the two separate.
+pub(crate) fn resident_session(
+    shared: Arc<Shared>,
+    core: &SessionCore,
+    binding: &Value,
+    session: &Value,
+) -> MethodResult {
+    let id = text(&binding["sessionId"]);
+    let owned = core.registry().owns_process(id).unwrap_or(false);
+    let current = core.get(id).map_err(|e| RpcError::new(e.code, e.message))?;
+    if current["generation"] != session["generation"] || current["id"] != id {
+        return Ok(Value::Null);
+    }
+    Service::new(shared).run(vec![Arc::new(current)], |cx| {
+        let state = cx
+            .shared
+            .bindings
+            .lock()
+            .resident_state()
+            .map_err(store_error)?;
+        cx.observe_resident(&state, binding, owned)?;
+        Ok(Value::Null)
+    })
+}
+
 impl Context<'_> {
+    pub(super) fn observe_resident(
+        &mut self,
+        state: &Value,
+        binding: &Value,
+        owned: bool,
+    ) -> Result<(), RpcError> {
+        let id = text(&binding["sessionId"]);
+        if binding["kind"] == "resident"
+            && state["activeBinding"] == *binding
+            && self
+                .session(id)
+                .is_some_and(|r| r["generation"] == state["activeGeneration"])
+        {
+            self.observe_owner(binding, owned)?;
+        }
+        Ok(())
+    }
     pub(super) fn observe_owner(&mut self, b: &Value, owned: bool) -> Result<(), RpcError> {
         let c = controller(b);
         let cid = text(&c["controllerId"]);

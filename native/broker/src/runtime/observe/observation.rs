@@ -103,7 +103,7 @@ pub fn unavailable_host(
     } else {
         input["allowFallback"]
             .as_bool()
-            .unwrap_or(matches!(provider, "cursor" | "antigravity"))
+            .unwrap_or(matches!(provider, "cursor" | "antigravity" | "grok"))
     };
     let n = index(&input["turnNumber"]);
     let allowed = requested && !claimed && n > index(&ledger["completedTurns"]);

@@ -292,15 +292,30 @@ async fn shadow_and_catalog() {
     let s = startup(tmp.path()).await;
     let reg = &s.methods;
     let all = rpc_call(reg, "worker.capabilities", json!({})).await;
-    assert!(array(&all).len() >= 4);
+    assert_eq!(array(&all).len(), 5);
     assert!(
         array(&all)
             .iter()
             .all(|e| e["source"] == "fallback-catalog" && e["fallbackReason"].is_string())
     );
     assert_eq!(all, rpc_call(reg, "worker.capabilities", json!({})).await);
+    // The optional filter is validated at the RPC boundary, before the
+    // catalog runs. An unfiltered list alone cannot catch a stale enum.
+    for entry in array(&all) {
+        let query = json!({"provider":entry["provider"]});
+        let single = rpc_call(reg, "worker.capabilities", query).await;
+        assert_eq!(single, json!([entry]));
+    }
+    assert_eq!(
+        call(reg, "worker.capabilities", json!({"provider":"unknown"}))
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_REQUEST"
+    );
     let peers = rpc_call(reg, "orchestrator.capabilities", json!({})).await;
-    assert_eq!(array(&peers).len(), 3);
+    assert_eq!(array(&peers).len(), 4);
+    assert_eq!(peers[3]["provider"], "grok");
     assert_eq!(peers[0]["provider"], "codex");
     assert_eq!(peers[1]["provider"], "cursor");
     assert_eq!(peers[2]["provider"], "antigravity");
@@ -515,4 +530,72 @@ async fn live_descriptor_rejects_stale_and_per_action_approval() {
     let denied = rpc_call(reg, name, request).await;
     assert_eq!(denied["code"], "MODAL_POLICY_DENIED", "{denied}");
     shutdown(s).await;
+}
+#[test]
+fn antigravity_file_decisions_use_the_current_menu_even_after_login_noise() {
+    use super::descriptor::descriptor;
+    use crate::runtime::input::modal_answer_key_sequence;
+    use crate::runtime::terminal::{ProviderTerminalActivity, provider_terminal_activity};
+    let tail = "Authentication required\nFile access\nRead: /tmp/MCP/fixture.txt\nAllow access to this file?\n> 1. Yes, allow access\n  2. No, deny access\n\n  ↑/↓ Navigate\nesc to cancel auto · Gemini Neon · high\n auto · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents\n";
+    let edit = tail
+        .replace("File access\nRead:", "Edit file")
+        .replace("Allow access to this file?", "Accept this file edit?")
+        .replace("allow access", "accept this change")
+        .replace("deny access", "reject this change")
+        .replace("Navigate", "Navigate · f full diff");
+    for frame in [tail, &edit] {
+        let d = descriptor("antigravity", frame);
+        assert_eq!(d["kind"], "permission-approval", "{d}");
+        assert_eq!(d["answers"][0]["id"], "approve");
+        assert_eq!(d["answers"][1]["id"], "deny");
+        assert_eq!(
+            provider_terminal_activity("antigravity", frame),
+            ProviderTerminalActivity::NeedsInput
+        );
+        assert_ne!(
+            d["fingerprint"],
+            descriptor("antigravity", &frame.replace("fixture", "another"))["fingerprint"]
+        );
+        for stale in [
+            frame.to_owned() + "? for shortcuts\n",
+            frame.replace("> 1.", "1."),
+            frame.replace("Yes,", "Always,"),
+        ] {
+            assert_ne!(
+                descriptor("antigravity", &stale)["kind"],
+                "permission-approval"
+            );
+        }
+    }
+    for (label, keys) in [("approve", "\r"), ("deny", "\x1b[B\r")] {
+        assert_eq!(
+            modal_answer_key_sequence("antigravity", "permission-approval", label)
+                .unwrap()
+                .as_ref(),
+            keys.as_bytes()
+        );
+    }
+}
+#[test]
+fn grok_permission_keys_and_instruction_frames_are_disjoint() {
+    use super::descriptor::descriptor;
+    use crate::runtime::input::{encode_prompt, modal_answer_key_sequence};
+    let tail = "Grok Build working\nGrok Build approval 6102011c-3559-4712-9aa4-68a88c4fd5de\n  Read README\n1. Allow once    2. Deny\nGrok Build permission\n";
+    let d = descriptor("grok", tail);
+    assert_eq!(d["kind"], "permission-approval", "{d}");
+    assert_eq!(d["answers"][0]["id"], "approve", "{d}");
+    assert_eq!(d["answers"][1]["id"], "deny", "{d}");
+    for (label, keys) in [("approve", "1\r"), ("deny", "2\r")] {
+        assert_eq!(
+            modal_answer_key_sequence("grok", "permission-approval", label)
+                .unwrap()
+                .as_ref(),
+            keys.as_bytes()
+        );
+    }
+    assert!(modal_answer_key_sequence("grok", "permission-approval", "always").is_none());
+    assert_eq!(encode_prompt("grok", "1").as_ref(), b"CD1 MQ==\r");
+    let multiline = encode_prompt("grok", "1\n2\r🧭");
+    assert_eq!(multiline.iter().filter(|b| **b == b'\r').count(), 1);
+    assert!(!multiline.contains(&b'\n'));
 }

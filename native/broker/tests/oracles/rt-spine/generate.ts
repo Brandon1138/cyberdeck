@@ -42,8 +42,8 @@ for(const {provider,modal,working,idle,draft} of PROVIDER_SCREENS){
   add(provider,redraw(draft)+redraw(idle,"\x1b[H\x1b[J"),7);
   add(provider,"\x1b[8;11Hprevious screen\x1b[2J"+modal.map(r=>"   "+r).join("\r\n"),4);
   add(provider,redraw(modal)+redraw(working)+redraw(idle),17);
-  add(provider,redraw(idle)+"\x1b[1P",2);
-  add(provider,redraw(idle)+"\x1b[1P"+redraw(working),2);
+  add(provider,redraw(idle)+"\x1b[1@",2);
+  add(provider,redraw(idle)+"\x1b[1@"+redraw(working),2);
   for(const prose of [
     "I fixed the permission prompt parsing.", "Working on the permission prompt parsing was useful.",
     "• I fixed the esc to interrupt footer parsing.", "Enter to confirm",

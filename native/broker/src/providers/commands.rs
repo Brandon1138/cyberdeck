@@ -3,7 +3,7 @@
 use super::{Environment, Result};
 use std::{io, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     runtime::Handle,
 };
@@ -35,6 +35,13 @@ impl From<String> for CommandFailure {
 
 pub trait CommandRunner: Send + Sync {
     fn run(&self, request: CommandRequest<'_>) -> std::result::Result<String, CommandFailure>;
+    fn run_with_input(
+        &self,
+        _request: CommandRequest<'_>,
+        _input: &[u8],
+    ) -> std::result::Result<String, CommandFailure> {
+        Err("Listing input unavailable".to_owned().into())
+    }
 }
 
 pub trait CodexOrchestratorHome: Send + Sync {
@@ -45,7 +52,14 @@ pub trait CodexOrchestratorHome: Send + Sync {
 pub struct HostCommandRunner(pub Handle);
 impl CommandRunner for HostCommandRunner {
     fn run(&self, request: CommandRequest<'_>) -> std::result::Result<String, CommandFailure> {
-        self.0.block_on(run(request))
+        self.0.block_on(run(request, None))
+    }
+    fn run_with_input(
+        &self,
+        request: CommandRequest<'_>,
+        input: &[u8],
+    ) -> std::result::Result<String, CommandFailure> {
+        self.0.block_on(run(request, Some(input)))
     }
 }
 
@@ -69,13 +83,20 @@ async fn read_bounded(
     Ok(())
 }
 
-async fn run(request: CommandRequest<'_>) -> std::result::Result<String, CommandFailure> {
+async fn run(
+    request: CommandRequest<'_>,
+    input: Option<&[u8]>,
+) -> std::result::Result<String, CommandFailure> {
     let mut command = Command::new(request.executable);
     command
         .args(request.args)
         .current_dir(request.cwd)
         .kill_on_drop(true)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(env) = request.env {
@@ -90,6 +111,13 @@ async fn run(request: CommandRequest<'_>) -> std::result::Result<String, Command
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let stdout = read_bounded(child.stdout.take(), request.max_buffer, "stdout", &mut out);
     let stderr = read_bounded(child.stderr.take(), request.max_buffer, "stderr", &mut err);
+    let pipe = child.stdin.take();
+    let send = async move {
+        if let (Some(mut pipe), Some(bytes)) = (pipe, input) {
+            pipe.write_all(bytes).await?;
+        }
+        Ok::<(), io::Error>(())
+    };
     let failure = || {
         format!(
             "Command failed: {} {}",
@@ -98,7 +126,7 @@ async fn run(request: CommandRequest<'_>) -> std::result::Result<String, Command
         )
     };
     let result = tokio::time::timeout(Duration::from_millis(request.timeout_ms), async {
-        tokio::try_join!(stdout, stderr, child.wait())
+        tokio::try_join!(stdout, stderr, send, child.wait())
     })
     .await;
     if !matches!(result, Ok(Ok(_))) {
@@ -107,7 +135,7 @@ async fn run(request: CommandRequest<'_>) -> std::result::Result<String, Command
     }
     let stdout = String::from_utf8_lossy(&out).into_owned();
     let message = match result {
-        Ok(Ok((_, _, status))) if status.success() => return Ok(stdout),
+        Ok(Ok((_, _, _, status))) if status.success() => return Ok(stdout),
         Ok(Err(e)) => return Err(e.to_string().into()),
         _ => failure(),
     };

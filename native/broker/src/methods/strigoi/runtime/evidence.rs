@@ -10,6 +10,37 @@ use crate::{
 };
 use std::path::PathBuf;
 
+// A provider may append while the identity scan is running. Discard that
+// scan and validate the entire new revision before publishing any source.
+// Never retry a failed validation or a write to the continuity journal.
+fn stable_native_version(
+    file: &std::fs::File,
+    path: &Path,
+    mut validate: impl FnMut() -> store::Result<()>,
+) -> store::Result<Version> {
+    let mut before = Version::from(file.metadata()?);
+    for _ in 0..3 {
+        if version(path)? != Some(before) {
+            break;
+        }
+        validate()?;
+        let after = Version::from(file.metadata()?);
+        if version(path)? != Some(after) {
+            break;
+        }
+        if before == after {
+            return Ok(after);
+        }
+        if before.dev != after.dev || before.ino != after.ino || after.size <= before.size {
+            break;
+        }
+        before = after;
+    }
+    Err(StoreError::Changed(
+        "Transcript changed during evidence read",
+    ))
+}
+
 pub(super) struct Native {
     root: PathBuf,
     live: Option<(Weak<SessionCore>, Weak<Shared>)>,
@@ -234,21 +265,12 @@ impl Environment for Native {
         };
         let path = source.path.clone();
         let file = open_contained_source(&base, &path)?;
-        let stamp = Version::from(file.metadata()?);
-        // Validate provider identity across every frame before publishing any
-        // source. Scan the pinned descriptor, never a path from the binding.
-        let mut reader = store::NativeTranscriptReader::new(source);
-        reader.refresh_observations(&self.now())?;
-        let unchanged = || {
-            if version(&path)? == Some(stamp) && Version::from(file.metadata()?) == stamp {
-                Ok(())
-            } else {
-                Err(StoreError::Changed(
-                    "Transcript changed during evidence read",
-                ))
-            }
-        };
-        unchanged()?;
+        let stamp = stable_native_version(&file, &path, || {
+            let mut reader = store::NativeTranscriptReader::new(source.clone());
+            reader.refresh_observations(&self.now())?;
+            Ok(())
+        })?;
+        // Scan the pinned descriptor, never a path from the binding.
         store::lines::committed_file_lines(
             &file,
             0,
@@ -265,7 +287,11 @@ impl Environment for Native {
             },
             |_| Ok(()),
         )?;
-        unchanged()?;
+        if version(&path)? != Some(stamp) || Version::from(file.metadata()?) != stamp {
+            return Err(StoreError::Changed(
+                "Transcript changed during evidence read",
+            ));
+        }
         remember(path, stamp)
     }
 }
@@ -273,6 +299,76 @@ impl Environment for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_append_revalidates_all_frames_before_first_publication() {
+        use std::{fs, io::Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence.jsonl");
+        fs::write(&path, b"one\n").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        let mut scans = Vec::new();
+        let stable = stable_native_version(&file, &path, || {
+            scans.push(fs::read_to_string(&path).unwrap());
+            if scans.len() == 1 {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)?
+                    .write_all(b"two\n")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(scans, ["one\n", "one\ntwo\n"]);
+        assert_eq!(stable.size, 8);
+        assert_eq!(version(&path).unwrap(), Some(stable));
+    }
+
+    #[test]
+    fn native_evidence_rejects_rewrites_rotation_churn_and_invalid_frames() {
+        use std::{fs, io::Write};
+        for (case, expected) in [
+            ("rewrite", 1),
+            ("rotate", 1),
+            ("truncate", 1),
+            ("churn", 3),
+            ("invalid", 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("evidence.jsonl");
+            fs::write(&path, b"old\n").unwrap();
+            let file = fs::File::open(&path).unwrap();
+            let mut scans = 0;
+            let result = stable_native_version(&file, &path, || {
+                scans += 1;
+                match case {
+                    "rewrite" => fs::write(&path, b"new\n")?,
+                    "truncate" => fs::write(&path, b"")?,
+                    "rotate" => {
+                        fs::rename(&path, path.with_extension("old"))?;
+                        fs::write(&path, b"longer\n")?;
+                    }
+                    _ => fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)?
+                        .write_all(b"x\n")?,
+                }
+                if case == "invalid" {
+                    return Err(StoreError::Invalid("NATIVE_BINDING_INVALID"));
+                }
+                Ok(())
+            });
+            if case == "invalid" {
+                assert!(matches!(
+                    result,
+                    Err(StoreError::Invalid("NATIVE_BINDING_INVALID"))
+                ));
+            } else {
+                assert!(matches!(result, Err(StoreError::Changed(_))));
+            }
+            assert_eq!(scans, expected);
+        }
+    }
     use store::{files::write_atomic_private_file, transcript_lines::claude_project_slug};
     #[test]
     fn startup_archives_complete_originals_and_distinguishes_absence_from_conflict() {
