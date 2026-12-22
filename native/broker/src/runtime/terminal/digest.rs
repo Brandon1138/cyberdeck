@@ -384,7 +384,11 @@ impl ReplayDigest {
             !c.modal_open
                 && !c.occupied
                 && (provider != "cursor" || activity != ProviderTerminalActivity::Working)
-                && frame_input_ready(provider, self.input_frame_text()),
+                && if provider == "grok" {
+                    frame_input_ready(provider, &self.frame_text())
+                } else {
+                    frame_input_ready(provider, self.input_frame_text())
+                },
         );
         c
     }

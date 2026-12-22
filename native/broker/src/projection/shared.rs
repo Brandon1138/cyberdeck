@@ -20,12 +20,37 @@ use std::{
 };
 use time::OffsetDateTime;
 
+type Observation = dyn Fn(&str, &Value) -> Option<(Value, Value)> + Send + Sync;
+
+/// A durable row can outlive a sample or race the installation of a runtime.
+/// Only an explicit lifecycle transition is evidence of an exit.
+pub(super) fn unobserved_process(row: &Value, out: &mut Value) -> bool {
+    let (state, detail) = match row["executionState"].as_str() {
+        Some("starting" | "active") if !row["exitCode"].is_null() => return false,
+        Some("starting" | "active") if row["attentionState"] == "stopping" => (
+            "stopping",
+            "Stop requested; waiting for the provider process to exit",
+        ),
+        Some("starting") => ("starting", "Provider process launching"),
+        Some("active") => ("unknown", "Current provider activity is unavailable"),
+        Some("errored") => ("errored", "Provider session took an unrecoverable fault"),
+        _ => return false,
+    };
+    out["state"] = state.into();
+    out["terminal"] = (state == "errored").into();
+    out["detail"] = detail.into();
+    true
+}
+
 pub(crate) struct Shared {
     pub ctx: Arc<ReadContext>,
     pub started: i64,
     pub bindings: Mutex<OrchestratorStore>,
     // RPC invalidations are independent of session updates and telemetry.
     pub fleet_invalidate: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    // Both projections use the same generation- and PID-fenced observer. Only
+    // the writable runtime installs it, with a weak reference to its owner.
+    pub(crate) observe: std::sync::OnceLock<Box<Observation>>,
     pub transcript: Mutex<ThreadTranscriptStore>,
     pub(super) runtime: std::sync::OnceLock<Mutex<indexmap::IndexMap<String, Arc<Value>>>>,
     pub(super) active_workers: AtomicU64,
@@ -95,12 +120,17 @@ pub(super) struct Generation {
 
 impl Shared {
     pub fn new(ctx: Arc<ReadContext>) -> Arc<Self> {
+        Self::at(ctx, now_ms())
+    }
+
+    pub(crate) fn at(ctx: Arc<ReadContext>, started: i64) -> Arc<Self> {
         Arc::new(Self {
-            started: now_ms(),
+            started,
             runtime: Default::default(),
             active_workers: AtomicU64::default(),
             bindings: Mutex::new(OrchestratorStore::new(&ctx.state_dir)),
             fleet_invalidate: Default::default(),
+            observe: Default::default(),
             transcript: Mutex::new(ThreadTranscriptStore::new(&ctx.state_dir)),
             ctx,
             config: Mutex::default(),

@@ -21,10 +21,9 @@ import type {
   RenderedWorkerInstruction,
   ReplayObservation,
   SubmitWorkerInstruction,
-  WorkerTurnEngineEffects,
+  WorkerTurnEngineFactoryOptions,
   WorkerTurnObservation,
   WorkerTurnObservationPort,
-  WorkerTurnPreviewPort,
   WorkerTurnTranscript,
   WorkerTurnTranscriptMessage,
   WorkerTurnTranscriptPort,
@@ -37,19 +36,12 @@ import type { CompletionLedgerEntry, RenderedInstruction, WorkerStatusReading,
 import { admitSubmitRetry, normalizedHead, SubmitVerifier, type SubmitRetryResult } from "./worker-submit-verification.js";
 import { WorkerInputReadiness } from "./worker-input-readiness.js";
 import { observeWorkerModal, projectWorkerTurnTruth, workerPreviewKind, updateWorkerPreview } from "./worker-turn-truth.js";
-import { NativeTurnActivity, hasNativeTurnPort, pendingExitTruth, supportsNativeTurnObservation, nativeReadFailure, nativeTurnIdentity } from "./worker-turn-native-state.js";
+import { NativeTurnActivity, hasNativeProvider, hasNativeTurnPort, pendingExitTruth, supportsNativeTurnObservation, nativeReadFailure, nativeTurnIdentity, readNativeMessages } from "./worker-turn-native-state.js";
 export interface WorkerTurnAppendResult {
   fatal: boolean;
   termination?: SessionTermination;
 }
-export interface WorkerTurnEngineFactoryOptions {
-  observations: WorkerTurnObservationPort;
-  preview?: WorkerTurnPreviewPort;
-  transcripts?: WorkerTurnTranscriptPort;
-  effects: WorkerTurnEngineEffects;
-  workerStallSeconds: number;
-  now?: () => number;
-}
+export type { WorkerTurnEngineFactoryOptions } from "./worker-turn-ports.js";
 
 const TRANSCRIPT_RETRY_BASE_MS = 50;
 const CANONICAL_RECONCILE_QUIET_MS = 1_500;
@@ -113,7 +105,7 @@ export class WorkerTurnEngine {
   private readonly reconciler = new WorkerTurnReconciler({
     interval: CANONICAL_RECONCILE_QUIET_MS,
     epoch: () => this.observationEpoch,
-    canPoll: () => (this.record.provider === "claude" || this.record.provider === "codex")
+    canPoll: () => hasNativeProvider(this.record)
       && this.record.profile !== "scout" && hasNativeTurnPort(this.options.transcripts),
     canReconcile: () => hasNativeTurnPort(this.options.transcripts) && supportsNativeTurnObservation(this.record, this.suppressSemanticTurns === true),
     active: () => !this.terminalFinalizing
@@ -379,6 +371,14 @@ export class WorkerTurnEngine {
   /** Recovery attempts must use actual input admission, not the UI's readable idle surface. */
   async readyForInstruction(): Promise<boolean> {
     return await this.reconcileCanonicalTurns() && this.deliveryHold() === undefined;
+  }
+
+  unattendedInput(): "blocked" | "ready" | "pending" {
+    const composer = this.observeComposer();
+    if (composer.modalOpen || this.activity === "needs-input") return "blocked";
+    if (this.record.provider !== "antigravity") return "ready";
+    return composer.inputReady && !composer.occupied && this.activity !== "working" &&
+      this.nativeActivity.activity(this.activity, this.activityRevision) !== "working" ? "ready" : "pending";
   }
 
   private async renderInstruction(input: SubmitWorkerInstruction): Promise<InstructionDelivery> {
@@ -942,7 +942,7 @@ export class WorkerTurnEngine {
       return;
     }
     const fallback = this.options.observations.fallbackTerminal(replay);
-    const transcriptAttempts = this.record.provider === "claude" || this.record.provider === "codex"
+    const transcriptAttempts = hasNativeProvider(this.record)
       ? 4
       : 1;
     const transcripts = this.options.transcripts;
@@ -977,7 +977,12 @@ export class WorkerTurnEngine {
       observation = nativeReadFailure(this.record, claim.completionTarget);
     }
     if (!this.isCurrentCapture(claim)) return;
-    if (observation !== undefined) observation = this.mergeNativeObservation(observation, claim);
+    if (observation !== undefined) {
+      const prepared = this.nativeActivity.afterStop(observation, claim.activityRevision, this.activityRevision, this.record.executionState === "active",
+        this.activity, () => this.observeComposer(), this.now());
+      if (!prepared) return;
+      observation = this.mergeNativeObservation(prepared, claim);
+    }
 
     let committedTurns: WorkerTurnTranscript[] = [];
     let banked: BankedTurnReceipt | undefined;
@@ -1008,7 +1013,7 @@ export class WorkerTurnEngine {
     } else if (observation?.nativeFallbackAllowed === false || observation?.nativeSourceAvailable === true
       || (this.record.provider === "claude" && observation?.activityVersion !== undefined)
       || (observation === undefined && hasNativeTurnPort(this.options.transcripts)
-        && (this.record.provider === "claude" || this.record.provider === "codex"))) {
+        && hasNativeProvider(this.record))) {
       // A bound native source owns completion; missing receipts and read errors prove no completion.
       return;
     } else {
@@ -1123,7 +1128,7 @@ export class WorkerTurnEngine {
       }
 
       const completionTarget = this.completedTurnCount + 1;
-      const nativeCapable = this.record.provider === "claude" || this.record.provider === "codex";
+      const nativeCapable = hasNativeProvider(this.record);
       const fallbackEvidence = this.screenCompletionEvidence.get(completionTarget);
       const attempts = nativeCapable ? 4 : 1;
       let observation: WorkerTurnObservation | undefined;
@@ -1467,7 +1472,10 @@ export class WorkerTurnEngine {
         this.reserveFencedObservation(claim, observation);
         return false;
       }
-      observation = this.mergeNativeObservation(observation, claim);
+      const prepared = this.nativeActivity.afterStop(observation, claim.activityRevision, this.activityRevision, this.record.executionState === "active",
+        this.activity, () => this.observeComposer(), this.now());
+      if (!prepared) return false;
+      observation = this.mergeNativeObservation(prepared, claim);
       if (transcripts.refreshNativeReadiness && this.nativeActivity.needsReadiness(this.activity, this.activityRevision)) {
         const refreshed = await transcripts.refreshNativeReadiness({ ...nativeTurnIdentity(this.record),
           turnNumber: before + 1, allowFallback: false }, observation).catch(() => undefined);
@@ -1558,7 +1566,7 @@ export class WorkerTurnEngine {
     let preview = previews.preview({ transcript: captured, maxLength: PREVIEW_STORAGE_LIMIT });
     let kind = workerPreviewKind(preview, captured.some((message) => message.role === "assistant"));
     if (preview.kind === "none") {
-      const transcript = await this.readTranscriptMessages().catch(() => []);
+      const transcript = await readNativeMessages(this.options.transcripts, this.record, this.completedTurnCount).catch(() => []);
       if (!this.isCurrentObservation(epoch, revision, owner, activityRevision)) return;
       const nativePreview = previews.preview({ transcript, maxLength: PREVIEW_STORAGE_LIMIT });
       preview = previews.preview({
@@ -1610,16 +1618,6 @@ export class WorkerTurnEngine {
       && this.observationRevision === revision
       && this.turnCaptureOwner === owner
       && this.activityRevision === activityRevision;
-  }
-
-  private async readTranscriptMessages(): Promise<WorkerTurnTranscriptMessage[]> {
-    const transcripts = this.options.transcripts;
-    const read = transcripts?.readTranscriptMessages;
-    if (transcripts === undefined || read === undefined) return [];
-    return read.call(transcripts, {
-      ...nativeTurnIdentity(this.record),
-      turnNumber: this.completedTurnCount,
-    });
   }
 
   private appendTranscript(

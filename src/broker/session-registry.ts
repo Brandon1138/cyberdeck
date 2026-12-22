@@ -253,8 +253,8 @@ export class SessionRegistry {
     return this.io.write(sessionId, clientId, data);
   }
 
-  async submit(sessionId: string, clientId: string | undefined, message: string): Promise<void> {
-    return this.io.submit(sessionId, clientId, message);
+  async submit(sessionId: string, clientId: string | undefined, message: string, expectedGeneration?: number): Promise<void> {
+    return this.io.submit(sessionId, clientId, message, expectedGeneration);
   }
 
   async submitInstruction(

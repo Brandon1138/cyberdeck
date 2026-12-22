@@ -289,13 +289,60 @@ impl StrigoiStore {
         }
         Ok(())
     }
+    // A held shard reserves deletion protection for EVERY writer. Those
+    // reservations cannot establish a relationship to the resident. Keep
+    // verifying all archived copies and protecting all pins, but only follow
+    // links rooted in the resident or its actual ownership/audit history
+    // when requiring fresh provider originals.
+    fn linked_sessions(
+        &self,
+        residents: &HashSet<String>,
+        controller: Option<&str>,
+    ) -> Result<HashSet<String>> {
+        let sources = self.sources()?;
+        let direct = self
+            .readers
+            .coordination
+            .read_evidence_for(residents, residents, controller)?;
+        let mut linked = residents.clone();
+        for subject in list(&direct, "subjects") {
+            if let Some(id) = subject["resources"]["sessionId"].as_str() {
+                linked.insert(id.to_owned());
+            }
+        }
+        let mut edges = HashMap::<String, Vec<String>>::new();
+        for source in sources {
+            let mut ids = list(&source, "sessionIds").iter().filter_map(Value::as_str);
+            let Some(first) = ids.next() else { continue };
+            for other in ids {
+                edges
+                    .entry(first.to_owned())
+                    .or_default()
+                    .push(other.to_owned());
+                edges
+                    .entry(other.to_owned())
+                    .or_default()
+                    .push(first.to_owned());
+            }
+        }
+        let mut pending: Vec<_> = linked.iter().cloned().collect();
+        while let Some(id) = pending.pop() {
+            for next in edges.remove(&id).unwrap_or_default() {
+                if linked.insert(next.clone()) {
+                    pending.push(next);
+                }
+            }
+        }
+        Ok(linked)
+    }
+
     pub fn capture_sources(&self, controller: Option<&str>) -> Result<Vec<Value>> {
         let residents: HashSet<String> = self.pins()?.into_iter().collect();
         if residents.is_empty() {
             return Ok(Vec::new());
         }
-        let mut ids = residents.clone();
-        ids.extend(self.source_pins()?);
+        self.evidence_safety()?;
+        let mut ids = self.linked_sessions(&residents, controller)?;
         let evidence = self
             .readers
             .coordination

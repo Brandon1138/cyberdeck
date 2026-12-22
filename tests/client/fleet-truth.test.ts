@@ -6,6 +6,8 @@ import { renderFleet } from "../../src/client/fleet.js";
 import type { FleetThread, ThreadStatus } from "../../src/client/fleet/state.js";
 import { statusMarker, threadPreview } from "../../src/client/fleet/render-rows.js";
 import { statusText } from "../../src/client/fleet/slash-commands.js";
+import { activitySummary } from "../../src/client/fleet/session-tree.js";
+import { WorkerTruthObservation } from "../../src/domain/worker-truth-observation.js";
 
 const NOW = "2026-10-13T00:00:00.000Z";
 const record = { id: "11111111-1111-4111-8111-111111111111", provider: "claude", kind: "worker",
@@ -36,6 +38,11 @@ it("shows Cursor readiness separately from a previously observed completion", ()
 describe.each(["worker", "orchestrator"] as const)("Fleet %s truth parity", (kind) => {
   it.each([
     ["prompt-free startup", { awaitingInputReady: true }, "Starting"],
+    ["unready first launch", { awaitingInputReady: true, startupStalledForSeconds: 120 }, "Stalled"],
+    ["quiet observed turn", { activity: "working", stalledForSeconds: 120 }, "Quiet"],
+    ["later held delivery", { completedTurns: 3, canonicalTurns: 3, awaitingInputReady: true, deliveryHeld: true,
+      startupStalledForSeconds: 33878 }, "Message held"],
+    ["lost prompt after a reply", { completedTurns: 1, canonicalTurns: 1, awaitingInputReady: true }, "Input unknown"],
     ["startup modal", { awaitingInputReady: true, composer: { occupied: false, modalOpen: true } }, "Needs you"],
     ["dismissed modal", { composer: { occupied: false, modalOpen: false, inputReady: true }, activity: "awaiting-input" }, "Idle"],
     ["rendered but unsent composer", { pendingInstructions: 1, composer: { occupied: true, modalOpen: false } }, "Idle"],
@@ -53,6 +60,61 @@ describe.each(["worker", "orchestrator"] as const)("Fleet %s truth parity", (kin
     expect(rendered).toContain(label);
     expect(rendered).not.toContain("Done");
   });
+});
+
+it("preserves the message hold even when there is prior observed activity", () => {
+  const observation = new WorkerTruthObservation();
+  observation.observe(observed({ activity: "working" }).workerTruth!, 1, 0);
+  const current = observed({ completedTurns: 3, canonicalTurns: 3, awaitingInputReady: true,
+    deliveryHeld: true, startupStalledForSeconds: 33878, startupEvidence: "stale frame" });
+  const truth = observation.observe(current.workerTruth!, 1, 33878000);
+  expect(truth).toMatchObject({ state: "unknown", terminal: false, lastConfirmed: { state: "working" },
+    inputReadiness: "delivery-held", pendingInstructions: 0, taskOutcome: "unknown" });
+  expect(truth.detail).toContain("Message held");
+  expect(truth.detail).not.toContain("stale frame");
+  expect(truth.stalledForSeconds).toBeUndefined();
+  expect(threadPreview(current, 160)).toContain("3 turns completed");
+});
+
+it("separates quiet timers and actual launch failures in the row, details and group counts", () => {
+  const quiet = observed({ activity: "working", stalledForSeconds: 120 });
+  const held = observed({ awaitingInputReady: true, completedTurns: 3, deliveryHeld: true });
+  const startup = observed({ awaitingInputReady: true, startupStalledForSeconds: 120 });
+  held.record = { ...record, id: "22222222-2222-4222-8222-222222222222" };
+  expect(activitySummary([quiet, held, startup])).toBe("1 quiet · 2 needs attention");
+  const snapshot = { threads: [quiet, held], currentLayout: "sessions" as const };
+  const rendered = renderFleet(snapshot, createFleetState(snapshot), { color: false, width: 74, height: 35 });
+  expect(rendered).toContain("1 held · 1 quiet");
+  expect(rendered).not.toContain("Stalled");
+  expect(threadPreview(quiet, 100)).toContain("2m");
+  expect(statusText("Quiet", false, true)).toEqual(statusText("Idle", false, true).replace("Idle", "Quiet"));
+  expect(threadStatus(startup)).toBe("Stalled");
+});
+
+it("recognizes the previous broker's precise diagnostics without trusting provider prose", () => {
+  const current = observed({ completedTurns: 3, canonicalTurns: 3 });
+  const truth = current.workerTruth!;
+  truth.state = "stalled";
+  truth.stalledForSeconds = 33878;
+  truth.detail = "Provider startup needs attention after 33878s: no recognized input surface; old screen";
+  expect(threadStatus(current)).toBe("Input unknown");
+  const snapshot = { threads: [current] };
+  const rendered = renderFleet(snapshot, { ...createFleetState(snapshot), selectedSessionId: record.id },
+    { color: false, width: 96, height: 35 });
+  expect(rendered).toContain("Input unknown");
+  expect(rendered).not.toContain("old screen");
+  expect(rendered).not.toContain("Stalled");
+  truth.completedTurns = truth.canonicalTurns = 0;
+  expect(threadStatus(current)).toBe("Stalled");
+  truth.detail = "No observed turn progress for 33878s; this does not prove a deadlock";
+  expect(threadStatus(current)).toBe("Quiet");
+  truth.detail = "Unrelated failure. " + truth.detail;
+  expect(threadStatus(current)).toBe("Stalled");
+  truth.detail = "No observed turn progress for 120s; this does not prove a deadlock";
+  expect(threadStatus(current)).toBe("Stalled"); // mismatched timer
+  truth.stalledForSeconds = 120;
+  truth.stallKind = "startup";
+  expect(threadStatus(current)).toBe("Stalled"); // structured evidence wins
 });
 
 it("preserves the distinct broker modal and composer explanations", () => {

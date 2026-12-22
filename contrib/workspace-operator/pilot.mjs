@@ -4,12 +4,13 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { alias, createDeck, createRelay, reply, uuid } from "./pilot-core.mjs";
+import { alias, createDeck, createRelay, failReply, reply, uuid } from "./pilot-core.mjs";
 import { createGitHub } from "./pilot-github.mjs";
 import { openLedger } from "./pilot-ledger.mjs";
 import { loadDirect } from "./pilot-catalog.mjs";
 import { createDirect } from "./pilot-direct.mjs";
 import { listenForAnswers } from "./pilot-answer.mjs";
+import { createDeliveryWindow } from "./pilot-delivery-window.mjs";
 
 function privateFile(path, directory = false) {
   const stat = lstatSync(path);
@@ -33,7 +34,7 @@ export function readConfig(root) {
     if (!alias.test(name) || name === "strigoi" || typeof pin?.sessionId !== "string" ||
         !uuid.test(pin.sessionId) || sessions.has(pin.sessionId) ||
         !Number.isSafeInteger(pin.generation) || pin.generation < 1 ||
-        !["cursor","claude","codex","antigravity"].includes(pin.provider) || typeof pin.model !== "string" || !pin.model)
+        !["cursor","claude","codex","antigravity","grok"].includes(pin.provider) || typeof pin.model !== "string" || !pin.model)
       throw new Error("Invalid peer pin");
     sessions.add(pin.sessionId);
   }
@@ -79,9 +80,11 @@ const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const report = (stage, number) => console.error(new Date().toISOString(), stage, number ?? "");
 export async function main([mode, root, ...args]) {
   process.umask(0o077);
-  if (!["check","run","reply","pending"].includes(mode) || args.length !== (mode === "reply" ? 2 : 0))
-    throw new Error("Usage: pilot.mjs check|run|pending STATE or reply STATE ID reply|progress|decision");
+  if (!["check","run","reply","reply-failed","pending"].includes(mode) ||
+      args.length !== (["reply","reply-failed"].includes(mode) ? 2 : 0))
+    throw new Error("Usage: pilot.mjs check|run|pending STATE or reply STATE ID reply|progress|decision or reply-failed STATE ID CODE");
   const config = readConfig(root);
+  const { activeQueue, liveOnly, summarizeQueue } = createDeliveryWindow(config.deliveryWindow);
   const settings = loadDirect(root,config.direct);
   const deck = createDeck(config);
   const api = createGitHub(config);
@@ -93,14 +96,31 @@ export async function main([mode, root, ...args]) {
     return;
   }
   const lock = mode === "run" ? acquire(root) : null;
-  const ledger = openLedger(join(root, "pilot.sqlite"));
+  const allRecords = openLedger(join(root, "pilot.sqlite"));
+  const ledger = mode === "run" ? liveOnly(allRecords) : allRecords;
   let answers,direct;
   try {
     if (mode === "pending") {
+      const unfinished = ledger.unfinished();
+      const ids = new Set(unfinished.map(({ command }) => command.id));
+      const allReceipts = ledger.receipts ? ledger.receipts() : [];
       console.log(JSON.stringify({
-        requests:ledger.unfinished().map(({command,events}) => ({
-          id:command.id,target:command.target,status:events.at(-1)?.packet.status ?? "reserved",
-        })),outbox:ledger.pending().length,
+        requests: unfinished.map(({ issue, command, events }) => {
+          const r = ledger.receiptByRequest?.(command.id);
+          return {
+            id: command.id,
+            issueNumber: issue.number,
+            target: command.target,
+            status: events.at(-1)?.packet.status ?? "reserved",
+            lastProvenStep: r?.lastProvenStep ?? null,
+            outcome: r?.outcome ?? null,
+            reason: r?.reason ?? null,
+            brokerId: r?.brokerId ?? null,
+            messageId: r?.messageId ?? null,
+          };
+        }),
+        intake: allReceipts.filter(r => !r.requestId || !ids.has(r.requestId)),
+        ...summarizeQueue(ledger),
       }));
       return;
     }
@@ -109,11 +129,21 @@ export async function main([mode, root, ...args]) {
       console.log(JSON.stringify({queued:packet.id,seq:packet.seq}));
       return;
     }
+    if (mode === "reply-failed") {
+      const packet = failReply(ledger, args[0], await input(), args[1]);
+      console.log(JSON.stringify({failed:packet.id,seq:packet.seq,code:args[1]}));
+      return;
+    }
     const replyCommand = [process.execPath,fileURLToPath(import.meta.url),"reply",root].map(quote).join(" ");
-    direct = settings ? createDirect({api,ledger,deck,config,settings,warn:report}) : null;
+    const reviewDot = settings?.dot ? async ({decision,decisionIssue})=>{
+      const {review,operatorPorts}=await import("./pilot-orc.mjs");
+      return review({id:decision.requestId,decision,decisionIssue,api,ledger,deck,config,settings,
+        ...operatorPorts(root,config,settings)});
+    } : undefined;
+    direct = settings ? createDirect({api,ledger,deck,config,settings,warn:report,reviewDot}) : null;
     // Keep outstanding requests from earlier releases reachable.
     if (settings) answers = await listenForAnswers(root,{settings,ledger});
-    const relay = createRelay({ api, ledger, deck, config, direct, replyCommand, warn:report });
+    const relay = createRelay({ api: activeQueue(api), ledger, deck, config, direct, replyCommand, warn:report });
     relay.recover();
     let failures = 0, first = true;
     for (;;) {

@@ -3,6 +3,7 @@
 pub(super) mod admission;
 mod continuity;
 mod deadlines;
+mod foreground;
 mod launch;
 mod legacy;
 mod lifecycle;

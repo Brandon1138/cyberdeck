@@ -104,6 +104,7 @@ describe("Cyberdeck MCP server", () => {
       "claude",
       "cursor",
       "antigravity",
+      "grok",
     ]);
     expect(workerStart?.inputSchema.properties).toHaveProperty("effort");
     expect(workerStart?.inputSchema.properties?.approvalMode?.enum).toEqual(["prompt", "auto"]);
@@ -319,7 +320,7 @@ describe("Cyberdeck MCP server", () => {
     }))?.result as { tools: Array<{ name: string; description: string; inputSchema: JsonSchema }> };
     const create = listed.tools.find(({ name }) => name === "cyberdeck_orchestrator_create");
     // Only providers the orchestrator catalog can host the MCP server in; never Antigravity.
-    expect(create?.inputSchema.properties?.provider?.enum).toEqual(["codex", "claude", "cursor", "antigravity"]);
+    expect(create?.inputSchema.properties?.provider?.enum).toEqual(["codex", "claude", "cursor", "antigravity", "grok"]);
     expect(create?.inputSchema.required).toEqual(["provider", "model", "cwd", "reason"]);
     expect(create?.inputSchema.properties?.approval).toEqual({
       type: "object",
@@ -489,6 +490,20 @@ describe("Cyberdeck MCP server", () => {
       limit: 10,
       cursor: 20,
     });
+  });
+
+  it("routes missing post-restart reporting credentials to the authorized controller", async () => {
+    const request = vi.fn(async () => {
+      throw Object.assign(new Error("No current reporting credential"), { code: "OWNERSHIP_LOST" });
+    });
+    const result = await handleMcpRequest(context({ request: request as never }), {
+      jsonrpc: "2.0", id: "after-restart", method: "tools/call",
+      params: { name: "cyberdeck_report_progress", arguments: { summary: "Synthetic checkpoint" } },
+    });
+    expect(payload(result)).toMatchObject({
+      error: { code: "OWNERSHIP_LOST", remedy: expect.stringMatching(/authorized controller.*preview.*cyberdeck_lease/u) },
+    });
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("reports a control-plane failure as its own class, not as a worker outcome", async () => {
@@ -723,6 +738,24 @@ describe("Cyberdeck MCP server", () => {
       actor: { status: "bound", familyKey: "fleet" },
       conversation: { matchesActorSession: true },
     });
+  });
+
+  it.each(["controlled","detached"])("reports a frozen %s resident without publishing the recovery archive", async attachmentState => {
+    const request = vi.fn(async (method: string) => method === "agent.actor.describe" ?
+      { actorSessionId: ACTOR, status: "bound", bound: true, familyKey: "resident:strigoi", familyHolderSessionId: ACTOR,
+        capabilities: ["worker.start"], remedy: "No action required" } :
+      { state: { revision: 369, desired: "enabled", incarnation: 28, activeGeneration: 1,
+        activeBinding: { sessionId: ACTOR, resident: { incarnation: 28 } }, continuityReceipts: [{ account: "private proof" }],
+        transition: { phase: "adopting", reason: "runtime-recovery", packet: { artifactId: "packet", coverageId: "exact", sha256: "hash" } } },
+        runtime: { id: ACTOR, generation: 1, attachmentState, providerInstructions: "private instructions" },
+        ownership: "owned", readiness: "held", adoption: "acknowledged" });
+    const result = payload(await handleMcpRequest(context({ request: request as never }), {
+      jsonrpc:"2.0", id:"held", method:"tools/call", params:{name:"cyberdeck_diagnose", arguments:{}},
+    }));
+    expect(result).toMatchObject({ status: "resident-held", resident: { phase:"adopting", reason:attachmentState === "controlled" ? "human-controller" : "foreground-receipt-required",
+      adoption: "acknowledged", packet: { coverageId:"exact" } } });
+    expect(result).toMatchObject({ remedy: expect.stringContaining("new mutation ID") });
+    expect(JSON.stringify(result)).not.toMatch(/private|No action required/);
   });
 
   it("diagnoses an orphaned scope and names the session that now holds it", async () => {

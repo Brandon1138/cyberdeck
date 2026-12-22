@@ -6,6 +6,7 @@ import type { StrigoiAdmissionPort, StrigoiRepository, StrigoiPacketPort, Strigo
 import type { OrchestratorBindingLookup } from "./persistence-ports.js";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export interface StrigoiContinuityOptions {
+  turns?: Pick<import("./strigoi-ports.js").StrigoiSuccessionTurns, "foregroundActivity">;
   repository: StrigoiRepository; admission: StrigoiAdmissionPort;
   bindings: Pick<OrchestratorBindingLookup, "withAuthority">; packets: StrigoiPacketPort; sources: StrigoiSourcePort;
 }
@@ -58,6 +59,8 @@ export class StrigoiContinuity {
         return this.coveragePacket(state, adoption);
       });
       if (!initial) return;
+      const foreground = await this.options.turns?.foregroundActivity?.(adoption.identity).catch(() => undefined);
+      const acknowledgedAt = new Date().toISOString();
       // Immutable artifact hashing and inventory traversal own no binding authority.
       const captured = new Set<string>(); let cursor: string | undefined;
       do { const page = await this.options.packets.read(initial, cursor); page.sources.forEach((s) => captured.add(s.coverageSourceId!)); cursor = page.nextCursor; } while (cursor);
@@ -68,7 +71,18 @@ export class StrigoiContinuity {
         const packet = this.coveragePacket(state, adoption);
         if (adoption.recovery?.baseMutationId !== undefined) recoveryCheckpoint(state, adoption.recovery.baseMutationId);
         if (JSON.stringify(packet) !== JSON.stringify(initial)) throw new Error("STRIGOI_UNKNOWN_COVERAGE");
-        await this.save(state, mutationId, { continuityReceipts: [...state.continuityReceipts ?? [], { mutationId, requestHash, packet, adoption }] });
+        const t = state.transition;
+        const bound = foreground?.kind === "task_started" && Date.parse(foreground.occurredAt) <= Date.parse(acknowledgedAt)
+          && t?.phase === "adopting" && t.reason === "runtime-recovery" && !t.adoptionTurn && state.desired === "enabled"
+          && t.successor?.sessionId === adoption.identity.sessionId && t.successor.generation === adoption.identity.generation
+          && t.successor.incarnation === adoption.identity.incarnation && t.packet?.artifactId === packet.artifactId
+          && t.packet.sha256 === packet.sha256 && t.packet.coverageId === packet.coverageId;
+        await this.save(state, mutationId, {
+          ...(bound ? { transition: { ...t, foregroundAdoption: {
+            receiptId: mutationId, nativeSessionId: foreground.nativeSessionId, providerTurnId: foreground.providerTurnId,
+            startedAt: foreground.occurredAt, acknowledgedAt,
+          } } } : {}),
+          continuityReceipts: [...state.continuityReceipts ?? [], { mutationId, requestHash, packet, adoption }] });
       });
     });
   }

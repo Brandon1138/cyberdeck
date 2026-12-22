@@ -143,6 +143,9 @@ fn draft_footer(s: &str) -> bool {
         })
 }
 pub fn frame_input_ready(provider: &str, frame: &str) -> bool {
+    if provider == "grok" {
+        return frame.trim_end().lines().next_back().map(str::trim) == Some("Grok>");
+    }
     if !matches!(provider, "codex" | "claude" | "cursor" | "antigravity") {
         return false;
     }
@@ -237,6 +240,15 @@ pub fn frame_composer_state(provider: &str, frame: &str, modal_open: bool) -> Co
             ..empty.clone()
         }
     };
+    if provider == "grok" {
+        if !modal_open
+            && let Some(line) = frame.trim_end().lines().next_back()
+            && let Some(content) = line.trim().strip_prefix("Grok> ")
+        {
+            return read(content);
+        }
+        return empty;
+    }
     if !modal_open && let Some(s) = bare(provider, &lines) {
         return read(s);
     }

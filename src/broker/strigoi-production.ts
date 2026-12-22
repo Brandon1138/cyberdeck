@@ -42,7 +42,8 @@ export async function composeProductionStrigoi(o: {
 }) {
   const { orchestratorStore: bindings, packets, sources } = o.evidence, repository = bindings.strigoi;
   const shared = { repository, bindings, admission: o.admission, packets, sources };
-  const continuity = new StrigoiContinuity(shared);
+  const turns = new StrigoiTurns(o.registry, o.transcripts, o.evidence.turnPrompt, o.evidence.turnEvents, o.evidence.resolveRecoverySourceMap);
+  const continuity = new StrigoiContinuity({ ...shared, turns });
   const workers = new StrigoiWorkerRecovery({ ...shared, workers: o.workerControl, attention: o.attention });
   const demand = new StrigoiDemand({ repository, transcripts: o.transcripts,
     subjects: () => o.coordination.listSubjects(), waits: () => o.evidence.attentionStore.list(),
@@ -64,7 +65,6 @@ export async function composeProductionStrigoi(o: {
       }
       return o.coordination.withInstructionAuthority(target, controller, credential.leaseToken, credential.leaseVersion, apply);
     } });
-  const turns = new StrigoiTurns(o.registry, o.transcripts, o.evidence.turnPrompt, o.evidence.turnEvents, o.evidence.resolveRecoverySourceMap);
   const runtime = await composeStrigoiRuntime({ ...shared, registry: o.registry, manager: o.manager, continuity,
     verifyContinuity: o.evidence.verify, beforeDelete: o.evidence.beforeDelete, withDeletion: o.evidence.withDeletion,
     ...(o.onError ? { onError: o.onError } : {}),

@@ -117,7 +117,7 @@ impl ControlMethods {
         if let Some(feed) = registry.feed.clone() {
             crate::methods::leases::workers::bind_execution(&feed, &runtime);
         }
-        for provider in ["claude", "codex", "cursor", "antigravity"] {
+        for provider in ["claude", "codex", "cursor", "antigravity", "grok"] {
             let host = core
                 .registry()
                 .adapter(provider)

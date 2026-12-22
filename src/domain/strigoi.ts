@@ -84,6 +84,11 @@ export const StrigoiTransitionSchema = z.object({
   packetBytes: z.number().int().nonnegative().optional(), recovery: z.boolean().optional(),
   lastMutationId: z.string().optional(),
   adoptionDeferred: z.boolean().optional(),
+  /** Observed by the broker while this successor acknowledged its packet in an interactive turn. */
+  foregroundAdoption: z.object({
+    receiptId: z.string().min(1), nativeSessionId: z.string().min(1), providerTurnId: z.string().min(1),
+    startedAt: z.iso.datetime(), acknowledgedAt: z.iso.datetime(), completedAt: z.iso.datetime().optional(),
+  }).strict().optional(),
   supersededBy: z.string().optional(),
   /** Consecutive replacements before a usable recovery boundary; survives broker restart. */
   recoveryAttempts: z.number().int().nonnegative().optional(),

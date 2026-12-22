@@ -16,8 +16,11 @@ import { OrchestratorControllerDirectory } from "../../src/orchestration/orchest
 import { WorkerControlService } from "../../src/orchestration/worker-control-service.js";
 import { orchestratorController } from "../../src/domain/orchestrator.js";
 import { STRIGOI_LIMITS } from "../../src/domain/strigoi.js";
+import { operatorTurn, pilotQueue } from "./strigoi-pilot-fixture.js";
+import { StrigoiControl } from "../../src/orchestration/strigoi-control.js";
 
-it.each(["routine", "workflow", "workflow-participant", "passive", "transfer"] as const)("runs the actual production composition with native turns and real worker/delivery participants (%s)", async mode => {
+it.each(["routine", "workflow", "workflow-participant", "passive", "501", "501-prompt", "501-controlled",
+  "501-foreground", "501-aborted", "transfer"] as const)("runs the actual production composition with native turns and real worker/delivery participants (%s)", async mode => {
   const f = await successionFixture(true); f.runtime.dispose();
   const coordination = new ObservedWorkerCoordinationService({ store: new WorkerCoordinationStore(f.root) }); await coordination.initialize();
   const credentials = new BrokerWorkerLeaseCredentialCustodian();
@@ -33,6 +36,7 @@ it.each(["routine", "workflow", "workflow-participant", "passive", "transfer"] a
   const owner = f.original.activeBinding!, controller = orchestratorController(owner);
   let workerId: string | undefined, gapInput: string | undefined;
   const responses = new Set<string>(), messages: string[] = [];
+  let recipient: ((message: string) => void) | undefined;
   const respond = async (sessionId: string, text: string, turnNumber: number) => {
     const turns = f.nativeResults.get(sessionId) ?? [];
     turns.push({ providerTurnId: randomUUID(), providerOccurredAt: new Date().toISOString(), text, transport: "provider-native" });
@@ -49,7 +53,7 @@ it.each(["routine", "workflow", "workflow-participant", "passive", "transfer"] a
   });
   const runtime = await composeProductionStrigoi({ evidence: f.evidence, registry: f.registry, transcripts: f.transcripts,
     manager, admission, instructions, workflows, workerControl: workers, attention, coordination, credentials, activity: f.activity });
-  vi.spyOn(runtime.lifecycle, "wakeSuccession").mockImplementation(() => {});
+  const wake = vi.spyOn(runtime.lifecycle, "wakeSuccession").mockImplementation(() => {});
   let transferOnSubmit = false;
   const submit = f.registry.submitInstruction.bind(f.registry);
   vi.spyOn(f.registry, "submitInstruction").mockImplementation(async (...args) => {
@@ -63,6 +67,7 @@ it.each(["routine", "workflow", "workflow-participant", "passive", "transfer"] a
     const result = await submit(...args);
     if (result.state !== "rendered" || responses.has(args[4]!)) return result;
     responses.add(args[4]!); messages.push(args[1]);
+    if (args[1].startsWith("[501 relay ")) recipient?.(args[1]);
     if (args[3]?.successionKind) {
       const path = args[1].match(/page at ("[^"\n]+")\./);
       const sources: { coverageSourceId: string; sourceIndex?: number }[] = [];
@@ -105,7 +110,7 @@ it.each(["routine", "workflow", "workflow-participant", "passive", "transfer"] a
   try {
     await liveness.start(); await attention.start(); instructions.start(); await runtime.lifecycle.reconcile();
     expect(runtime.integration).toBe("composed");
-    if (mode === "passive") {
+    if (mode === "passive" || mode.startsWith("501")) {
       f.emitExit(); await liveness.flush(); await runtime.lifecycle.reconcile();
       let state = await f.bindings.strigoi.read();
       for (let i = 0; i < 4; i++) await runtime.succession!.advance(state.transition!.id);
@@ -114,6 +119,60 @@ it.each(["routine", "workflow", "workflow-participant", "passive", "transfer"] a
       expect(state.hold).toBeUndefined(); expect(messages).toEqual([]);
       expect(await runtime.demand.evidence(state.transition!.successor!)).toEqual([]);
       expect(await runtime.delivery.needsAdoption(state.transition!.successor!, state.transition!.packet!)).toBe(false);
+      if (mode.startsWith("501")) {
+        const control = new StrigoiControl({ repository: f.bindings.strigoi, registry: f.registry, admission,
+          lifecycle: runtime.lifecycle, continuity: runtime.continuity!, succession: runtime.succession!,
+          delivery: runtime.delivery, validateSelection: selection => manager.validateResidentSelection(selection) });
+        const queue = await pilotQueue(f.root, () => control.inspect(), (text, id) => control.submit(text, id),
+          mode === "501-prompt" ? "prompt" : "relay");
+        recipient = queue.receive;
+        const residentId = state.transition!.successor!.sessionId;
+        const foreground = mode === "501-foreground" || mode === "501-aborted";
+        const controlled = mode === "501-controlled" || foreground;
+        if (controlled) await f.registry.attach(residentId, "operator", "control", () => {});
+        const finish = foreground ? operatorTurn(f, residentId) : undefined;
+        // The transfer is complete enough to receive input. From here on no
+        // manual succession steps or fake delivery participants are allowed.
+        wake.mockRestore();
+        if (foreground) {
+          const { successor, packet } = state.transition!;
+          await runtime.continuity!.acknowledge({ identity: successor!, packetHash: packet!.sha256,
+            coverageId: packet!.coverageId, handledSourceIds: [], account: "Reviewed the fixture packet" }, "chat-receipt");
+          expect((await f.bindings.strigoi.read()).transition?.foregroundAdoption?.receiptId).toBe("chat-receipt");
+        }
+        await queue.tick();
+        expect(queue.sent, JSON.stringify(queue.posts)).toHaveLength(1);
+        expect(queue.posts.some(p => p.status === "reply")).toBe(false);
+        if (controlled) {
+          await new Promise(resolve => setTimeout(resolve, 600));
+          expect(messages).toEqual([]);
+          expect((await f.bindings.strigoi.read()).transition?.phase).toBe("adopting");
+          await f.registry.detach(residentId, "operator");
+        }
+        if (finish) {
+          await new Promise(resolve => setTimeout(resolve, 750));
+          expect(messages).toEqual([]);
+          expect((await f.bindings.strigoi.read()).transition?.adoptionTurn).toBeUndefined();
+          finish(mode === "501-aborted");
+        }
+        await vi.waitFor(async () => {
+          expect((await f.bindings.strigoi.read()).transition?.phase).toBe("complete");
+          expect(messages.filter(m => m === queue.sent[0])).toHaveLength(1);
+          const received = (await instructions.list()).find(r => r.messageId === queue.id)!;
+          expect(received.status).toBe("rendered");
+        }, { timeout: 12000 });
+        await queue.tick();
+        await queue.tick();
+        expect(queue.posts.filter(p => p.status === "reply").map(p => p.text)).toEqual([queue.expected]);
+        if (finish) {
+          const t = (await f.bindings.strigoi.read()).transition!;
+          expect(t.foregroundAdoption?.receiptId).toBe(mode === "501-aborted" ? undefined : "chat-receipt");
+          expect(messages).toHaveLength(mode === "501-aborted" ? 2 : 1);
+        }
+        expect(queue.sent).toHaveLength(1);
+        expect(f.spawn).toHaveBeenCalledTimes(2);
+        return;
+      }
       const id = randomUUID(); await runtime.delivery.submit("Durable work after passive recovery", id);
       expect(await runtime.delivery.needsAdoption(state.transition!.successor!, state.transition!.packet!)).toBe(true);
       for (let i = 0; i < 5; i++) await runtime.succession!.advance(state.transition!.id);

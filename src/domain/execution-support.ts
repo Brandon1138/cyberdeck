@@ -25,7 +25,7 @@ export interface ProviderExecutionSupport {
 }
 const CONTAINER_REFUSED = ["scout profile", "image attachments", "worker-provisioned worktrees", "extra writable roots", "job dispatch", "app-server dispatch", "network profile none"] as const;
 const AUTH_GATE = "an authorized provider canary (scripts/provider-canary.ts) proving login, one native turn, one native tool, MCP report-back and generation-2 resume";
-export const PROVIDER_EXECUTION_SUPPORT: Readonly<Record<"claude" | "codex" | "cursor" | "antigravity", ProviderExecutionSupport>> = {
+export const PROVIDER_EXECUTION_SUPPORT: Readonly<Record<"claude" | "codex" | "cursor" | "antigravity" | "grok", ProviderExecutionSupport>> = {
   claude: {
     host: { status: "supported", reason: "unchanged host launch, resume and permission flags; regression tests" },
     container: { status: "unproved", reason: "subscription canary proves a native turn/tool and attribution; full report-back/resume acceptance remains unproved",
@@ -47,8 +47,13 @@ export const PROVIDER_EXECUTION_SUPPORT: Readonly<Record<"claude" | "codex" | "c
     container: { status: "unsupported", reason: "no Linux guest packaging, no native transcript to bind, and workspace trust is a host-side file; CONTAINER_PROVIDER_UNSUPPORTED",
       transports: [], authentication: [], resume: "unavailable", nativeCapture: "unavailable", refused: CONTAINER_REFUSED },
   },
+  grok: {
+    host: { status: "supported", reason: "Grok Build 2.0.9 completed a native read and two scoped progress reports across a generation 2 resume on 2026-12-22." },
+    container: { status: "unsupported", reason: "no Grok Build guest packaging or authentication contract. CONTAINER_PROVIDER_UNSUPPORTED",
+      transports: [], authentication: [], resume: "unavailable", nativeCapture: "unavailable", refused: CONTAINER_REFUSED },
+  },
   antigravity: {
-    host: { status: "supported", reason: "unchanged host launch; model column is a launch value, turns come from terminal replay" },
+    host: { status: "supported", reason: "Antigravity 1.6.1 completed interactive start and steering on 2026-12-22. The model column shows the launch value until native evidence is available." },
     container: { status: "unsupported", reason: "no Linux guest packaging and no native transcript to bind; CONTAINER_PROVIDER_UNSUPPORTED",
       transports: [], authentication: [], resume: "unavailable", nativeCapture: "unavailable", refused: CONTAINER_REFUSED },
   },
@@ -59,6 +64,7 @@ export function providerExecutionSupport(provider: string): ProviderExecutionSup
 /** Everyday work that still needs the host after the container gates: the operator accepts each one explicitly. */
 export const HOST_EXCEPTIONS: readonly { workload: string; reason: string; profile: string }[] = [
   { workload: "Cursor workers", reason: "unsupported container cell", profile: "host-compatible" },
+  { workload: "Grok Build workers", reason: "unsupported container cell", profile: "host-compatible" },
   { workload: "Antigravity workers", reason: "unsupported container cell", profile: "host-compatible" },
   { workload: "Scout (read-only Cursor print transport)", reason: "refused under the container profile", profile: "host-compatible" },
   { workload: "native macOS/iOS builds and simulators", reason: "Linux guest cannot run xcodebuild or devicectl", profile: "host-compatible" },

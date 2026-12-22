@@ -778,6 +778,12 @@ describe("extended interactive provider adapters", () => {
       "--mode",
       "auto",
       "--sandbox",
+      "--no-server",
+      "--settings",
+      JSON.stringify({
+        allowNonWorkspaceAccess: false, enableTerminalSandbox: true,
+        permissions: { allow: [], deny: ["write_file(*)", "command(*)"] },
+      }),
       "--model",
       "gemini-3.6-flash-low",
       "--effort",

@@ -1,4 +1,5 @@
 //! Live state is owned per process generation. A handle is never reconstructed from a PID.
+mod guarded;
 mod io;
 mod observer;
 mod retire;

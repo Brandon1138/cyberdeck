@@ -36,6 +36,8 @@ pub struct InputScreen {
     column_reliable: bool,
     reliable: bool,
     updating: bool,
+    primary_cursor: Option<(usize, usize, usize, usize, bool)>,
+    restoring_blank: bool,
     cached: OnceLock<RenderedTerminalScreen>,
 }
 impl Default for InputScreen {
@@ -51,6 +53,8 @@ impl Default for InputScreen {
             column_reliable: true,
             reliable: true,
             updating: false,
+            primary_cursor: None,
+            restoring_blank: false,
             cached: OnceLock::new(),
         }
     }
@@ -66,7 +70,11 @@ impl InputScreen {
         self.snapshot().map_or("", |s| &s.text)
     }
     pub fn snapshot(&self) -> Option<&RenderedTerminalScreen> {
-        if !self.reliable || self.updating || self.rows.iter().any(|r| r.uncertain) {
+        if !self.reliable
+            || self.restoring_blank
+            || self.updating
+            || self.rows.iter().any(|r| r.uncertain)
+        {
             return None;
         }
         Some(self.cached.get_or_init(|| {
@@ -196,10 +204,46 @@ impl InputScreen {
         }
         if p.starts_with(['?', '>']) || !mid.is_empty() {
             match (p, cmd) {
+                ("?5", b'W') if mid.is_empty() => {} // DECST8C matches our eight-column stops.
+                (_, b'p')
+                    if mid == "$"
+                        && p.strip_prefix('?').is_some_and(|s| {
+                            !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+                        }) => {}
                 ("?2026", b'h' | b'l') => self.updating = cmd == b'h',
                 ("?47" | "?1047" | "?1049", b'h' | b'l') => {
+                    // The restored cursor lets ED0 at the origin establish
+                    // a fresh grid. The buffer switch itself never does.
+                    let saved = self.primary_cursor.take();
+                    let blank = !self.restoring_blank
+                        && self.rows.is_empty()
+                        && self.row == 0
+                        && self.col == 0;
+                    self.restoring_blank = false;
+                    if p == "?1049" && mid.is_empty() {
+                        if cmd == b'h'
+                            && saved.is_none()
+                            && self.reliable
+                            && self.column_reliable
+                            && !self.updating
+                        {
+                            self.primary_cursor =
+                                Some((self.row, self.col, self.top, self.bottom, blank));
+                        } else if cmd == b'l'
+                            && let Some(cursor) = saved
+                        {
+                            (
+                                self.row,
+                                self.col,
+                                self.top,
+                                self.bottom,
+                                self.restoring_blank,
+                            ) = cursor;
+                            self.column_reliable = true;
+                        }
+                    }
                     self.rows.clear();
-                    self.reliable = false
+                    self.reliable = self.restoring_blank
                 }
                 ("?6", b'h') => self.reliable = false,
                 (_, b'h' | b'm' | b'n' | b'l' | b'c' | b'u') => {}
@@ -236,6 +280,7 @@ impl InputScreen {
                 3 => {}
                 0 | 2 if mode == 2 || (self.row == 0 && self.col == 0) => {
                     self.rows.clear();
+                    self.restoring_blank = false;
                     self.reliable = true;
                     self.cleared_at = at;
                 }
@@ -245,7 +290,38 @@ impl InputScreen {
                 }
                 _ => self.reliable = false,
             },
-            b'K' => self.erase_line(mode),
+            b'K' => {
+                // EL at the restored origin suffices only when the primary
+                // buffer was known empty and no intervening edit is unknown.
+                if self.restoring_blank
+                    && self.reliable
+                    && self.column_reliable
+                    && self.rows.is_empty()
+                    && self.row == 0
+                    && self.col == 0
+                    && matches!(p, "" | "0" | "2")
+                {
+                    self.restoring_blank = false;
+                    self.cleared_at = at;
+                }
+                self.erase_line(mode)
+            }
+            b'Z' if self.column_reliable && p.bytes().all(|b| b.is_ascii_digit()) => {
+                self.col = self.col.div_ceil(8).saturating_sub(count) * 8;
+            }
+            b'P' | b'X' if self.column_reliable && p.bytes().all(|b| b.is_ascii_digit()) => {
+                if let Some(row) = self.rows.get_mut(self.row) {
+                    let start = self.col.min(row.cells.len());
+                    let end = start.saturating_add(count).min(row.cells.len());
+                    if cmd == b'P' {
+                        row.cells.drain(start..end);
+                        row.positions.drain(start..end);
+                    } else {
+                        row.cells[start..end].fill(32);
+                        row.positions[start..end].fill(-1);
+                    }
+                }
+            }
             b'r' => {
                 self.top = count - 1;
                 self.bottom = values.next().filter(|v| *v != 0).unwrap_or(200) - 1;

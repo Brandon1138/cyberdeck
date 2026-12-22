@@ -193,7 +193,9 @@ export class StrigoiLifecycle {
       && id !== undefined && this.owned(id) && !this.options.registry.workerTruth(id).modalOpen;
     const adopted = state.continuityReceipts?.some((r) => r.adoption !== undefined && r.adoption.identity.sessionId === id
       && r.adoption.identity.generation === state.activeGeneration && r.packet.sha256 === state.transition?.packet?.sha256) === true;
-    const transitioning = state.transition && !state.transition.adoptionDeferred && !["complete", "aborted"].includes(state.transition.phase);
+    // Review can be acknowledged before the deferred succession permits mutations.
+    const transitioning = state.transition && !["complete", "aborted"].includes(state.transition.phase)
+      && (!state.transition.adoptionDeferred || adopted);
     return { state, ...(runtime ? { runtime } : {}), ownership: id ? this.owned(id) ? "owned" : "unknown" : "none",
       readiness: state.hold || transitioning || state.desired !== "enabled" || !state.activeBinding || !ready ? state.selection ? "held" : "unconfigured" : adopted ? "ready" : "passive",
       adoption: adopted ? "acknowledged" : state.latestPacket || state.incarnation > 1 ? "pending" : "not-required", usage: "unknown" };

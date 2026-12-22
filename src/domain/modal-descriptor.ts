@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { antigravityReview } from "./antigravity-review.js";
 import { CURSOR_BUILD_PROMPT } from "./cursor-composer.js";
 import { z } from "zod";
 import { plainTerminalLines, plainTerminalText } from "./terminal-replay.js";
@@ -151,7 +152,10 @@ const ANSWER_KEYS: Readonly<Record<string, Readonly<Record<string, string>>>> = 
   "codex:hook-review": { "continue-without-hooks": "3" },
   "codex:mcp-approval": { approve: "\r", deny: "\u001b" },
   "codex:permission-approval": { approve: "\r", deny: "\u001b" },
+  "grok:permission-approval": { approve: "1\r", deny: "2\r" },
+  "grok:mcp-approval": { approve: "1\r", deny: "2\r" },
   "antigravity:workspace-trust": { trust: "1", dismiss: "\u001b" },
+  "antigravity:permission-approval": { approve: "\r", deny: "\u001b[B\r" },
 };
 
 /**
@@ -264,6 +268,13 @@ const RULES: Readonly<Record<string, readonly ModalRecognitionRule[]>> = {
       ],
     },
   ],
+  grok: [
+    {
+      kind: "permission-approval",
+      pattern: /^Grok Build approval [0-9a-f-]{36}\s*\n[^\n]{1,660}\n1\. Allow once +2\. Deny\s*\nGrok Build permission\s*$/guim,
+      answers: [{ id: "approve", label: "Allow once" }, { id: "deny", label: "Deny" }],
+    },
+  ],
   antigravity: [
     {
       kind: "workspace-trust",
@@ -314,6 +325,12 @@ export function describeBlockedModal(
   context: ModalDescriptionContext = {},
 ): WorkerModalDescriptor {
   const plain = plainTerminalText(tail);
+  const review = provider === "antigravity" ? antigravityReview(plain) : undefined;
+  if (review) {
+    const kind = "permission-approval";
+    const evidence = normalizeEvidence(review.evidence);
+    return { provider, kind, evidence, fingerprint: fingerprintOf(provider, kind, evidence), answers: review.answers };
+  }
   const rules = [...(RULES[provider] ?? []), LOGIN_RULE];
   let winner: { rule: ModalRecognitionRule; index: number; rank: number } | undefined;
   for (const rule of rules) {

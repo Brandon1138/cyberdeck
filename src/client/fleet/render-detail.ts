@@ -1,4 +1,5 @@
 import { strigoiStatus } from "./strigoi.js";
+import { activityDetail, activityLabel } from "./activity.js";
 import { displayWidth, graphemes, graphemeWidth } from "../display-width.js";
 import { workerOwner } from "../owner-sigil.js";
 import { threadFocusInert } from "./list-rows.js";
@@ -52,7 +53,7 @@ export function renderSelectedDetail(snapshot: FleetSnapshot, state: FleetState,
   const path = `cwd ${elideLeading(shortPath(record.cwd, options.home), Math.max(1, options.width - 4))}`;
   const preview = assistantPreview(thread) ?? (isUnreadThread(state, record.id) ? state.replyWatermarks?.[record.id]?.latest : null) ?? "No response yet";
   const status = threadStatus(thread);
-  const truth = thread.workerTruth?.detail ?? (status === "Unavailable"
+  const truth = activityDetail(thread.workerTruth) ?? (status === "Unavailable"
     ? "Current provider activity is unavailable on this broker" : record.termination?.reason);
   const metadata = [
     ...(thread.strigoi ? wrapDetailText(thread.strigoi.canonical ? strigoiStatus(thread.strigoi) : "Archived Strigoi incarnation · retained continuity evidence", options.width) : []),
@@ -78,8 +79,8 @@ export function renderSelectedDetail(snapshot: FleetSnapshot, state: FleetState,
     ...metadata,
   ];
   const visible = detail.slice(0, budget - 2);
-  if (status === "Unavailable" && truth !== undefined && detail.length > budget - 2 && visible.length > 0) {
-    visible[visible.length - 1] = paint(fit(`Unavailable: ${truth}`, options.width), "muted", options.color);
+  if ((status === "Unavailable" || activityLabel(thread.workerTruth)) && truth !== undefined && detail.length > budget - 2 && visible.length > 0) {
+    visible[visible.length - 1] = paint(fit(`${status}: ${truth}`, options.width), "muted", options.color);
   }
   return [paint("─".repeat(options.width), "dim", options.color), ...visible, paint(fit(preview, options.width), "muted", options.color)];
 }

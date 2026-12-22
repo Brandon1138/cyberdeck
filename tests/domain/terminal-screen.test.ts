@@ -27,7 +27,7 @@ describe("scroll regions", () => {
     expect(screen.snapshot()).toBeUndefined();
     screen.append("\u001b[1;1H\u001b[2KAnswer");
     expect(screen.snapshot()?.text).toContain("Answer");
-    screen.append("\u001b[1P\u001b[1;1H\u001b[2K");
+    screen.append("\u001b[1@\u001b[1;1H\u001b[2K");
     expect(screen.snapshot()).toBeUndefined();
   });
 

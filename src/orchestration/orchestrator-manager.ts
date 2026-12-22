@@ -178,14 +178,15 @@ export class OrchestratorManager {
     if (this.readCapabilities === undefined) {
       return [
         ...fallbackWorkerCapabilities("Codex orchestrator discovery is unavailable", "codex"),
+        ...fallbackWorkerCapabilities("Grok Build orchestrator discovery is unavailable", "grok"),
         ...fallbackWorkerCapabilities("Cursor orchestrator discovery is unavailable", "cursor"),
         ...fallbackWorkerCapabilities("Antigravity orchestrator discovery is unavailable", "antigravity"),
       ];
     }
-    const [codex, cursor, antigravity] = await Promise.all([
-      this.readCapabilities("codex"), this.readCapabilities("cursor"), this.readCapabilities("antigravity"),
+    const [codex, cursor, antigravity, grok] = await Promise.all([
+      this.readCapabilities("codex"), this.readCapabilities("cursor"), this.readCapabilities("antigravity"), this.readCapabilities("grok"),
     ]);
-    return [...codex, ...cursor, ...antigravity];
+    return [...codex, ...cursor, ...antigravity, ...grok];
   }
 
   /**

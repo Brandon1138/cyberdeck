@@ -42,20 +42,24 @@ impl SessionCore {
     pub(super) fn observe(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let owner = weak.clone();
-        let _ = self.sessions.observe.set(Box::new(move |id, committed| {
-            let core = owner.upgrade()?;
-            let session = core.registry().session(id).ok()?;
-            let mut r = session.lock();
-            if r.handle.is_none()
-                || r.inputs.cancelled
-                || !r.record["exitCode"].is_null()
-                || r.record["generation"] != committed["generation"]
-                || r.record["pid"] != committed["pid"]
-            {
-                return None;
-            }
-            Some((r.record.clone(), core.truth(&mut r)))
-        }));
+        let _ = self
+            .sessions
+            .shared
+            .observe
+            .set(Box::new(move |id, committed| {
+                let core = owner.upgrade()?;
+                let session = core.registry().session(id).ok()?;
+                let mut r = session.lock();
+                if r.handle.is_none()
+                    || r.inputs.cancelled
+                    || !r.record["exitCode"].is_null()
+                    || r.record["generation"] != committed["generation"]
+                    || r.record["pid"] != committed["pid"]
+                {
+                    return None;
+                }
+                Some((r.record.clone(), core.truth(&mut r)))
+            }));
         let guard = self.registry().bus.subscribe(move |e| {
             let Some(core) = weak.upgrade() else { return };
             let truth = if let SessionUpdate::Session(id) = e {
@@ -238,9 +242,18 @@ impl SessionCore {
             "starting"=>("starting","Provider process launching".into()),
             _ if r.composer.modal_open||activity==NeedsInput=>("blocked-modal",if r.composer.occupied{"Blocked on a provider prompt with unsent text in the composer"}else{"Blocked on a provider prompt; no turn will run until it is answered"}.into()),
             _ if r.composer.occupied&&activity!=Working=>("blocked-composer","Unsent text is sitting in the provider composer; no turn is running".into()),
+            _ if completed>0 && r.awaiting_input_ready() && activity!=Working=>{
+                // A receipt ends a turn. It does not establish a safe input
+                // boundary, nor can a held follow-up restart the provider.
+                let held = r.delivery_held;
+                truth["inputReadiness"] = if held { "delivery-held" } else { "unconfirmed" }.into();
+                let reason = if held { "Message held until the input box is ready" } else { "Input readiness is unconfirmed" };
+                ("unknown", format!("{reason} after {completed} settled turn(s)"))
+            }
             _ if r.awaiting_input_ready()&&activity!=Working=>{
                 if let Some(n)=r.readiness.stalled_for_seconds(window){
                     stalled=Some(n);
+                    truth["stallKind"]="startup".into();
                     let frame=r.replay.frame_text().split_whitespace().collect::<Vec<_>>().join(" ");
                     let suffix=if frame.is_empty(){String::new()}else{format!("; {}",jsjson::utf16_slice(&frame,-240,None))};
                     ("stalled",format!("Provider startup needs attention after {n}s: no recognized input surface{suffix}"))
@@ -248,6 +261,9 @@ impl SessionCore {
             }
             _ if activity==Working&&r.gate.observed_working&&!r.native_turn_settled&&r.active()&&seconds>=window=>{
                 stalled=Some(seconds);
+                // Retain the progress watchdog for waiters. Quiet time is
+                // observational and is not evidence that the provider hung.
+                truth["stallKind"]="no-progress".into();
                 ("stalled",format!("No observed turn progress for {seconds}s; this does not prove a deadlock"))
             }
             _ if activity==Working=>("working","Provider turn in flight".into()),
@@ -276,12 +292,14 @@ impl SessionCore {
                 r.last_confirmed = Some(json!({"state":state,"at":now()}))
             } else if let Some(last) = &r.last_confirmed {
                 truth["lastConfirmed"] = last.clone();
-                truth["detail"] = format!(
-                    "Activity observation unavailable; last confirmed {} at {}",
-                    text(&last["state"]),
-                    text(&last["at"])
-                )
-                .into();
+                if truth.get("inputReadiness").is_none() {
+                    truth["detail"] = format!(
+                        "Activity observation unavailable; last confirmed {} at {}",
+                        text(&last["state"]),
+                        text(&last["at"])
+                    )
+                    .into();
+                }
             }
         }
         truth

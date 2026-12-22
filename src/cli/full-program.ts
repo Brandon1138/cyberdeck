@@ -100,7 +100,7 @@ export function createProgram(options: CreateProgramOptions = {}) {
   const program = new Command()
     .name("cyberdeck")
     .version(CYBERDECK_VERSION)
-    .description("Neutral broker for durable Claude and Codex terminal sessions")
+    .description("Durable terminal sessions for Codex, Claude, Cursor, Antigravity and Grok Build")
     .addHelpText(
       "after",
       "\nExplicit operator-selected Fable starts are allowed. Autonomous Fable workers require the durable worker.start.fable grant."

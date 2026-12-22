@@ -115,6 +115,149 @@ fn unchanged_durable_reads_share_one_replay_replacement_requires_another() {
 }
 
 #[test]
+fn append_during_evidence_read_retries_only_the_read_and_rebuilds_projection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StrigoiStore::new(tmp.path());
+    let path = tmp.path().join("threads/semantic-transcript.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    let calls = std::cell::Cell::new(0);
+    let boundary = store
+        .transcript(|_| {
+            let length = path.metadata().unwrap().len();
+            if calls.replace(calls.get() + 1) == 0 {
+                std::fs::write(&path, b"\n").unwrap();
+            }
+            Ok(length)
+        })
+        .unwrap();
+    assert_eq!(boundary, 1);
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn evidence_races_fail_closed_on_rotation_rewrite_or_unbounded_growth() {
+    use std::io::Write;
+    for (mode, expected_calls) in [("rotate", 1), ("rewrite", 1), ("grow", 3)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StrigoiStore::new(tmp.path());
+        let path = tmp.path().join("threads/semantic-transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"\n").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let error = store
+            .transcript(|_| {
+                calls.set(calls.get() + 1);
+                match mode {
+                    "rotate" => {
+                        std::fs::rename(&path, path.with_extension("old")).unwrap();
+                        std::fs::write(&path, b"\n\n").unwrap();
+                    }
+                    "rewrite" => std::fs::write(&path, b"x").unwrap(),
+                    _ => std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(b"\n")
+                        .unwrap(),
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Changed(_)));
+        assert_eq!(calls.get(), expected_calls);
+    }
+}
+
+#[test]
+fn catalog_growth_during_recovery_retries_only_the_disposable_read() {
+    use std::{cell::Cell, io::Write};
+    for across_both in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = StrigoiStore::new(root);
+        let catalog = root.join("sessions/catalog.jsonl");
+        let transcript = root.join("threads/semantic-transcript.jsonl");
+        for file in [&catalog, &transcript] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"\n").unwrap();
+        }
+        let count = Cell::new(0);
+        let stable = store
+            .transcript(|_| {
+                let lengths = [catalog.metadata()?.len(), transcript.metadata()?.len()];
+                if count.replace(count.get() + 1) == 0 {
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&catalog)?
+                        .write_all(b"\n")?;
+                    if across_both {
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(&transcript)?
+                            .write_all(b"\n")?;
+                    }
+                }
+                Ok(lengths)
+            })
+            .unwrap();
+        assert_eq!(stable, [2, if across_both { 2 } else { 1 }]);
+        assert_eq!(count.get(), 2);
+    }
+}
+
+#[test]
+fn catalog_races_never_retry_invalid_reads_rewrites_rotation_or_persistent_churn() {
+    use std::{cell::Cell, io::Write};
+    for mode in [
+        "invalid", "rotation", "rewrite", "truncate", "segment", "churn",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StrigoiStore::new(tmp.path());
+        let catalog = tmp.path().join("sessions/catalog.jsonl");
+        let segment = tmp.path().join("threads/semantic-transcript.1.jsonl");
+        for file in [&catalog, &segment] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"\n").unwrap();
+        }
+        let calls = Cell::new(0);
+        let result = store.transcript(|_| {
+            calls.set(calls.get() + 1);
+            let append = |file: &Path| {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(file)?
+                    .write_all(b"\n")
+            };
+            match mode {
+                "invalid" => {
+                    append(&catalog)?;
+                    return Err(StoreError::Invalid("bad catalog"));
+                }
+                "rotation" => {
+                    fs::rename(&catalog, catalog.with_extension("prior"))?;
+                    fs::write(&catalog, b"\n\n")?;
+                }
+                "rewrite" => fs::write(&catalog, b"x")?,
+                "truncate" => fs::write(&catalog, b"")?,
+                "segment" => {
+                    append(&catalog)?;
+                    append(&segment)?;
+                }
+                _ => append(&catalog)?,
+            }
+            Ok(())
+        });
+        if mode == "invalid" {
+            assert!(matches!(result, Err(StoreError::Invalid("bad catalog"))));
+        } else {
+            assert!(matches!(result, Err(StoreError::Changed(_))), "{mode}");
+        }
+        assert_eq!(calls.get(), if mode == "churn" { 3 } else { 1 }, "{mode}");
+    }
+}
+
+#[test]
 fn transcript_rotation_and_same_length_edits_replace_hydrated_metadata() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

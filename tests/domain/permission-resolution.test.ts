@@ -161,7 +161,10 @@ describe("the cross-provider resolution parity table", () => {
       provider: "antigravity",
       sandbox: "read-only",
       approvalMode: "prompt",
-      args: ["--mode", "auto", "--sandbox"],
+      args: ["--mode", "auto", "--sandbox", "--no-server", "--settings", JSON.stringify({
+        allowNonWorkspaceAccess: false, enableTerminalSandbox: true,
+        permissions: { allow: [], deny: ["write_file(*)", "command(*)"] },
+      })],
       achieved: { writes: "denied", prompts: "interactive" },
       shortfalls: [],
       postLaunch: [],
@@ -354,11 +357,16 @@ describe("MCP approval shortfalls", () => {
 });
 
 describe("providers that refuse rather than substitute", () => {
-  it("refuses workspace-write for Antigravity", () => {
-    const result = resolveProviderPermissionPlan("antigravity", { sandbox: "workspace-write" });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.code).toBe("PROVIDER_SANDBOX_UNSUPPORTED");
+  it("offers interactive Antigravity editing only for the selected workspace", () => {
+    const base = { sandbox: "workspace-write", approvalMode: "prompt" } as const;
+    const result = resolveProviderPermissionPlan("antigravity", base);
+    expect(result).toMatchObject({ ok: true, value: { achieved: { writes: "workspace", prompts: "interactive" } } });
+    for (const change of [{ antigravityHeadless: true }, { writableRoots: ["/other"] }]) {
+      expect(resolveProviderPermissionPlan("antigravity", { ...base, ...change }))
+        .toMatchObject({ ok: false, code: "PROVIDER_SANDBOX_UNSUPPORTED" });
+    }
+    expect(resolveProviderPermissionPlan("antigravity", { ...base, approvalMode: "auto" }))
+      .toMatchObject({ ok: false, code: "PROVIDER_APPROVAL_MODE_UNSUPPORTED" });
   });
 
   it("refuses automatic approval for Antigravity instead of quietly prompting", () => {

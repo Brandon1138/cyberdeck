@@ -63,6 +63,14 @@ impl Agents {
         Ok(self.turns(r)?.truth.clone())
     }
 
+    // Never cache a live observation in the immutable completion ledger.
+    pub(super) fn observe_session(&self, r: &Value) -> Option<(Value, Value)> {
+        if !r["exitCode"].is_null() {
+            return None;
+        }
+        self.shared.observe.get()?(text(&r["id"]), r)
+    }
+
     pub(super) fn would_deliver(&self, target: &Value, turn: u64) -> Result<bool> {
         Ok(target["scout"]["terminalState"] != "budget_exhausted"
             && self.turns(target)?.deliverable.contains(&turn))
@@ -127,8 +135,13 @@ impl Agents {
                 continue;
             }
             let full = p["view"] == "full";
+            let (live_record, truth) = match self.observe_session(r) {
+                Some((record, truth)) => (Some(record), Some(truth)),
+                None => (None, self.truth(r).ok()),
+            };
+            let r = live_record.as_ref().unwrap_or(r);
             let mut row = if full {
-                let mut out = r.as_ref().clone();
+                let mut out = r.clone();
                 if let Some(fields) = out.as_object_mut() {
                     fields.shift_remove("launchRecord");
                 }
@@ -142,7 +155,7 @@ impl Agents {
                     &["id", "name", "provider", "executionState", "attentionState"],
                 )
             };
-            if let Ok(t) = self.truth(r) {
+            if let Some(t) = truth {
                 row["truth"] = t
             }
             if !full {
@@ -158,6 +171,32 @@ impl Agents {
         }
         Ok(out)
     }
+}
+
+#[test]
+fn an_unobserved_active_generation_is_neither_finished_nor_working() {
+    let ledger = json!({"completedTurns":3, "canonicalTurns":3});
+    let mut row = json!({"executionState":"active", "attentionState":"working", "exitCode":null});
+    for (execution, attention, expected) in [
+        ("starting", "working", "starting"),
+        ("active", "working", "unknown"),
+        ("active", "stopping", "stopping"),
+    ] {
+        row["executionState"] = execution.into();
+        row["attentionState"] = attention.into();
+        let t = truth(&row, &ledger);
+        assert_eq!(t["state"], expected);
+        assert_eq!(t["terminal"], false);
+        assert_eq!(t["completedTurns"], 3);
+        assert_eq!(t["taskOutcome"], "unknown");
+    }
+    row["termination"] = json!({"kind":"session-limit","reason":"Quota exceeded"});
+    let limited = truth(&row, &ledger);
+    assert_eq!(limited["state"], "provider-limit");
+    assert_eq!(limited["terminal"], true);
+    let exited = truth(&json!({"executionState":"exited","exitCode":0}), &ledger);
+    assert_eq!(exited["state"], "exited");
+    assert_eq!(exited["terminal"], true);
 }
 
 // Recovered processes have no PTY, occupied composer or modal. Durable
@@ -198,6 +237,8 @@ fn truth(r: &Value, ledger: &Value) -> Value {
         ("failed", "Scout failed without a verified decision card")
     } else if term["kind"] == "provider-fault" {
         ("errored", text(&term["reason"]))
+    } else if crate::projection::shared::unobserved_process(r, &mut out) {
+        return out;
     } else if r["executionState"] == "cancelled" && r["attentionState"] == "interrupted" {
         (
             "interrupted",

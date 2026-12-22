@@ -40,8 +40,15 @@ describe("worker provider capabilities", () => {
       }),
       expect.objectContaining({
         provider: "antigravity",
-        models: ["gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high"],
+        models: ["gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high",
+          "gemini-4-neon-high", "claude-opus-5-5-high"],
         efforts: ["low", "medium", "high", "xhigh", "max"],
+        approvalModes: ["prompt"],
+      }),
+      expect.objectContaining({
+        provider: "grok",
+        models: [],
+        efforts: [],
         approvalModes: ["prompt"],
       }),
     ]);

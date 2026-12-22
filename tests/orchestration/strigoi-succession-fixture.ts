@@ -91,14 +91,14 @@ export async function successionFixture(native = false) {
     const admission = new StrigoiAdmission(bindings.strigoi, bindings, registry);
     const reopen = admission.reopen.bind(admission);
     vi.spyOn(admission, "reopen").mockImplementation(async (id) => { await reopen(id); trace.push("release"); });
-    const continuity = new StrigoiContinuity({ repository: bindings.strigoi, bindings, admission, packets: evidence.packets, sources: evidence.sources });
+    const continuity = new StrigoiContinuity({ repository: bindings.strigoi, bindings, admission, packets: evidence.packets, sources: evidence.sources, turns });
     const manager = new OrchestratorManager(registry, bindings, undefined, { list: async () => ({ codex: "automatic" }) }, async () => [], (binding, session) => bindingObserver?.(binding, session) ?? Promise.resolve());
     const composition = await composeStrigoiRuntime({ repository: bindings.strigoi, bindings, admission, registry, manager, continuity, alfredSkillPath, onError,
       beforeDelete: evidence.beforeDelete, withDeletion: evidence.withDeletion, verifyContinuity: evidence.verify,
       succession: { packets: evidence.packets, sources: evidence.sources, turns, workers, delivery, activity, now: () => now } });
     // Tests drive deterministic phase ticks, never the production timer.
     vi.spyOn(composition.lifecycle, "wakeSuccession").mockImplementation(() => {});
-    return { ...composition, admission, manager };
+    return { ...composition, admission, manager, continuity };
   };
   let runtime = await make();
   await runtime.lifecycle.configure({ provider: "codex", model: "gpt-5.6-sol", cwd: root }, "configure");

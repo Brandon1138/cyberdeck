@@ -20,6 +20,21 @@ pub(super) struct Readers {
 // Transcript metadata is hydrated once. Even a same-length edit, removal,
 // segment rotation or catalog generation change must replace that hydration.
 type Stamp = [Option<Version>; 5];
+
+// A session status update can append to the catalog as the terminal publishes
+// its final frame. Discard the projection and revalidate both files together.
+// Growth never certifies the old prefix. Fail closed on rotation, replacement,
+// truncation, same-size edits or changes to a retained segment.
+fn active_files_grew(before: &Stamp, after: &Stamp) -> bool {
+    before != after
+        && before[2..] == after[2..]
+        && before[..2].iter().zip(&after[..2]).all(|(old, new)| {
+            old == new
+                || matches!((old, new), (Some(a), Some(b))
+                    if a.dev == b.dev && a.ino == b.ino && a.size < b.size)
+        })
+}
+
 fn stamp(root: &Path) -> Result<Stamp> {
     let dir = root.join("threads");
     Ok([
@@ -71,24 +86,32 @@ impl StrigoiStore {
         self.readers.sessions.lock().load()
     }
 
+    /// Only side-effect-free reads of the projection belong in this callback.
     pub(super) fn transcript<T>(
         &self,
-        read: impl FnOnce(&mut ThreadTranscriptStore) -> Result<T>,
+        read: impl Fn(&mut ThreadTranscriptStore) -> Result<T>,
     ) -> Result<T> {
         let mut cached = self.readers.transcript.lock();
-        let before = stamp(&self.root)?;
-        let mut reader = cached
-            .take()
-            .filter(|(old, _)| *old == before)
-            .map(|(_, reader)| reader)
-            .unwrap_or_else(|| ThreadTranscriptStore::new(&self.root));
-        let result = read(&mut reader)?;
-        if stamp(&self.root)? != before {
-            return Err(StoreError::Changed(
-                "Transcript changed during evidence read",
-            ));
+        let mut before = stamp(&self.root)?;
+        for _ in 0..3 {
+            let mut reader = cached
+                .take()
+                .filter(|(old, _)| *old == before)
+                .map(|(_, reader)| reader)
+                .unwrap_or_else(|| ThreadTranscriptStore::new(&self.root));
+            let result = read(&mut reader)?;
+            let after = stamp(&self.root)?;
+            if before == after {
+                *cached = Some((before, reader));
+                return Ok(result);
+            }
+            if !active_files_grew(&before, &after) {
+                break;
+            }
+            before = after;
         }
-        *cached = Some((before, reader));
-        Ok(result)
+        Err(StoreError::Changed(
+            "Transcript changed during evidence read",
+        ))
     }
 }

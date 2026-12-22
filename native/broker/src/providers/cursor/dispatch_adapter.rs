@@ -223,6 +223,9 @@ impl<P: DispatchProvider> JobDispatchAdapter<P> {
             P::build(&body, &options.source, options.stream_partial_output)
         })
         .await?;
+        if spec.executable == "agent" {
+            super::require_cursor(&spec.env)?;
+        }
         let (sender, receiver) = watch::channel(None);
         {
             let mut state = self.state.lock();

@@ -8,6 +8,7 @@ import { orderedThreads } from "./list-rows.js";
 import { reconcileReplyWatermarks } from "./visit-state.js";
 import { reconcileLifecycleWatermarks } from "./lifecycle-state.js";
 import { isLiveThread } from "./runtime-presence.js";
+import { activityLabel } from "./activity.js";
 import { FleetSnapshot, FleetState, FleetThread, FleetTransport, StartFleetAction, ThreadStatus } from "./state.js";
 
 // Optional display data crosses a versioned RPC boundary. A missing or malformed reply
@@ -80,6 +81,8 @@ export function threadStatus(thread: FleetThread): ThreadStatus {
     // or process exit. Current fault/stop/uncertainty still wins over an old successful report.
     if ((thread.workerTruth.state === "idle" || thread.workerTruth.state === "exited")
       && thread.workerTruth.taskOutcome === "succeeded") return "Done";
+    const activity = activityLabel(thread.workerTruth);
+    if (activity) return activity;
     if (thread.record.provider === "cursor" && thread.workerTruth.state === "unknown") return "Unconfirmed";
     return TRUTH_STATUS[thread.workerTruth.state] ?? "Unavailable";
   }

@@ -149,6 +149,15 @@ macro_rules! interactive_plans {
         }
     };
 }
+impl ProviderSessionAdapter for ext::grok::GrokProviderAdapter {
+    interactive_plans!("grok");
+    fn prepare_launch<'a>(&'a self, s: &'a Value, _: &'a LaunchPlan) -> Task<'a> {
+        Box::pin(async move { Ok(self.prepare_launch(s).await?) })
+    }
+    fn cleanup_launch<'a>(&'a self, s: &'a Value) -> Task<'a> {
+        Box::pin(async move { Ok(self.cleanup_launch(s).await?) })
+    }
+}
 impl ProviderSessionAdapter for AntigravityProviderAdapter {
     interactive_plans!("antigravity");
     fn prepare_launch<'a>(&'a self, s: &'a Value, _: &'a LaunchPlan) -> Task<'a> {
@@ -354,6 +363,12 @@ pub fn register_providers(
         state_directory: state_directory.clone(),
         mcp: Some(cursor_mcp.clone()),
         ..Default::default()
+    }));
+    registry.register_adapter(Arc::new(ext::grok::GrokProviderAdapter {
+        source: source.clone(),
+        mcp: cursor_mcp.clone(),
+        state_directory: root.into(),
+        directory: None,
     }));
     registry.register_adapter(Arc::new(AntigravityProviderAdapter {
         source,

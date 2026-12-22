@@ -9,6 +9,10 @@ export function nativeTurnIdentity(record: SessionRecord): Omit<CaptureWorkerTur
     initialInstructionId: record.initialInstructionId, codexMarkerRequired: record.codexActorMarker === true };
 }
 
+export async function readNativeMessages(transcripts: WorkerTurnTranscriptPort | undefined, record: SessionRecord, turnNumber: number) {
+  return transcripts?.readTranscriptMessages?.({ ...nativeTurnIdentity(record), turnNumber }) ?? [];
+}
+
 export function pendingExitTruth(completedTurns: number, canonicalTurns: number, pendingInstructions: number): WorkerTruth {
   return { ...projectWorkerTruth({ executionState: "active", exitCode: null, activity: "unknown",
     composer: { modalOpen: false, occupied: false }, completedTurns, canonicalTurns, pendingInstructions,
@@ -36,9 +40,34 @@ export class NativeTurnActivity {
   private streamDecoder = new StringDecoder("utf8");
   private streamActivity: ProviderTerminalActivity = "unknown";
 
+  private antigravityRedraw?: { turn: number; revision: number; changed: number; first: number };
+
+  /** The provider can keep animating while another Stop hook is running. */
+  afterStop(observation: WorkerTurnObservation, capture: number, revision: number, active: boolean,
+    activity: ProviderTerminalActivity, input: () => { inputReady?: boolean; occupied: boolean; modalOpen: boolean },
+    now: number): WorkerTurnObservation | undefined {
+    if (observation.provider !== "antigravity" || !observation.nativeSourceAvailable || !observation.turns.length) return observation;
+    const field = input();
+    if (active && capture === revision && activity === "awaiting-input" && field.inputReady && !field.occupied && !field.modalOpen) {
+      delete this.antigravityRedraw;
+      return observation;
+    }
+    const turn = observation.turnNumber;
+    if (active && activity !== "needs-input") {
+      let stamp = this.antigravityRedraw;
+      if (!stamp || stamp.turn !== turn) this.antigravityRedraw = stamp = { turn, revision, changed: now, first: now };
+      if (stamp.revision !== revision) { stamp.revision = revision; stamp.changed = now; }
+      if (now - stamp.changed < 1_500 && now - stamp.first < 30_000) return undefined;
+    }
+    delete this.antigravityRedraw;
+    const { nativeReadiness: _readiness, ...completion } = observation;
+    return completion;
+  }
+
   constructor(createdAt: string) { this.generationStartedAt = createdAt; }
 
   reset(startedAt: string): void {
+    delete this.antigravityRedraw;
     this.available = false; this.refused = false;
     delete this.view;
     delete this.seenEvidence;
@@ -221,9 +250,13 @@ export class NativeTurnActivity {
   }
 }
 
+export function hasNativeProvider(record: SessionRecord): boolean {
+  return record.provider === "claude" || record.provider === "codex"
+    || (record.kind === "worker" && (record.provider === "antigravity" || record.provider === "grok"));
+}
+
 export function supportsNativeTurnObservation(record: SessionRecord, suppressed: boolean): boolean {
-  return record.executionState === "active" && !suppressed && record.profile !== "scout"
-    && (record.provider === "claude" || record.provider === "codex");
+  return record.executionState === "active" && !suppressed && record.profile !== "scout" && hasNativeProvider(record);
 }
 
 export function nativeReadFailure(record: SessionRecord, turnNumber: number): WorkerTurnObservation {

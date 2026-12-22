@@ -195,6 +195,23 @@ describe("AgentControlService", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  it.each(["gemini-4-neon-high", "claude-opus-5-5-high"])(
+    "admits an interactive editing worker through the ordinary control path for %s", async model => {
+      const start = vi.fn(async request => ({ ...worker, ...request, id: WORKER }));
+      const service = new AgentControlService(
+        { start } as never,
+        { findBySessionId: vi.fn(async () => binding) } as never,
+        {} as never,
+      );
+      const selection = {
+        cwd: "/repo/one", provider: "antigravity", model, effort: "high",
+        approvalMode: "prompt", sandbox: "workspace-write",
+      } as const;
+      await service.startWorker({ ...selection, actorSessionId: ACTOR, prompt: "Edit one fixture" });
+      expect(start).toHaveBeenCalledOnce();
+      expect(start.mock.calls[0]![0]).toMatchObject({ ...selection, kind: "worker" });
+    });
+
   it("registers an unbudgeted worker with its launcher before provider startup", async () => {
     const register = vi.fn(async () => undefined);
     const start = vi.fn(async (request, _prompt, activate) => {
@@ -1079,6 +1096,20 @@ describe("AgentControlService", () => {
     }
     expect(catalog.notes.some((note) => note.includes("worker.start.fable"))).toBe(true);
     expect(catalog.notes.some((note) => note.includes("worker.start.cursor"))).toBe(false);
+  });
+
+  it.each(["claude-fable-5", "vendor:fable.5"])("enforces the advertised Fable grant on Grok Build (%s)", async model => {
+    const start = vi.fn();
+    const actor = new AgentControlService(
+      { start } as never,
+      { findBySessionId: vi.fn(async () => binding) } as never,
+      {} as never,
+    );
+    expect(workerProviderCapability("grok")?.notes.join(" ")).toContain("worker.start.fable");
+    await expect(actor.startWorker({
+      actorSessionId: ACTOR, provider: "grok", model, cwd: "/repo/one", prompt: "Review the architecture",
+    })).rejects.toMatchObject({ code: "CAPABILITY_DENIED", message: expect.stringContaining("/fable-workers on") });
+    expect(start).not.toHaveBeenCalled();
   });
 
   it("gates a Cursor Fable slug on worker.start.fable and nothing else", async () => {

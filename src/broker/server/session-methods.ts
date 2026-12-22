@@ -30,6 +30,7 @@ import {
   SessionIdParamsSchema,
   StartSessionWithPromptParamsSchema,
   SubmitParamsSchema,
+  GuardedSubmitParamsSchema,
   ThreadChangesParamsSchema,
   ThreadReadParamsSchema,
 } from "./params.js";
@@ -159,12 +160,17 @@ export const sessionMethods: Record<string, BrokerMethodHandler> = {
     return server.options.registry.reorder(sessionId, direction);
   },
   "session.submit": async (server, context, frame) => {
-    const { sessionId, message } = SubmitParamsSchema.parse(frame.params);
+    const guarded = frame.params && typeof frame.params === "object" &&
+      ("expectedGeneration" in frame.params || "readyMessage" in frame.params);
+    const request = (guarded ? GuardedSubmitParamsSchema : SubmitParamsSchema).parse(frame.params);
+    const { sessionId } = request;
     if (context.attachments.get(sessionId)?.mode === "watch") {
       throw new RegistryError("NOT_SESSION_CONTROLLER", "Watch clients are read-only");
     }
     const clientId = context.attachments.get(sessionId)?.mode === "control" ? context.id : undefined;
-    await server.options.registry.submit(sessionId, clientId, message);
+    if ("readyMessage" in request) {
+      await server.options.registry.submit(sessionId, clientId, request.readyMessage, request.expectedGeneration);
+    } else await server.options.registry.submit(sessionId, clientId, request.message);
     return { submitted: true };
   },
   "session.send": async (server, context, frame) => {

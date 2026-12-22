@@ -27,7 +27,7 @@ export class OrchestratorModelProbe implements ProviderModelProbe {
 
   async list(provider: ProviderId): Promise<ProviderModelListing> {
     if (provider === "codex") return this.codexProbe.list(provider);
-    if (provider === "cursor" || provider === "antigravity") return this.cliProbe.list(provider);
+    if (provider === "grok" || provider === "cursor" || provider === "antigravity") return this.cliProbe.list(provider);
     return { unavailable: `${provider} has no orchestrator model discovery` };
   }
 }

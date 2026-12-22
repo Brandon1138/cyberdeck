@@ -62,10 +62,11 @@ impl SessionRuntime for Fake {
 #[derive(Default)]
 struct AdapterFake {
     cleanup: AtomicBool,
+    provider: Option<&'static str>,
 }
 impl ProviderSessionAdapter for AdapterFake {
     fn id(&self) -> &str {
-        "codex"
+        self.provider.unwrap_or("codex")
     }
     fn build_launch_spec(&self, _: &Value, _: Option<&str>) -> Result<LaunchPlan> {
         Ok(LaunchPlan::default())

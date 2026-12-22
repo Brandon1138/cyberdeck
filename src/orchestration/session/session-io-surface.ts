@@ -18,6 +18,7 @@ import {
   updateAttachmentState,
 } from "./session-runtime-guards.js";
 import { SessionUpdateBus } from "./session-update-bus.js";
+import { guardUnattended, waitForUnattended } from "./unattended-input.js";
 
 /** Operator inactivity tuning knob. Correctness also requires idle turn and empty composer. */
 export const WAKE_OPERATOR_QUIET_MS = 3_000;
@@ -146,13 +147,21 @@ export class SessionIoSurface {
     await this.catalog.appendEvent("session.input", sessionId, { bytes: data.length });
   }
 
-  async submit(sessionId: string, clientId: string | undefined, message: string): Promise<void> {
+  async submit(sessionId: string, clientId: string | undefined, message: string, expectedGeneration?: number): Promise<void> {
     this.catalog.assertMayConsume(sessionId);
     const runtime = this.catalog.requireRuntime(sessionId);
     requireTerminalFinalizationComplete(runtime);
     requireInteractiveInput(runtime);
     if (runtime.controller !== undefined && runtime.controller.clientId !== clientId) {
       throw new RegistryError("NOT_SESSION_CONTROLLER", "Another client controls this session");
+    }
+    const guard = expectedGeneration === undefined ? undefined : guardUnattended(
+      runtime, expectedGeneration, () => this.catalog.requireRuntime(sessionId),
+    );
+    if (guard) {
+      await waitForUnattended(runtime, () => guard() && !this.humanSubmissions.has(runtime));
+      this.catalog.assertMayConsume(sessionId);
+      if (!guard() || this.humanSubmissions.has(runtime)) throw new RegistryError("SESSION_BUSY", "Input boundary changed");
     }
     const adapter = this.catalog.requireAdapter(runtime.record.provider);
     const data = adapter.submitInput?.(message, runtime.record) ?? Buffer.from(`${message}\n`);
@@ -165,6 +174,7 @@ export class SessionIoSurface {
       delete runtime.record.attentionState;
       runtime.record.meaningfulUpdatedAt = new Date().toISOString();
       await this.catalog.persist(runtime);
+      if (guard && !guard()) throw new RegistryError("SESSION_BUSY", "The provider input field is not ready");
       await this.write(sessionId, clientId, data);
     } finally {
       const remaining = (this.humanSubmissions.get(runtime) ?? 1) - 1;

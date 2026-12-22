@@ -631,6 +631,7 @@ describe("OrchestratorPeerService", () => {
     expect(peerRemoteControlNote("claude")).toContain("Remote Control");
     expect(peerRemoteControlNote("codex")).toContain("Codex app");
     expect(peerRemoteControlNote("antigravity")).toContain("Antigravity Remote Control");
+    expect(peerRemoteControlNote("grok")).toContain("already being enabled and paired");
     expect(peerRemoteControlNote("cursor")).toContain("no phone-reachable surface");
   });
 

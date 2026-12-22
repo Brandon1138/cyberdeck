@@ -160,7 +160,7 @@ impl Live {
             ));
         }
         if text(&p["model"])
-            .split('-')
+            .split(['-', '_', '.', ':'])
             .any(|piece| piece.eq_ignore_ascii_case("fable"))
             && !allows(&b, "worker.start.fable", &p["cwd"])
         {
@@ -266,10 +266,23 @@ impl Live {
         if req.get("workspace").is_some() {
             super::workspace::validate(&mut req)?;
         }
-        if req["provider"] == "antigravity" && req["sandbox"] == "workspace-write" {
+        if matches!(text(&req["provider"]), "antigravity" | "grok")
+            && req["sandbox"] == "workspace-write"
+            && (req["approvalMode"] == "auto"
+                || req["writableRoots"]
+                    .as_array()
+                    .is_some_and(|roots| !roots.is_empty())
+                || req["workspace"]["writableRoots"]
+                    .as_array()
+                    .is_some_and(|roots| !roots.is_empty()))
+        {
             return Err(RpcError::new(
                 "PROVIDER_SANDBOX_UNSUPPORTED",
-                "Antigravity does not support sandbox workspace-write; `agy` advertises accept-edits but no committed evidence shows it preserves workspace-write without automatic approval",
+                if req["provider"] == "grok" {
+                    "Grok Build workspace-write requires interactive approval and a single workspace."
+                } else {
+                    "Antigravity workspace-write requires interactive approval and a single workspace."
+                },
             ));
         }
         if req.get("workerMode").is_none() {

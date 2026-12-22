@@ -3,6 +3,86 @@ use tokio::time::Instant;
 const WINDOW: Duration = Duration::from_secs(70);
 
 #[tokio::test]
+async fn reply_then_held_message_is_not_provider_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path());
+    let core = reg.sessions().unwrap();
+    let process = fake_cursor(&core);
+    let row = cursor_row(dir.path());
+    let id = text(&row["id"]);
+    let session = core.registry().insert(row.clone(), false).unwrap();
+    core.registry().adopt(id, process.clone()).unwrap();
+    {
+        let mut r = session.lock();
+        r.record["provider"] = "claude".into();
+        r.readiness = Default::default();
+        r.readiness.started_at = Instant::now() - WINDOW;
+        r.native_activity = Some(ProviderTerminalActivity::Unknown);
+        r.delivery_held = true;
+    }
+    let startup = core.worker_truth(id).unwrap();
+    assert_eq!(startup["state"], "stalled", "{startup}");
+    assert_eq!(startup["stallKind"], "startup");
+    {
+        let mut r = session.lock();
+        r.completed_turns = 3;
+        r.canonical_turns = 3;
+        r.native_turn_settled = true;
+    }
+    let t = core.worker_truth(id).unwrap();
+    assert_eq!(t["state"], "unknown", "{t}");
+    assert_eq!(t["inputReadiness"], "delivery-held");
+    assert_eq!(t["lastConfirmed"]["state"], "stalled");
+    assert!(text(&t["detail"]).contains("3 settled"));
+    assert!(t.get("stalledForSeconds").is_none());
+    assert_eq!(t["taskOutcome"], "unknown");
+    assert!(session.lock().delivery_hold().is_some());
+    {
+        let mut r = session.lock();
+        r.delivery_held = false;
+        r.native_turn_settled = false;
+    }
+    let t = core.worker_truth(id).unwrap();
+    assert_eq!(t["inputReadiness"], "unconfirmed");
+    assert_eq!(t["terminal"], false);
+    session.lock().composer.modal_open = true;
+    assert_eq!(core.worker_truth(id).unwrap()["state"], "blocked-modal");
+    {
+        let mut r = session.lock();
+        r.composer.modal_open = false;
+        r.composer.occupied = true;
+    }
+    assert_eq!(core.worker_truth(id).unwrap()["state"], "blocked-composer");
+    {
+        let mut r = session.lock();
+        r.composer.occupied = false;
+        r.composer.input_ready = Some(true);
+        r.native_activity = Some(ProviderTerminalActivity::AwaitingInput);
+        let composer = r.composer.clone();
+        r.readiness
+            .observe("claude", ProviderTerminalActivity::AwaitingInput, &composer);
+    }
+    let ready = core.worker_truth(id).unwrap();
+    assert_eq!(ready["state"], "idle");
+    assert_eq!(ready["completedTurns"], 3);
+    assert!(ready.get("inputReadiness").is_none());
+    // Both projections must reject a delayed row from a different process.
+    let current = session.lock().record.clone();
+    let observe = core.sessions.shared.observe.get().unwrap();
+    assert_eq!(observe(id, &current).unwrap().1, ready);
+    for field in ["generation", "pid"] {
+        let mut stale = current.clone();
+        stale[field] = (current[field].as_u64().unwrap_or_default() + 1).into();
+        assert!(observe(id, &stale).is_none(), "{field}");
+    }
+    assert!(process.writes.lock().is_empty());
+    process.exit();
+    exited(core.registry(), id).await;
+    assert!(observe(id, &current).is_none());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn moving_replay_is_progress_until_a_native_version_takes_over() {
     let dir = tempfile::tempdir().unwrap();
     let reg = registry(dir.path());
@@ -25,7 +105,9 @@ async fn moving_replay_is_progress_until_a_native_version_takes_over() {
         assert_eq!(core.worker_truth(id).unwrap()["state"], "working");
     }
     session.lock().stall_since = Instant::now() - WINDOW;
-    assert_eq!(core.worker_truth(id).unwrap()["state"], "stalled");
+    let quiet = core.worker_truth(id).unwrap();
+    assert_eq!(quiet["state"], "stalled");
+    assert_eq!(quiet["stallKind"], "no-progress");
     session.lock().gate.observed_working = false;
     assert_eq!(core.worker_truth(id).unwrap()["state"], "working");
     {

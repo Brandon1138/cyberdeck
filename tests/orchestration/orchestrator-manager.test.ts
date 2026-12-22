@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { OrchestratorManager } from "../../src/orchestration/orchestrator-manager.js";
+import { fallbackWorkerCapabilities } from "../../src/orchestration/worker-capabilities.js";
 import {
   CreateOrchestratorRequestSchema,
   EnsureOrchestratorRequestSchema,
@@ -916,6 +917,33 @@ describe("OrchestratorManager", () => {
       key: `fleet:peer:${peer.id}`,
       sessionId: peer.id,
     }));
+  });
+
+  it.each([
+    ["grok", "fixture-1", "medium"],
+    ["antigravity", "gemini-fixture-high", "high"],
+  ] as const)("validates a %s Fleet Orc against the listed model and starts the test double read-only", async (provider, model, effort) => {
+    const put = vi.fn(async (_binding: OrchestratorBinding) => undefined);
+    const start = activatingStart((request: Partial<SessionRecord>) => ({ ...record, ...request }));
+    const manager = new OrchestratorManager(
+      { start, stop: vi.fn() } as never, { put } as never, undefined, { list: async () => ({}) },
+      async id => id === provider ? [{
+        ...fallbackWorkerCapabilities("fixture", provider)[0]!,
+        source:"provider-query", models:[model], efforts:["low","medium","high"],
+        ...(provider==="grok" ? {modelEfforts:{[model]:[effort]}} : {}),
+      }] : [],
+    );
+    const input = {provider,model,effort,cwd:"/repo/one",scope:"fleet" as const,projectRoot:null,approvalMode:"prompt" as const};
+    expect(CreateOrchestratorRequestSchema.safeParse(input).success).toBe(true);
+    for (const invalid of [{model:"not-listed"}, {effort:"low" as const}]) {
+      await expect(manager.create({...input,...invalid})).rejects.toMatchObject({code:"ORCHESTRATOR_SELECTION_UNSUPPORTED"});
+    }
+    expect(start).not.toHaveBeenCalled();
+    const created = await manager.create(input);
+    expect(created.session).toMatchObject({provider,model,effort,kind:"orchestrator",sandbox:"read-only",approvalMode:"prompt"});
+    expect(created.binding).toMatchObject({provider,model,effort,sandbox:"read-only",grant:{scope:{kind:"fleet"}}});
+    expect(put).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
   });
 
   it("requires an explicit supported provider, model, and effort for a new peer", async () => {

@@ -114,6 +114,7 @@ impl CursorProviderAdapter {
         Ok(spec)
     }
     pub async fn prepare_launch(&self, s: &Value, spec: &LaunchSpec) -> Result<()> {
+        super::require_cursor(&spec.env)?;
         if s["profile"] == "scout" {
             return mcp_isolation::isolate_scout_mcp(s, spec).await;
         }

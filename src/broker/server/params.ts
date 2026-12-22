@@ -13,6 +13,12 @@ import { StartSessionRequestSchema } from "../../domain/session.js";
 export const SessionIdParamsSchema = z.object({ sessionId: z.uuid() });
 export const SendParamsSchema = SessionIdParamsSchema.extend({ data: z.string() });
 export const SubmitParamsSchema = SessionIdParamsSchema.extend({ message: z.string().min(1) });
+// Omit the ordinary message field on guarded sends so an older broker
+// cannot strip the guard and deliver the text unconditionally.
+export const GuardedSubmitParamsSchema = SessionIdParamsSchema.extend({
+  expectedGeneration: z.number().int().positive(),
+  readyMessage: z.string().min(1),
+});
 export const AssignProjectParamsSchema = SessionIdParamsSchema.extend({ projectRoot: ProjectRootSchema });
 export const RenameSessionParamsSchema = SessionIdParamsSchema.extend({ name: z.string().trim().min(1).max(120) });
 export const ReorderSessionParamsSchema = SessionIdParamsSchema.extend({ direction: z.enum(["up", "down"]) });

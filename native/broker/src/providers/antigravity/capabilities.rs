@@ -13,7 +13,7 @@ pub const ANTIGRAVITY_CAPABILITIES: &[Capability] = &[
     Capability {
         capability: "interactive-command",
         support: "supported",
-        reason: "fixture-proven command construction for a broker-owned PTY; live launch is unverified",
+        reason: "Antigravity 1.6.1 ran a worker and a follow-up through an isolated broker on 2026-12-22.",
     },
     Capability {
         capability: "headless-one-shot-mechanics",
@@ -23,12 +23,17 @@ pub const ANTIGRAVITY_CAPABILITIES: &[Capability] = &[
     Capability {
         capability: "structured-streaming",
         support: "unsupported",
-        reason: "agy documents no output-format or structured-streaming surface",
+        reason: "agy offers --output-format stream-json. This one-shot adapter consumes plain text and does not advertise streamed results.",
+    },
+    Capability {
+        capability: "read-only",
+        support: "supported",
+        reason: "Antigravity 1.6.1 reported the requested fixture edit was unavailable on 2026-12-22. The file stayed unchanged during both 501 turns. Session rules deny edits and commands.",
     },
     Capability {
         capability: "workspace-write",
-        support: "unsupported",
-        reason: "accept-edits is documented, but committed evidence does not prove equivalence to workspace-write without automatic approval",
+        support: "supported",
+        reason: "Antigravity 1.6.1 prompted before a workspace edit on 2026-12-22. Approval saved the reviewed diff and denial left the file unchanged. Headless edits are unsupported.",
     },
     Capability {
         capability: "agent-selection-from-contract",
@@ -53,17 +58,17 @@ pub const ANTIGRAVITY_CAPABILITIES: &[Capability] = &[
     Capability {
         capability: "usage-reporting",
         support: "unsupported",
-        reason: "no documented usage envelope exists; missing usage remains absent",
+        reason: "Plain-text turns carry no reliable usage envelope. Missing usage remains absent.",
     },
     Capability {
         capability: "conversation-resume",
         support: "supported",
-        reason: "reopens the bound native conversation via --conversation once captured by hook metadata; fails closed when unbound",
+        reason: "Antigravity 1.6.1 recalled a synthetic answer after --conversation resume on 2026-12-22. Resume requires a bound native ID.",
     },
     Capability {
         capability: "mcp-hosting",
         support: "supported",
-        reason: "session-scoped --add-dir .agents/mcp_config.json and --settings mcp(cyberdeck/*) allowlist with --no-server isolation",
+        reason: "Antigravity 1.6.1 used scoped reply and progress tools on 2026-12-22. Each launch has isolated MCP settings. Tools may need a follow-up turn.",
     },
     Capability {
         capability: "orchestrator-remote-control",
@@ -73,12 +78,12 @@ pub const ANTIGRAVITY_CAPABILITIES: &[Capability] = &[
     Capability {
         capability: "plain-text-result-interpretation",
         support: "live-unverified",
-        reason: "agy documents neither a result envelope nor exit-code semantics",
+        reason: "Plain-text output requires a separate result interpreter. A successful process exit does not prove task completion.",
     },
     Capability {
         capability: "headless-prompt-and-output-runtime",
         support: "live-unverified",
-        reason: "verifying prompt arity and actual print output requires a forbidden model call",
+        reason: "Qualify the installed CLI with an authorized model call before relying on its print-mode output.",
     },
     Capability {
         capability: "authentication-status",

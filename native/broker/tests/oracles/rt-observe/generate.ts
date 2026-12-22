@@ -114,7 +114,7 @@ const adapter=new WorkerTurnObservationAdapter();
 const surfaces=([
   ["codex","› Ask Codex to do anything\r\n100% context left"],
   ["codex","› operator draft\r\n? for shortcuts"],
-  ["claude","\x1b[1P│ > unsent draft │\r\n? for shortcuts"],
+  ["claude","\x1b[1@│ > unsent draft │\r\n? for shortcuts"],
   ["cursor","→ Add a follow-up       ctrl+c to stop\r\n1 task\r\nClaude Opus 5.5 300K High · 69.8% · 19 files edited      Run Everything\r\n~/project · main"],
   ["cursor","│ ▶ [a] Trust this workspace    │\r\n│   [q] Quit                    │"],
   ["antigravity","│ > Ask Gemini about this codebase │\r\n? for shortcuts"],

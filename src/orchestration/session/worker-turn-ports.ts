@@ -8,6 +8,15 @@ import type {
 } from "../../domain/worker-truth.js";
 import type { InstructionStateUpdate } from "./session-ports.js";
 
+export interface WorkerTurnEngineFactoryOptions {
+  observations: WorkerTurnObservationPort;
+  preview?: WorkerTurnPreviewPort;
+  transcripts?: WorkerTurnTranscriptPort;
+  effects: WorkerTurnEngineEffects;
+  workerStallSeconds: number;
+  now?: () => number;
+}
+
 export type ProviderTerminalActivity =
   | "working"
   | "awaiting-input"

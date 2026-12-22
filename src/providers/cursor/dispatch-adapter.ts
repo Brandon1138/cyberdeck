@@ -1,3 +1,4 @@
+import { assertLegacyCursorExecutable } from "./identity.js";
 import { spawn as spawnChildProcess } from "node:child_process";
 import { CONTROL_PLANE_SCHEMA_VERSION } from "../../domain/control-plane.js";
 import {
@@ -236,6 +237,7 @@ function failedResult(message: string): JobResult {
 
 /** Real executable path. Every automated test injects a fixture spawn instead. */
 const defaultCursorSpawn: CursorSpawn = (command) => {
+  assertLegacyCursorExecutable(command.env);
   const child = spawnChildProcess(command.executable, command.args, {
     cwd: command.cwd,
     env: command.env,

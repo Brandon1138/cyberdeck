@@ -254,12 +254,17 @@ impl Control {
             }
             "adopting" => {
                 if t["reason"] == "runtime-recovery" && t.get("adoptionTurn").is_none() {
+                    if let Some(step) = self.complete_foreground(s, epoch)? {
+                        return Ok(step);
+                    }
                     let demand = self.needs_adoption(s)?;
                     if (t["adoptionDeferred"] == true) == demand {
-                        self.update(s, epoch, |n| {
+                        // The demand change consumes this revision. The turn
+                        // must reserve against the newly committed state.
+                        return self.update(s, epoch, |n| {
                             n["transition"]["adoptionDeferred"] = json!(!demand);
                             remove(n, "hold")
-                        })?;
+                        });
                     }
                     if !demand {
                         return Ok(Next::Wait);

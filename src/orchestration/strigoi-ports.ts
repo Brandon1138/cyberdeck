@@ -57,6 +57,12 @@ export interface StrigoiReconciliationParticipant {
 
 /** Durable instruction transport. An unknown/rendered attempt MUST only be observed, never retyped. */
 export interface StrigoiSuccessionTurns {
+  /** Strong native evidence only. A complete turn must have an exact provider result. */
+  foregroundActivity?(identity: StrigoiIdentity, expected?: {
+    nativeSessionId: string; providerTurnId: string; acknowledgedAt: string;
+  }): Promise<{
+    nativeSessionId: string; providerTurnId: string; occurredAt: string; kind: "task_started" | "task_complete" | "turn_aborted";
+  } | undefined>;
   boundary(identity: StrigoiIdentity): Promise<"safe" | "busy" | "modal" | "unknown">;
   observe(id: string, identity: StrigoiIdentity): Promise<{
     outcome: "unknown" | "completed" | "terminated";

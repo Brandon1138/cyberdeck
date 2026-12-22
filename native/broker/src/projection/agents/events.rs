@@ -140,8 +140,24 @@ impl Agents {
                 format!("{actor} holds no Cyberdeck orchestrator binding, so it has no controller identity"),
             )
         })?;
-        self.catalog()?;
-        self.with_events(|data, history| self.page(p, &binding, data, history, clock()))
+        let catalog = self.catalog()?;
+        let mut page =
+            self.with_events(|data, history| self.page(p, &binding, data, history, clock()))?;
+        // Take session locks only after releasing the coordination replay
+        // guard. Enrich just the authorized, bounded rows in this page.
+        if let Some(states) = page["state"].as_array_mut() {
+            for state in states {
+                if let Some(r) = catalog.get(text(&state["workerId"]))
+                    && let Some(truth) = self
+                        .observe_session(r)
+                        .map(|(_, t)| t)
+                        .or_else(|| self.truth(r).ok())
+                {
+                    state["truth"] = truth;
+                }
+            }
+        }
+        Ok(page)
     }
 
     fn with_events<T>(&self, read: impl FnOnce(&Events, &History) -> Result<T>) -> Result<T> {
@@ -281,13 +297,7 @@ impl Agents {
             }
             selected.insert(id);
             if state.len() < 25 {
-                let mut s = data.state(subject, at);
-                if let Some(r) = row
-                    && let Ok(t) = self.truth(r)
-                {
-                    s["truth"] = t
-                }
-                state.push(s);
+                state.push(data.state(subject, at));
             }
         }
         let cursor = num(&p["cursor"]);

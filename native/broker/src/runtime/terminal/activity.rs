@@ -1,6 +1,12 @@
 use super::{ProviderTerminalActivity::*, *};
 
 pub fn provider_terminal_activity(provider: &str, replay: &str) -> ProviderTerminalActivity {
+    if provider == "antigravity" && antigravity_review(&plain_terminal_text(replay)).is_some() {
+        return NeedsInput;
+    }
+    if provider == "grok" {
+        return grok_status(&plain_terminal_text(replay));
+    }
     let mut screen = InputScreen::new();
     screen.append(replay);
     let mut spinning = -1;
@@ -18,6 +24,12 @@ pub fn provider_terminal_activity(provider: &str, replay: &str) -> ProviderTermi
     activity(provider, screen.snapshot(), spinning, waiting)
 }
 pub fn marker_terminal_activity(provider: &str, digest: &ReplayDigest) -> ProviderTerminalActivity {
+    if provider == "antigravity" && antigravity_review(&digest.frame_text()).is_some() {
+        return NeedsInput;
+    }
+    if provider == "grok" {
+        return grok_status(&digest.frame_text());
+    }
     let spinning = if digest.last_title().is_some_and(|s| s.starts_with(braille)) {
         digest.title_position()
     } else {
@@ -29,6 +41,17 @@ pub fn marker_terminal_activity(provider: &str, digest: &ReplayDigest) -> Provid
         spinning,
         digest.waiting_notification_position(),
     )
+}
+// The ACP host is line-oriented and quotes control characters and status markers in tool
+// and assistant text. A wide character can make a column projection inconclusive, but it
+// cannot change the final protocol line. Never search older output for a readiness cue.
+fn grok_status(frame: &str) -> ProviderTerminalActivity {
+    match frame.trim_end().lines().next_back().map(str::trim) {
+        Some("Grok Build working") => Working,
+        Some("Grok Build permission") => NeedsInput,
+        Some(line) if line == "Grok>" || line.starts_with("Grok> ") => AwaitingInput,
+        _ => Unknown,
+    }
 }
 fn activity(
     provider: &str,

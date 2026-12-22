@@ -105,6 +105,9 @@ impl Control {
         let Some(initial) = initial else {
             return Ok(());
         };
+        // Observe outside the authority lock and before potentially slow archive I/O.
+        // The RPC can never supply a provider turn ID or attest its own completion.
+        let foreground = self.begin_foreground(&who, id);
         let mut captured = HashSet::new();
         self.store
             .visit_packet(&initial, |_, sources| {
@@ -131,6 +134,16 @@ impl Control {
             }
             if packet != initial {
                 return Err(internal("STRIGOI_UNKNOWN_COVERAGE"));
+            }
+            if let Some(proof) = foreground
+                && state["desired"] == "enabled"
+                && state["transition"]["phase"] == "adopting"
+                && state["transition"]["reason"] == "runtime-recovery"
+                && state["transition"]["successor"] == who
+                && state["transition"]["packet"] == packet
+                && state["transition"].get("adoptionTurn").is_none()
+            {
+                state["transition"]["foregroundAdoption"] = proof;
             }
             append(
                 &mut state,

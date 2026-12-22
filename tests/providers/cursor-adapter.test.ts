@@ -1,5 +1,5 @@
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -582,10 +582,21 @@ describe("Cursor interactive session adapter", () => {
     );
   });
 
+  it("refuses unified agent-host before any legacy flags, permissions, or Scout grant can run", async () => {
+    const directory = tempDir();
+    writeFileSync(join(directory, "agent-host"), "fixture", { mode: 0o700 });
+    for (const name of ["grok", "agent"]) symlinkSync("agent-host", join(directory, name));
+    const adapter = new CursorProviderAdapter({ directory, sourceEnvironment: { PATH: directory } });
+    const row = sessionRecord();
+    await expect(adapter.prepareLaunch(row, adapter.buildLaunchSpec(row))).rejects.toMatchObject({
+      code: "PROVIDER_EXECUTABLE_MISMATCH",
+    });
+  });
+
   it("hosts the Cyberdeck MCP server for an orchestrator without touching the workspace", async () => {
     const directory = tempDir();
     const adapter = new CursorProviderAdapter({
-      directory,
+      directory, sourceEnvironment: { PATH: "/usr/bin:/bin" },
       mcp: { nodePath: "/node", cliPath: "/cyberdeck.js" },
     });
     const record = sessionRecord({ kind: "orchestrator", providerInstructions: "guidance" });
@@ -623,7 +634,7 @@ describe("Cursor interactive session adapter", () => {
   it("installs orchestrator notice hooks on launch/resume and removes them on worker launch", async () => {
     const directory = tempDir();
     const adapter = new CursorProviderAdapter({
-      directory,
+      directory, sourceEnvironment: { PATH: "/usr/bin:/bin" },
       stateDirectory: "/state/dir",
       mcp: { nodePath: "/node", cliPath: "/cyberdeck.js" },
     });
@@ -656,7 +667,7 @@ describe("Cursor interactive session adapter", () => {
 
   it("omits notice hooks without MCP even with a state directory", async () => {
     const directory = tempDir();
-    const adapter = new CursorProviderAdapter({ directory, stateDirectory: "/state/dir" });
+    const adapter = new CursorProviderAdapter({ directory, stateDirectory: "/state/dir", sourceEnvironment: { PATH: "/usr/bin:/bin" } });
     const record = sessionRecord({ kind: "orchestrator" });
     const spec = adapter.buildLaunchSpec(record);
     await adapter.prepareLaunch(record, spec);
@@ -667,7 +678,7 @@ describe("Cursor interactive session adapter", () => {
   it("offers the MCP server only to sessions Cyberdeck orchestrates", async () => {
     const directory = tempDir();
     const adapter = new CursorProviderAdapter({
-      directory,
+      directory, sourceEnvironment: { PATH: "/usr/bin:/bin" },
       mcp: { nodePath: "/node", cliPath: "/cyberdeck.js" },
     });
     const plain = sessionRecord();

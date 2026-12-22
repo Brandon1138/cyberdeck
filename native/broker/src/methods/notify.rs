@@ -217,7 +217,7 @@ impl Feed {
             runtime,
         )
     }
-    fn new(
+    pub(super) fn new(
         shared: Arc<Shared>,
         model: Arc<Agents>,
         clock: Arc<dyn Stamps>,

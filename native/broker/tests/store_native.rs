@@ -24,6 +24,53 @@ fn meta() -> Value {
 fn complete(id: &str) -> Value {
     json!({"type":"event_msg","timestamp":AT,"payload":{"type":"task_complete","turn_id":id,"last_agent_message":id}})
 }
+
+#[test]
+fn controlled_adoption_has_native_start_and_matching_completion_evidence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("codex.jsonl");
+    let mut out = files::open_private_append_file(&file)?;
+    let mut reader = reader(&file, "codex");
+    writeln!(out, "{}", meta())?;
+    let start = json!({"type":"event_msg","timestamp":AT,"payload":{"type":"task_started","turn_id":"foreground"}});
+    for (event, kind, activity) in [
+        (start, "task_started", "working"),
+        (complete("foreground"), "task_complete", "idle"),
+    ] {
+        writeln!(out, "{event}")?;
+        reader.refresh(&Value::Null, AT)?;
+        let obs = reader.observe_provider_turns()?;
+        let a = &obs["evidence"];
+        assert_eq!(obs["activity"], activity, "{obs}");
+        assert_eq!(a["kind"], kind, "{obs}");
+        assert_eq!(a["providerTurnId"], "foreground", "{obs}");
+        assert_eq!(a["occurredAt"], AT, "{obs}");
+        assert_eq!(a["nativeSessionId"], "native", "{obs}");
+        if kind == "task_complete" {
+            let t = &obs["turns"][0];
+            assert_eq!(t["providerTurnId"], "foreground", "{obs}");
+            assert_eq!(t["data"]["nativeSessionId"], "native", "{obs}");
+            assert_eq!(t["providerOccurredAt"], AT, "{obs}");
+            assert_eq!(t["data"]["nativeTimestampKnown"], true);
+        }
+    }
+    let following = json!({"type":"event_msg","timestamp":AT,"payload":{"type":"task_started","turn_id":"followup"}});
+    writeln!(out, "{following}")?;
+    reader.refresh(&Value::Null, AT)?;
+    let later = reader.observe_provider_turns()?;
+    assert_eq!(later["evidence"]["kind"], "task_started");
+    assert_eq!(ids(&reader)?, json!(["foreground"]));
+    writeln!(
+        out,
+        "{}",
+        json!({"type":"event_msg","timestamp":AT,"payload":{"type":"turn_aborted","turn_id":"followup","reason":"interrupted"}})
+    )?;
+    reader.refresh(&Value::Null, AT)?;
+    let aborted = reader.observe_provider_turns()?;
+    assert_eq!(aborted["turns"][1]["data"]["outcome"], "cancelled");
+    assert_eq!(aborted["evidence"]["kind"], "turn_aborted");
+    Ok(())
+}
 fn ledger(id: &str) -> Value {
     json!({"lastNativeTurn":{"data":{"transport":"provider-native","semanticTurnId":format!("codex:{id}")}}})
 }
@@ -130,6 +177,52 @@ fn only_a_committed_claude_clear_retires_the_native_source() -> Result<()> {
     );
     assert_eq!(reader.offset(), 0);
     assert_eq!(ids(&reader)?, json!([]));
+    Ok(())
+}
+
+#[test]
+fn claude_clear_replay_requires_an_exact_opening_and_is_single_use() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("claude.jsonl");
+    let header = json!({"type":"derived-from","sessionId":"native",
+        "sessions":[{"type":"claude_code_session","via":"clear","id":SESSION}]});
+    let caveat = json!({"type":"user","isMeta":true,"rowSource":"harness","parentUuid":null,
+        "uuid":"notice","sessionId":"native","cwd":"/work",
+        "message":{"content":"<local-command-caveat>local command"}});
+    let clear = json!({"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"},
+        "rowSource":"local","parentUuid":"notice","cwd":"/work","sessionId":"native"});
+    for prefix in [
+        format!("{caveat}"),
+        format!("{}\n{caveat}", header.to_string().replace(SESSION, OTHER)),
+        format!(
+            "{header}\n{}",
+            caveat.to_string().replace("notice", "foreign")
+        ),
+        format!("{header}\n{{\"type\":\"assistant\"}}\n{caveat}"),
+        format!("{header}\n{caveat}\n{clear}"),
+    ] {
+        fs::write(&file, format!("{prefix}\n{clear}\n"))?;
+        assert_eq!(
+            reader(&file, "claude")
+                .refresh_observations(AT)
+                .unwrap_err()
+                .code(),
+            "NATIVE_CONVERSATION_CLEARED"
+        );
+    }
+    fs::write(&file, format!("{header}\n{caveat}\n"))?;
+    let mut r = reader(&file, "claude");
+    r.refresh(&Value::Null, AT)?;
+    let mut out = files::open_private_append_file(&file)?;
+    writeln!(out, "{clear}")?;
+    r.refresh(&Value::Null, AT)?;
+    assert_eq!(r.offset(), file.metadata()?.len());
+    writeln!(out, "{clear}")?;
+    assert_eq!(
+        r.refresh(&Value::Null, AT).unwrap_err().code(),
+        "NATIVE_CONVERSATION_CLEARED"
+    );
+    assert_eq!(r.offset(), 0);
     Ok(())
 }
 

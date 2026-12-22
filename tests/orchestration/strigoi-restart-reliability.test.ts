@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { successionFixture } from "./strigoi-succession-fixture.js";
 import { StrigoiLegacyRetirement } from "../../src/orchestration/strigoi-legacy-retirement.js";
+import { AgentControlService } from "../../src/orchestration/agent-control-service.js";
+import { OrchestratorPeerService } from "../../src/orchestration/orchestrator-peer-service.js";
 const fixtures: Awaited<ReturnType<typeof successionFixture>>[] = [];
 afterEach(async () => { for (const f of fixtures.splice(0)) await f.close(); });
 async function passiveRecovery() {
@@ -33,6 +35,102 @@ it("replaces an observed-dead deferred successor across restart, preserving pack
   await f.drive(after.transition!.id);
   expect((await f.bindings.strigoi.read()).transition?.phase).toBe("complete");
   expect(f.submitted.map(t => t.kind)).toEqual(["adoption"]);
+});
+it("reports deferred recovery as held after packet review until admission opens", async () => {
+  const f = await passiveRecovery();
+  const { transition } = await f.bindings.strigoi.read();
+  const { successor, packet } = transition!;
+  expect((await f.runtime.lifecycle.inspect()).readiness).toBe("passive");
+  await f.runtime.continuity.acknowledge({
+    identity: successor!, packetHash: packet!.sha256, coverageId: packet!.coverageId,
+    handledSourceIds: [], account: "Reviewed the fixture packet",
+  }, "fixture-ack");
+  expect(await f.runtime.lifecycle.inspect()).toMatchObject({ adoption: "acknowledged", readiness: "held" });
+  await expect(f.runtime.admission.run(successor!.sessionId, "mutate", async () => {})).rejects.toThrow();
+  expect(f.submitted).toEqual([]);
+  f.delivery.needsAdoption.mockResolvedValue(true);
+  await f.drive(transition!.id);
+  expect(f.submitted.map(t => t.kind)).toEqual(["adoption"]);
+  expect((await f.runtime.lifecycle.inspect()).readiness).toBe("ready");
+});
+it.each([false, true])("reconciles controlled recovery on exact completion without writing input (prior receipt %s)", async (legacy) => {
+  const f = await passiveRecovery();
+  const { transition: t } = await f.bindings.strigoi.read();
+  f.setBoundary("busy");
+  const started = { nativeSessionId: "native", providerTurnId: "foreground", occurredAt: new Date().toISOString(), kind: "task_started" as const };
+  const activity = vi.fn<NonNullable<typeof f.turns.foregroundActivity>>().mockResolvedValue(started);
+  f.turns.foregroundActivity = activity;
+  const ack = { identity: t!.successor!, packetHash: t!.packet!.sha256, coverageId: t!.packet!.coverageId,
+    handledSourceIds: [], account: "Reviewed the active checkpoint only" };
+  if (legacy) {
+    activity.mockResolvedValueOnce(undefined);
+    await f.runtime.continuity.acknowledge(ack, "legacy-ack");
+    await f.runtime.continuity.acknowledge(ack, "legacy-ack");
+    const state = await f.bindings.strigoi.read();
+    expect(state.transition?.foregroundAdoption).toBeUndefined();
+    expect((await f.runtime.lifecycle.inspect()).readiness).toBe("held");
+  }
+  await f.runtime.continuity.acknowledge(ack, "interactive");
+  await f.reconstruct();
+  // The registry has a fake in-memory runtime. Verify the actual launch
+  // entry points across recovery without starting any broker or CLI.
+  const { registry, bindings, root: cwd } = f;
+  const { admission: strigoi, manager } = f.runtime;
+  const actorSessionId = t!.successor!.sessionId;
+  const agent = new AgentControlService(registry, bindings, {} as never, undefined, { strigoi });
+  const peer = new OrchestratorPeerService({ registry, bindings, manager, strigoi });
+  const request = { actorSessionId, provider: "codex" as const, model: "gpt-5.6-sol", cwd };
+  const worker = () => agent.startWorker({ ...request, prompt: "Fixture worker" });
+  const orc = () => peer.create({ ...request, reason: "Fixture peer", approval: {
+    kind: "per-create", quote: "Test fixture approval", channel: "terminal", grantedAt: new Date().toISOString(),
+  } });
+  const before = f.spawn.mock.calls.length;
+  const grant = (await bindings.findBySessionId(actorSessionId))!.grant.capabilities;
+  for (const launch of [worker, orc]) await expect(launch()).rejects.toThrow("STRIGOI_FROZEN");
+  expect(f.spawn).toHaveBeenCalledTimes(before);
+  f.delivery.needsAdoption.mockResolvedValue(true); // message queued by 501 while under human control
+  if (legacy) f.setBoundary("safe"); // Operator detached, terminal became idle before native proof.
+  const completed = { ...started, kind: "task_complete" as const, occurredAt: new Date().toISOString() };
+  for (const other of [{providerTurnId:"other"}, {nativeSessionId:"other"}, {occurredAt:"2000-01-01T00:00:00.000Z"}]) {
+    activity.mockResolvedValue({ ...completed, ...other });
+    await f.drive(t!.id);
+    expect((await f.runtime.lifecycle.inspect()).readiness).toBe("held");
+    expect(f.submitted).toHaveLength(0);
+  }
+  activity.mockResolvedValue(completed);
+  await f.drive(t!.id);
+  const status = await f.runtime.lifecycle.inspect();
+  expect(status.readiness).toBe("ready");
+  expect(status.state.transition?.foregroundAdoption?.receiptId).toBe("interactive");
+  expect(status.state.transition?.adoptionTurn).toBeUndefined();
+  expect(f.submitted).toEqual([]);
+  await expect(f.runtime.admission.run(t!.successor!.sessionId, "mutate", async () => "ok")).resolves.toBe("ok");
+  await expect(worker()).resolves.toMatchObject({ provider: "codex" });
+  await expect(orc()).resolves.toMatchObject({ outcome: "CREATED", grant });
+  expect(f.spawn).toHaveBeenCalledTimes(before + 2);
+  expect((await bindings.findBySessionId(actorSessionId))!.grant.capabilities).toEqual(grant);
+});
+it("releases a cancelled receipt for a fresh adoption without granting it readiness", async () => {
+  const f = await passiveRecovery();
+  const t = (await f.bindings.strigoi.read()).transition!;
+  const started = { nativeSessionId: "native", providerTurnId: "cancelled-turn", kind: "task_started" as const,
+    occurredAt: new Date().toISOString() };
+  const activity = vi.fn<NonNullable<typeof f.turns.foregroundActivity>>().mockResolvedValue(started);
+  f.turns.foregroundActivity = activity;
+  await f.runtime.continuity.acknowledge({identity:t.successor!,packetHash:t.packet!.sha256,coverageId:t.packet!.coverageId,
+    handledSourceIds:[],account:"Reviewed the checkpoint before cancellation"}, "cancelled-receipt");
+  activity.mockResolvedValue({...started,kind:"turn_aborted",occurredAt:new Date().toISOString()});
+  await f.drive(t.id);
+  const state = await f.bindings.strigoi.read();
+  expect(state.transition?.foregroundAdoption).toBeUndefined();
+  expect(state.continuityReceipts?.some(r=>r.mutationId === "cancelled-receipt")).toBe(true);
+  expect((await f.runtime.lifecycle.inspect()).readiness).not.toBe("ready");
+  expect(f.submitted).toHaveLength(0);
+  f.delivery.needsAdoption.mockResolvedValue(true);
+  f.setBoundary("safe");
+  await f.drive(t.id, 12);
+  expect(f.submitted.map(m=>m.kind)).toEqual(["adoption"]);
+  expect((await f.runtime.lifecycle.inspect()).readiness).toBe("ready");
 });
 it("unknown ownership or a stale generation never authorizes a replacement", async () => {
   const f = await passiveRecovery();

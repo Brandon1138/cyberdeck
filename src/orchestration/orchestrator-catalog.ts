@@ -49,6 +49,12 @@ export const ORCHESTRATOR_CATALOG: readonly OrchestratorCatalogEntry[] = [
     ],
     efforts: ["native-default", "low", "medium", "high", "xhigh", "max"],
   },
+  {
+    provider: "grok",
+    label: "Grok Build",
+    models: [],
+    efforts: ["native-default"],
+  },
 ];
 
 /**
@@ -65,7 +71,6 @@ export function orchestratorCatalog(
   capabilities: readonly ResolvedWorkerCapability[] = [],
 ): readonly OrchestratorCatalogEntry[] {
   const codex = capabilities.find((entry) => entry.provider === "codex");
-  const cursor = capabilities.find((entry) => entry.provider === "cursor");
   const antigravity = capabilities.find((entry) => entry.provider === "antigravity");
   return ORCHESTRATOR_CATALOG.map((entry) => {
     if (entry.provider === "codex") {
@@ -80,16 +85,17 @@ export function orchestratorCatalog(
           [model, capabilityModelEfforts(codex, model)])),
       };
     }
-    if (entry.provider === "cursor") {
-      if (cursor === undefined) return entry;
-      if (cursor.source !== "provider-query") {
-        return { ...entry, fallbackReason: cursor.fallbackReason ?? "Cursor model discovery is unavailable" };
+    if (entry.provider === "cursor" || entry.provider === "grok") {
+      const discovery = capabilities.find((c) => c.provider === entry.provider);
+      if (discovery === undefined) return entry;
+      if (discovery.source !== "provider-query") {
+        return { ...entry, fallbackReason: discovery.fallbackReason ?? `${entry.label} model discovery is unavailable` };
       }
-      return {
-        ...entry,
-        models: cursor.models,
-        modelLabels: cursor.modelLabels ?? {},
-      };
+      return { ...entry, models: discovery.models, modelLabels: discovery.modelLabels ?? {},
+        ...(entry.provider === "grok" ? {
+          efforts: ["native-default" as const, ...discovery.efforts],
+          modelEfforts: Object.fromEntries(discovery.models.map(id => [id, discovery.modelEfforts?.[id] ?? []])),
+        } : {}) };
     }
     if (entry.provider === "antigravity") {
       if (antigravity === undefined) return entry;

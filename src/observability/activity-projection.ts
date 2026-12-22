@@ -9,7 +9,7 @@ export const RemoteActivitySchema = z.object({
   timing: z.object({ start: z.number().finite(), end: z.number().finite(), source: z.enum(["provider-native", "broker"]) }).strict().refine((timing) => timing.end >= timing.start).optional(),
   operation: z.enum(operationNames), provenance: AgentActivitySchema.shape.provenance, coverage: AgentActivitySchema.shape.coverage,
   outcome: AgentActivitySchema.shape.outcome, generation: z.number().int().positive().optional(),
-  provider: z.enum(["claude", "codex", "cursor", "antigravity", "scripted", "unknown"]),
+  provider: z.enum(["claude", "codex", "cursor", "antigravity", "grok", "scripted", "unknown"]),
 }).strict();
 export type RemoteActivity = z.infer<typeof RemoteActivitySchema>;
 export function projectActivity(event: AgentActivity): RemoteActivity {
@@ -26,7 +26,7 @@ export function projectActivity(event: AgentActivity): RemoteActivity {
     ...(event.generation === undefined ? {} : { generation: event.generation }),
     operation: event.operation === "agent" ? "gen_ai.invoke_agent" : event.operation === "tool" ? "gen_ai.execute_tool" : `cyberdeck.${event.operation}`,
     provenance: event.provenance, coverage: event.coverage, outcome: event.outcome,
-    provider: ["claude", "codex", "cursor", "antigravity", "scripted"].includes(event.provider ?? "") ? event.provider : "unknown",
+    provider: ["claude", "codex", "cursor", "antigravity", "grok", "scripted"].includes(event.provider ?? "") ? event.provider : "unknown",
   });
 }
 export function correlationIds(event: RemoteActivity): { traceId: string; spanId: string } {

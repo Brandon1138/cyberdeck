@@ -111,6 +111,7 @@ const PROVIDER_KEYS: Readonly<Record<string, readonly string[]>> = {
     "OPENAI_BASE_URL",
   ],
   cursor: [],
+  grok: [],
   antigravity: [],
 };
 

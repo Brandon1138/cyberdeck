@@ -79,10 +79,68 @@ impl ProviderModelProbe for CursorModelProbe<'_> {
             max_buffer: 8 * 1024 * 1024,
         }) {
             Err(err) => json!({"unavailable":format!("agent models failed: {}",err.message)}),
+            Ok(output) if is_grok_listing(&output) => {
+                json!({"unavailable":"agent is Grok Build. Select grok with a current model ID. Cursor pins and Scout grants cannot be reused."})
+            }
             Ok(output) => listing(parse_model_listing(&output), "agent models"),
         }
     }
 }
+pub struct GrokModelProbe<'a>(pub &'a dyn CommandRunner);
+mod grok_catalog;
+impl ProviderModelProbe for GrokModelProbe<'_> {
+    fn list(&self, provider: &str) -> Value {
+        if provider != "grok" {
+            return unavailable(provider);
+        }
+        if let Some(models) = grok_catalog::initialize(self.0) {
+            return listing(models, "Grok Build ACP");
+        }
+        match self.0.run(CommandRequest {
+            executable: "grok",
+            args: &["models"],
+            cwd: "/",
+            env: Some(&grok_catalog::environment()),
+            timeout_ms: 5_000,
+            max_buffer: 8 * 1024 * 1024,
+        }) {
+            Err(err) => json!({"unavailable":format!("grok models failed: {}",err.message)}),
+            Ok(output) => listing(parse_grok_model_listing(&output), "grok models"),
+        }
+    }
+}
+
+fn is_grok_listing(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == "Available models:")
+        && output.lines().any(|line| {
+            line.starts_with("Default model:")
+                || matches!(
+                    line.trim(),
+                    "- default" | "* default" | "* default (default)"
+                )
+        })
+}
+
+pub fn parse_grok_model_listing(output: &str) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    output
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "Available models:")
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .take_while(|line| matches!(line.as_bytes(), [b'-' | b'*', b' ' | b'\t', ..]))
+        .filter_map(|line| {
+            let item = line[1..].trim();
+            let id = item.strip_suffix(" (default)").map_or(item, str::trim_end);
+            (!matches!(id, "default" | "constructor" | "prototype") && valid(id) && seen.insert(id))
+                .then(|| model(id, ""))
+        })
+        .collect()
+}
+
 pub struct AntigravityModelProbe<'a>(pub &'a dyn CommandRunner);
 impl ProviderModelProbe for AntigravityModelProbe<'_> {
     fn list(&self, provider: &str) -> Value {
@@ -105,6 +163,7 @@ impl ProviderModelProbe for AntigravityModelProbe<'_> {
 pub struct OrchestratorModelProbe<'a> {
     pub codex: &'a dyn ProviderModelProbe,
     pub cursor: &'a dyn ProviderModelProbe,
+    pub grok: &'a dyn ProviderModelProbe,
     pub antigravity: &'a dyn ProviderModelProbe,
 }
 impl ProviderModelProbe for OrchestratorModelProbe<'_> {
@@ -112,6 +171,7 @@ impl ProviderModelProbe for OrchestratorModelProbe<'_> {
         match provider {
             "codex" => self.codex.list(provider),
             "cursor" => self.cursor.list(provider),
+            "grok" => self.grok.list(provider),
             "antigravity" => self.antigravity.list(provider),
             _ => unavailable(provider),
         }
@@ -127,7 +187,7 @@ fn listing(models: Vec<Value>, name: &str) -> Value {
         json!({"models":models})
     }
 }
-fn valid(id: &str) -> bool {
+pub(super) fn valid(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
             .bytes()

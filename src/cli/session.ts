@@ -41,10 +41,18 @@ export function registerSessionCommands(program: Command, context: CliProgramCon
     });
 
   program.command("send")
+    .option("--when-ready <generation>", "require this active generation and an unattended input surface")
     .argument("<id>", "session UUID")
     .argument("<message>", "message to submit")
-    .action(async (sessionId: string, message: string) => {
-      await withClient((client) => client.request("session.submit", { sessionId, message }));
+    .action(async (sessionId: string, message: string, options: { whenReady?: string }) => {
+      const expectedGeneration = Number(options.whenReady);
+      if (options.whenReady !== undefined &&
+          (!/^[1-9]\d*$/u.test(options.whenReady) || !Number.isSafeInteger(expectedGeneration))) {
+        throw new Error("--when-ready requires a positive session generation");
+      }
+      const params = options.whenReady === undefined ? { sessionId, message }
+        : { sessionId, readyMessage: message, expectedGeneration };
+      await withClient((client) => client.request("session.submit", params));
     });
 
   program.command("stop")

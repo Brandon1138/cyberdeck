@@ -1,8 +1,11 @@
 import { realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { SessionRecord } from "../../domain/session.js";
+import { ANTIGRAVITY_READ_ONLY_SETTINGS, ANTIGRAVITY_REVIEW_SETTINGS } from "../../domain/permission-resolution.js";
 import type { CyberdeckMcpLaunch } from "../provider.js";
+import { hasReplyPort, relayServer, REPLY_SERVER, REPLY_TOOL } from "../relay-reply.js";
 import { noticeHookCommandLine, NOTICE_HOOK_TIMEOUT_SECONDS } from "../notice-hook-command.js";
+import { shellQuote } from "../shell-quote.js";
 import {
   sessionLaunchFilePath,
   writeSessionLaunchFile,
@@ -62,6 +65,11 @@ export async function writeAntigravityMcpHost(
   mcp: CyberdeckMcpLaunch,
   options: AntigravityMcpHostOptions = {},
 ): Promise<void> {
+  const reply = session.sandbox === "read-only" && hasReplyPort(session.cwd);
+  const allow = [
+    ...(session.kind ? [ANTIGRAVITY_CYBERDECK_MCP_PERMISSION] : []),
+    ...(reply ? [`mcp(${REPLY_SERVER}/${REPLY_TOOL})`] : []),
+  ];
   const hostRoot = join(MCP_HOST_ROOT, "host");
   const agentsRoot = join(hostRoot, ".agents");
   const rulesPath = join(agentsRoot, "rules", "AGENTS.md");
@@ -71,10 +79,10 @@ export async function writeAntigravityMcpHost(
       join(agentsRoot, "mcp_config.json"),
       `${JSON.stringify({
         mcpServers: {
-          [MCP_SERVER_KEY]: {
-            command: mcp.nodePath,
-            args: [mcp.cliPath, "mcp", "--actor-session", session.id],
-          },
+          ...(session.kind ? { [MCP_SERVER_KEY]: {
+            command: mcp.nodePath, args: [mcp.cliPath, "mcp", "--actor-session", session.id],
+          } } : {}),
+          ...(reply ? { [REPLY_SERVER]: relayServer(session.cwd, mcp) } : {}),
         },
       }, null, 2)}\n`,
       options,
@@ -104,9 +112,10 @@ export async function writeAntigravityMcpHost(
     join(MCP_HOST_ROOT, "settings.json"),
     `${JSON.stringify({
       trustedWorkspaces,
-      permissions: {
-        allow: [ANTIGRAVITY_CYBERDECK_MCP_PERMISSION],
-      },
+      ...(session.sandbox === "workspace-write" ? ANTIGRAVITY_REVIEW_SETTINGS : {
+        ...ANTIGRAVITY_READ_ONLY_SETTINGS,
+        permissions: { ...ANTIGRAVITY_READ_ONLY_SETTINGS.permissions, allow },
+      }),
     }, null, 2)}\n`,
     options,
   );
@@ -127,7 +136,9 @@ export async function writeAntigravityHooks(
   options: SessionLaunchFilesOptions = {},
 ): Promise<void> {
   const hooksRelPath = join(MCP_HOST_ROOT, "host", ".agents", "hooks.json");
-  if (session.kind === undefined || mcp === undefined || stateDirectory === undefined) {
+  const reply = mcp && session.sandbox === "read-only" && hasReplyPort(session.cwd)
+    ? relayServer(session.cwd, mcp) : undefined;
+  if ((session.kind === undefined && !reply) || mcp === undefined || stateDirectory === undefined) {
     await rm(sessionLaunchFilePath(session.id, hooksRelPath, options), { force: true });
     return;
   }
@@ -145,18 +156,25 @@ export async function writeAntigravityHooks(
     session.id,
     hooksRelPath,
     `${JSON.stringify({
-      cyberdeck: {
+      ...(reply ? { fleet_reply: { Stop: [{
+        type: "command", timeout: 30,
+        command: [reply.command, ...reply.args, "--agy-stop"].map(shellQuote).join(" "),
+      }] } } : {}),
+      ...(session.kind ? { cyberdeck: {
         SessionStart: [{
           type: "command",
           command: command("SessionStart", true),
           timeout: SESSION_START_HOOK_TIMEOUT_SECONDS,
         }],
+        ...(session.kind === "worker" ? { Stop: [{
+          type: "command", timeout: 10, command: command("Stop", true),
+        }] } : {}),
         PreInvocation: [{
           type: "command",
           command: command("PreInvocation", !orchestrator),
           timeout: NOTICE_HOOK_TIMEOUT_SECONDS,
         }],
-      },
+      } } : {}),
     }, null, 2)}\n`,
     options,
   );

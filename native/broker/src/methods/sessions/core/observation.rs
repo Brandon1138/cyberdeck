@@ -1,3 +1,7 @@
+mod antigravity;
+mod grok;
+mod managed;
+
 use super::*;
 use crate::runtime::observe::*;
 use std::os::unix::fs::MetadataExt;
@@ -280,6 +284,17 @@ impl SessionCore {
                 .lock()
                 .fallback_claimed(id, &input.provider, input.turn_number)
                 .map_err(store_err)?;
+        if matches!(input.provider.as_str(), "antigravity" | "grok")
+            && record["provider"] == input.provider
+            && let Some(result) = managed::observe(
+                self.root(),
+                input,
+                ledger["completedTurns"].as_u64().unwrap_or(0),
+                claimed,
+            )
+        {
+            return Ok(unpack(result, None));
+        }
         if !matches!(input.provider.as_str(), "codex" | "claude") {
             return Ok(unpack(
                 unavailable_host(

@@ -458,6 +458,30 @@ describe("WorkerTurnEngine", () => {
     expect(f.engine.canonicalTurns).toBe(0);
   });
 
+  it("identifies silence at the configured elapsed boundary and clears it on new progress", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let progress = 1;
+    const f = harness({}, { progressVersion: () => progress });
+    f.observations.activity = "awaiting-input";
+    f.engine.finishInitialization(false);
+    f.observations.activity = "working";
+    f.engine.appendOutput(Buffer.from("Working"));
+    vi.setSystemTime(119_999);
+    expect(f.engine.projectTruth().state).toBe("working");
+    for (const seconds of [120, 121, 3600]) {
+      vi.setSystemTime(seconds * 1000);
+      expect(f.engine.projectTruth()).toMatchObject({
+        state: "stalled", stallKind: "no-progress", stalledForSeconds: seconds,
+        terminal: false, completedTurns: 0,
+      });
+    }
+    progress++;
+    f.engine.appendOutput(Buffer.from("another file processed"));
+    expect(f.engine.projectTruth().state).toBe("working");
+    expect(f.engine.projectTruth().stallKind).toBeUndefined();
+  });
+
   it("reports no observed progress for a known busy turn, including without a token counter", () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);

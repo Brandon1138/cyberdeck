@@ -118,8 +118,69 @@ fn cursor_box(s: &str) -> bool {
 fn within(text: &str, from: usize, to: usize, bound: usize) -> bool {
     to >= from && to - from <= bound * 3 && units(&text[from..to]) <= bound
 }
+/// File decisions in interactive Auto require a complete, current two-row menu.
+/// Text from the diff cannot turn this into a workspace or MCP approval.
+pub(crate) fn antigravity_review(text: &str) -> Option<(usize, &str, &'static str, &'static str)> {
+    let end = text.trim_end();
+    let (body, footer) = end.rsplit_once("esc to cancel")?;
+    if footer.len() > 1440
+        || units(footer) > 360
+        || !footer.ends_with("⚑ 1 needs you · alt+[ agents")
+        || footer.contains('>')
+        || footer.contains("? for shortcuts")
+        || footer.chars().any(braille)
+    {
+        return None;
+    }
+    for (heading, yes, no, controls) in [
+        (
+            "Allow access to this file?",
+            "Yes, allow access",
+            "No, deny access",
+            "",
+        ),
+        (
+            "Accept this file edit?",
+            "Yes, accept this change",
+            "No, reject this change",
+            " · f full diff",
+        ),
+    ] {
+        let Some(at) = body.rfind(heading) else {
+            continue;
+        };
+        if body.len() - at > 1400 {
+            continue;
+        }
+        let menu = body[at..].split_whitespace().collect::<Vec<_>>().join(" ");
+        if menu != format!("{heading} > 1. {yes} 2. {no} ↑/↓ Navigate{controls}") {
+            continue;
+        }
+        let before = &body[..at];
+        let start = before.char_indices().rev().nth(649).map_or(0, |(i, _)| i);
+        let anchor = if heading.starts_with("Allow") {
+            "File access"
+        } else {
+            "Edit file"
+        };
+        let from = before[start..].rfind(anchor).map_or(start, |i| start + i);
+        return Some((at, &text[from..body.len() + "esc to cancel".len()], yes, no));
+    }
+    None
+}
 /// Return a byte index internally, translating to stream coordinates only for consumers.
 pub(super) fn blocked_byte(provider: &str, text: &str) -> Option<usize> {
+    if provider == "antigravity"
+        && let Some((at, ..)) = antigravity_review(text)
+    {
+        return Some(at);
+    }
+    if provider == "grok" {
+        return text
+            .trim_end()
+            .strip_suffix("Grok Build permission")
+            .map(str::len);
+    }
     let lower = text.to_ascii_lowercase();
     let mut last = None;
     let mut command = None;

@@ -1,0 +1,40 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { isDecision, pairedKey, verifyPairing } from "./pilot-dot.mjs";
+
+const script=fileURLToPath(new URL("./pilot-dot.mjs",import.meta.url));
+test("a private Dot key signs only a pairing proof with prove, never a launch",t=>{
+  const dir=mkdtempSync(join(tmpdir(),"dot-proof-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path=join(dir,"sign.pem");
+  const run=(mode,input="",file=path)=>JSON.parse(execFileSync(process.execPath,[script,mode,file],
+    {input,encoding:"utf8",stdio:["pipe","pipe","pipe"]}));
+  const nonce=randomBytes(32).toString("hex");
+  const key=run("pair");
+  assert.equal(statSync(path).mode&0o777,0o600);
+  assert.throws(()=>run("pair"));
+  assert.deepEqual(run("public"),key);
+  const proof=run("prove",nonce+"\n");
+  assert.equal(isDecision(proof),false);
+  const pair={publicKey:key.publicKey,armedAt:1};
+  assert.equal(verifyPairing(pair,nonce,proof),key.keyId);
+  assert.throws(()=>verifyPairing(pair,"a".repeat(64),proof));
+  assert.throws(()=>verifyPairing(pair,nonce,{...proof,quote:"yes"}));
+  assert.throws(()=>verifyPairing(pair,nonce,{...proof,signature:"A".repeat(86)}));
+  assert.throws(()=>pairedKey({...pair,publicKey:pair.publicKey+"="}));
+  assert.throws(()=>run("prove",JSON.stringify({quote:"yes"})));
+  assert.throws(()=>run("decide",JSON.stringify(proof)));
+  chmodSync(path,0o644);
+  assert.throws(()=>run("prove",nonce));
+  chmodSync(path,0o600);
+  symlinkSync(path,join(dir,"link"));
+  assert.throws(()=>run("prove",nonce,join(dir,"link")));
+  linkSync(path,join(dir,"another"));
+  assert.throws(()=>run("prove",nonce));
+});

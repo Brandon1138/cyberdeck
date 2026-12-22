@@ -83,7 +83,7 @@ describe("terminal replay semantics", () => {
   });
 
   it.each(PROVIDER_SCREENS)("keeps unsupported $provider screen edits unknown until a full clear", ({ provider, idle, working }) => {
-    const unsupported = redraw(idle) + "\u001b[1P";
+    const unsupported = redraw(idle) + "\u001b[1@";
     expect(providerTerminalActivity(provider, unsupported)).toBe("unknown");
     expect(providerTerminalActivity(provider, unsupported + redraw(working))).toBe("working");
   });

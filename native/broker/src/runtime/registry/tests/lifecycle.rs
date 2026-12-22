@@ -1,6 +1,57 @@
 use super::*;
 
 #[tokio::test]
+async fn guarded_delivery_waits_for_a_stable_composer_and_fences_control_and_generation() {
+    const OPEN: &str = "\x1b[2J\x1b[H> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n? for shortcuts auto · Gemini Neon · high";
+    for mode in ["changed", "controlled", "open", "modal"] {
+        let (reg, p, _) = fixture();
+        reg.register_adapter(Arc::new(AdapterFake {
+            provider: Some("antigravity"),
+            ..Default::default()
+        }));
+        let session = reg.session(ID).unwrap();
+        {
+            let mut r = session.lock();
+            r.record["generation"] = 1.into();
+            r.record["provider"] = "antigravity".into();
+        }
+        let pending = reg.submit_guarded(ID, None, "exact request", 1);
+        let event = async {
+            p.emit(OPEN);
+            sleep(Duration::from_millis(120)).await;
+            assert!(p.writes.lock().is_empty());
+            match mode {
+                "changed" => session.lock().record["generation"] = 2.into(),
+                "controlled" => {
+                    reg.attach(ID, "human", AttachmentMode::Control, sink())
+                        .await
+                        .unwrap();
+                }
+                "modal" => session.lock().record["attentionState"] = "needs-input".into(),
+                _ => {
+                    p.emit("\x1b[2J\x1b[HLoading…");
+                    sleep(Duration::from_millis(540)).await;
+                    assert!(p.writes.lock().is_empty());
+                    p.emit(OPEN);
+                }
+            }
+        };
+        let (result, _) = tokio::join!(pending, event);
+        match mode {
+            "changed" => assert_eq!(result.unwrap_err().code, "SESSION_NOT_ACTIVE"),
+            "controlled" => assert_eq!(result.unwrap_err().code, "NOT_SESSION_CONTROLLER"),
+            "modal" => assert_eq!(result.unwrap_err().code, "SESSION_BUSY"),
+            _ => {
+                result.unwrap();
+                assert_eq!(&*p.writes.lock(), &[Bytes::from_static(b"exact request\r")]);
+                continue;
+            }
+        }
+        assert!(p.writes.lock().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn serialized_retirement_commits_once_and_gap_fails_closed() {
     let (registry, p, effects) = fixture();
     p.emit(IDLE);
