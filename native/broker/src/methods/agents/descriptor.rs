@@ -337,5 +337,5 @@ pub(super) fn descriptor(provider: &str, tail: &str) -> Value {
 
 fn descriptor_value(provider: &str, kind: &str, evidence: &str, options: Vec<Value>) -> Value {
     let hash = hex::encode(Sha256::digest(format!("{provider}\0{kind}\0{evidence}")));
-    json!({"provider":provider,"kind":kind,"fingerprint":&hash[..16],"evidence":jsjson::utf16_slice(&evidence,0,Some(1000)),"answers":options})
+    json!({"provider":provider,"kind":kind,"fingerprint":&hash[..16],"evidence":jsjson::utf16_slice(evidence,0,Some(1000)),"answers":options})
 }

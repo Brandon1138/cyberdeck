@@ -83,73 +83,6 @@ pub(super) fn native_activity(
         "providerTurnId":target,"occurredAt":time}))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::contract::ObservedWorkerTurn;
-    #[test]
-    fn exact_foreground_result_can_precede_a_newer_prompt_but_never_an_abort_of_itself() {
-        let stamp = "2026-12-15T00:00:00.222Z";
-        let proof = json!({"nativeSessionId":"n","providerTurnId":"one","acknowledgedAt":stamp});
-        let created = json!(stamp);
-        let data = json!({"nativeSessionId":"n","nativeTimestampKnown":true});
-        let mut obs = WorkerTurnObservation {
-            native_session_id: Some("n".into()),
-            native_source_available: Some(true),
-            native_activity: Some("working".into()),
-            native_activity_evidence: Some(json!({"kind":"task_started","nativeSessionId":"n",
-                "providerTurnId":"two","occurredAt":"2026-12-15T00:00:00.223Z"})),
-            turns: vec![ObservedWorkerTurn {
-                provider_turn_id: "one".into(),
-                provider_occurred_at: stamp.into(),
-                transport: "provider-native".into(),
-                text: "done".into(),
-                data: Some(data.clone()),
-            }],
-            ..Default::default()
-        };
-        let mut ledger = data;
-        ledger["semanticTurnId"] = "codex:one".into();
-        ledger["transport"] = "provider-native".into();
-        ledger["providerOccurredAt"] = stamp.into();
-        let stored = || Some(json!({"turns":[{"data":ledger}]}));
-        let resolve =
-            |o: &WorkerTurnObservation| native_activity(o, &created, Some(&proof), stored);
-        assert_eq!(
-            native_activity(&obs, &created, None, || None).unwrap()["providerTurnId"],
-            "two"
-        );
-        assert_eq!(resolve(&obs).unwrap()["providerTurnId"], "one");
-        // A contradictory native record is definitive, even with a positive ledger.
-        for (field, value) in [
-            ("nativeTimestampKnown", json!(false)),
-            ("nativeSessionId", json!("other")),
-            ("outcome", json!("cancelled")),
-        ] {
-            let mut other = obs.clone();
-            other.turns[0].data.as_mut().unwrap()[field] = value;
-            assert!(resolve(&other).is_none());
-        }
-        obs.turns.clear();
-        assert_eq!(resolve(&obs).unwrap()["occurredAt"], stamp);
-        assert!(native_activity(&obs, &created, Some(&proof), || None).is_none());
-        obs.native_activity = Some("idle".into());
-        obs.native_activity_evidence = Some(json!({"kind":"turn_aborted","nativeSessionId":"n",
-            "providerTurnId":"one","occurredAt":stamp}));
-        assert!(resolve(&obs).is_none());
-        obs.turns.push(ObservedWorkerTurn {
-            provider_turn_id: "one".into(),
-            provider_occurred_at: stamp.into(),
-            transport: "provider-native".into(),
-            text: String::new(),
-            data: Some(
-                json!({"nativeSessionId":"n","nativeTimestampKnown":true,"outcome":"cancelled"}),
-            ),
-        });
-        assert_eq!(resolve(&obs).unwrap()["kind"], "turn_aborted");
-    }
-}
-
 impl Control {
     pub(super) fn begin_foreground(&self, who: &Value, id: &str) -> Option<Value> {
         let reg = self.registry().ok()?;
@@ -245,5 +178,72 @@ impl Control {
             remove(&mut n["transition"], "adoptionDeferred");
             self.phase(n, "reconciling")
         })?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::contract::ObservedWorkerTurn;
+    #[test]
+    fn exact_foreground_result_can_precede_a_newer_prompt_but_never_an_abort_of_itself() {
+        let stamp = "2026-12-15T00:00:00.222Z";
+        let proof = json!({"nativeSessionId":"n","providerTurnId":"one","acknowledgedAt":stamp});
+        let created = json!(stamp);
+        let data = json!({"nativeSessionId":"n","nativeTimestampKnown":true});
+        let mut obs = WorkerTurnObservation {
+            native_session_id: Some("n".into()),
+            native_source_available: Some(true),
+            native_activity: Some("working".into()),
+            native_activity_evidence: Some(json!({"kind":"task_started","nativeSessionId":"n",
+                "providerTurnId":"two","occurredAt":"2026-12-15T00:00:00.223Z"})),
+            turns: vec![ObservedWorkerTurn {
+                provider_turn_id: "one".into(),
+                provider_occurred_at: stamp.into(),
+                transport: "provider-native".into(),
+                text: "done".into(),
+                data: Some(data.clone()),
+            }],
+            ..Default::default()
+        };
+        let mut ledger = data;
+        ledger["semanticTurnId"] = "codex:one".into();
+        ledger["transport"] = "provider-native".into();
+        ledger["providerOccurredAt"] = stamp.into();
+        let stored = || Some(json!({"turns":[{"data":ledger}]}));
+        let resolve =
+            |o: &WorkerTurnObservation| native_activity(o, &created, Some(&proof), stored);
+        assert_eq!(
+            native_activity(&obs, &created, None, || None).unwrap()["providerTurnId"],
+            "two"
+        );
+        assert_eq!(resolve(&obs).unwrap()["providerTurnId"], "one");
+        // A contradictory native record is definitive, even with a positive ledger.
+        for (field, value) in [
+            ("nativeTimestampKnown", json!(false)),
+            ("nativeSessionId", json!("other")),
+            ("outcome", json!("cancelled")),
+        ] {
+            let mut other = obs.clone();
+            other.turns[0].data.as_mut().unwrap()[field] = value;
+            assert!(resolve(&other).is_none());
+        }
+        obs.turns.clear();
+        assert_eq!(resolve(&obs).unwrap()["occurredAt"], stamp);
+        assert!(native_activity(&obs, &created, Some(&proof), || None).is_none());
+        obs.native_activity = Some("idle".into());
+        obs.native_activity_evidence = Some(json!({"kind":"turn_aborted","nativeSessionId":"n",
+            "providerTurnId":"one","occurredAt":stamp}));
+        assert!(resolve(&obs).is_none());
+        obs.turns.push(ObservedWorkerTurn {
+            provider_turn_id: "one".into(),
+            provider_occurred_at: stamp.into(),
+            transport: "provider-native".into(),
+            text: String::new(),
+            data: Some(
+                json!({"nativeSessionId":"n","nativeTimestampKnown":true,"outcome":"cancelled"}),
+            ),
+        });
+        assert_eq!(resolve(&obs).unwrap()["kind"], "turn_aborted");
     }
 }
