@@ -41,13 +41,11 @@ impl Live {
         if kind == "workspace-trust"
             && answer == "trust"
             && matches!(text(&r["provider"]), "claude" | "codex")
-        {
-            if r["executor"] == "orbstack-container"
+            && (r["executor"] == "orbstack-container"
                 || crate::methods::sessions::core::wire::trust_root(text(&r["cwd"])).as_deref()
-                    != Some(root.as_ref())
-            {
-                return Ok(Some("Folder trust requires the exact private checkout with no local provider settings or hooks. Inspect this folder as the operator.".into()));
-            }
+                    != Some(root.as_ref()))
+        {
+            return Ok(Some("Folder trust requires the exact private checkout with no local provider settings or hooks. Inspect this folder as the operator.".into()));
         }
         Ok((!self.modal_granted(&root)?).then(||format!("No operator modal-answer grant covers {root}. The operator can review it with `cyberdeck modal-answers status --root <primary-repository>`.")))
     }

@@ -193,15 +193,16 @@ async fn claude_auto_guest_refuses_a_writable_mount_for_read_only() {
         req.record["provider"] = "claude".into();
         req.launch.executable = "claude".into();
         req.launch.args = vec!["--permission-mode".into(), "auto".into()];
-        let mut inspection = docker.inspection.lock();
-        let mount = inspection["Mounts"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|m| m["Destination"] == "/workspace")
-            .unwrap();
-        mount["RW"] = writable.into();
-        drop(inspection);
+        {
+            let mut inspection = docker.inspection.lock();
+            let mount = inspection["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|m| m["Destination"] == "/workspace")
+                .unwrap();
+            mount["RW"] = writable.into();
+        }
         let result = backend.prepare(req).await;
         if writable {
             assert_eq!(result.err().unwrap().code, "CONTAINER_BOUNDARY_MISMATCH");
