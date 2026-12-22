@@ -93,7 +93,7 @@
       "execution": {
         "host": {
           "status": "supported",
-          "reason": "unchanged host launch, resume and permission flags; regression tests"
+          "reason": "native Auto on start and resume. Host read-only is unsupported. Verified with fixtures."
         },
         "container": {
           "status": "unproved",
@@ -134,11 +134,11 @@
         "max"
       ],
       "approvalModes": [
-        "prompt",
         "auto"
       ],
       "modelIdRule": "haiku, sonnet, opus, and fable are provider-native Claude aliases.",
       "notes": [
+        "Claude uses native Auto only. Default workspace-write. Read-only requires an OrbStack worker with a read-only workspace mount.",
         "Fable requires the operator-controlled worker.start.fable grant for autonomous delegation.",
         "An explicit model is required."
       ]

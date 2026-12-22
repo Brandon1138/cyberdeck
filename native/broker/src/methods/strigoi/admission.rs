@@ -43,6 +43,17 @@ impl Admission {
     pub(super) fn reopen(&self, who: &Value) {
         self.gates.lock().closed.remove(&key(who));
     }
+    /// Maintenance is operator-driven. Refuse rather than waiting on a
+    /// mutation while holding the final binding authority.
+    pub(super) fn try_freeze(&self, who: &Value) -> bool {
+        let key = key(who);
+        let mut gates = self.gates.lock();
+        if gates.closed.contains(&key) || gates.active.contains_key(&key) {
+            return false;
+        }
+        gates.closed.insert(key);
+        true
+    }
     pub(super) fn drain(&self, who: &Value) -> bool {
         let key = key(who);
         let mut gates = self.gates.lock();

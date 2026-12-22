@@ -85,9 +85,10 @@ export const WORKER_PROVIDER_CAPABILITIES: readonly WorkerProviderCapability[] =
     execution: PROVIDER_EXECUTION_SUPPORT.claude,
     models: ["haiku", "sonnet", "opus", "fable"],
     efforts: ["low", "medium", "high", "xhigh", "max"],
-    approvalModes: ["prompt", "auto"],
+    approvalModes: ["auto"],
     modelIdRule: "haiku, sonnet, opus, and fable are provider-native Claude aliases.",
     notes: [
+      "Claude uses native Auto only. Default workspace-write. Read-only requires an OrbStack worker with a read-only workspace mount.",
       "Fable requires the operator-controlled worker.start.fable grant for autonomous delegation.",
       "An explicit model is required.",
     ],

@@ -88,7 +88,8 @@ impl BrokerServer {
                     let drain = self.drain.subscribe();
                     self.clients.spawn(async move {
                         // A reset or broken pipe is confined to this peer.
-                        let _ = connection::serve(stream, registry, shutdown, drain).await;
+                        let peer = crate::runtime::process::resident::peer(&stream);
+                        let _ = connection::serve_peer(stream, registry, shutdown, drain, peer).await;
                     });
                 }
             }

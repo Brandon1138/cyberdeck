@@ -38,6 +38,10 @@ export interface ProviderAdapter {
    * Used for modes such as Composer `/run-everything`, which have no launch flag.
    */
   deferInitialPrompt?(session: SessionRecord): boolean;
+  /** Reject unsupported boundaries before provisioning or retiring an old generation. */
+  validateSandbox?(session: Pick<SessionRecord, "sandbox" | "executor" | "kind">): void;
+  /** Observe the new process before publishing either a start or a resume. */
+  verifyLaunch?(terminal: Pick<ProviderSessionTerminal, "snapshot" | "wait">): Promise<void>;
   /**
    * Provider-native setup after PTY creation and before a deferred initial prompt.
    * Implementations must verify resulting state and clean up any modal input on failure.

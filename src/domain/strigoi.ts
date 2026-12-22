@@ -88,6 +88,13 @@ export const StrigoiTransitionSchema = z.object({
   foregroundAdoption: z.object({
     receiptId: z.string().min(1), nativeSessionId: z.string().min(1), providerTurnId: z.string().min(1),
     startedAt: z.iso.datetime(), acknowledgedAt: z.iso.datetime(), completedAt: z.iso.datetime().optional(),
+    /** One same-conversation follow-up. Never contains launch payloads or approval material. */
+    continuation: z.object({
+      id: z.uuid(), bindingHash: z.string().regex(/^[a-f0-9]{64}$/),
+      blocked: z.enum(["worker.start", "orchestrator.create", "both"]),
+      status: z.enum(["pending", "unknown", "rendered", "refused", "cancelled"]),
+      startedAt: z.iso.datetime().optional(),
+    }).strict().optional(),
   }).strict().optional(),
   supersededBy: z.string().optional(),
   /** Consecutive replacements before a usable recovery boundary; survives broker restart. */

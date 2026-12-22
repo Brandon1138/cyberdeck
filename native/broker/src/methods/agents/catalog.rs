@@ -399,6 +399,9 @@ fn injected_model_probes_are_cached_and_isolated() {
     };
     let all = worker.all(false);
     assert!(Arc::ptr_eq(&all, &worker.all(false)));
+    let claude = all.iter().find(|c| c["provider"] == "claude").unwrap();
+    assert_eq!(claude["approvalModes"], json!(["auto"]));
+    assert!(claude["notes"][0].as_str().unwrap().contains("read-only"));
     let cursor = all.iter().find(|c| c["provider"] == "cursor").unwrap();
     assert_eq!(cursor["source"], "provider-query");
     assert_eq!(cursor["models"], json!(["custom-model"]));

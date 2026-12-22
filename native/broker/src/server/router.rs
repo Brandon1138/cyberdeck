@@ -17,6 +17,7 @@ const PUSH_CAPACITY: usize = 16;
 #[derive(Clone)]
 pub struct Connection {
     pub id: Uuid,
+    pub(crate) operator_peer: Option<u32>,
     events: mpsc::Sender<ServerFrame>,
 }
 
@@ -26,6 +27,7 @@ impl Connection {
         (
             Self {
                 id: Uuid::new_v4(),
+                operator_peer: None,
                 events,
             },
             rx,
@@ -154,6 +156,7 @@ impl MethodRegistry {
                 catalog,
                 records,
                 ceiling,
+                paths.broker_socket_path.clone(),
             )?;
             registry.session_io = Some(crate::methods::session_io::register(
                 &mut registry,

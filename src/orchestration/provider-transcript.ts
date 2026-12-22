@@ -33,6 +33,33 @@ export interface ProviderResultTarget {
   turnNumber: number;
   cwd: string;
   createdAt: string;
+  orchestratorGeneration?: number;
+  initialInstructionId?: string | undefined;
+  initialText?: string;
+}
+
+/**
+ * Private Stop/ACP proof shared with native sessions/core/observation/managed.rs.
+ * The launch config or hook fixes generation and instruction ID. The hash covers
+ * the actual user request before Grok adds role instructions, or Antigravity's
+ * trimmed lastUserInput checked against its wrapped USER_INPUT transcript.
+ */
+export function orchestratorProof(provider: "antigravity" | "grok", generation: number, turn: number,
+  instructionId?: string, message?: string) {
+  if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("Invalid result generation");
+  if (turn !== 1 || instructionId === undefined) return { provider, generation };
+  if (generation !== 1 || !uuid.test(instructionId) || !message?.trim()) throw new Error("Invalid launch result");
+  return { provider, generation, instructionId,
+    requestSha256: hash(Buffer.from(provider === "antigravity" ? message.trim() : message)) };
+}
+
+export function matchesResult(provider: "antigravity" | "grok", target: ProviderResultTarget,
+  proof: Record<string, unknown>): boolean {
+  const generation = target.orchestratorGeneration;
+  if (generation === undefined) return proof["generation"] === undefined && proof["provider"] === undefined;
+  const expected = orchestratorProof(provider, generation, target.turnNumber, target.initialInstructionId, target.initialText);
+  return expected.provider === proof["provider"] && expected.generation === proof["generation"]
+    && expected.instructionId === proof["instructionId"] && expected.requestSha256 === proof["requestSha256"];
 }
 
 export function pendingResult(provider: "antigravity" | "grok", { sessionId, turnNumber }: ProviderResultTarget): WorkerTurnObservation {
@@ -41,10 +68,14 @@ export function pendingResult(provider: "antigravity" | "grok", { sessionId, tur
 
 export function completedResult(base: WorkerTurnObservation, result: {
   id: string; kind: "Stop" | "end_turn"; nativeSessionId: string; occurredAt: string; text: string;
-}): WorkerTurnObservation {
+}, target: ProviderResultTarget): WorkerTurnObservation {
   const { id, kind, nativeSessionId, occurredAt, text } = result;
+  const identity = target.orchestratorGeneration === undefined ? {} : {
+    generation: target.orchestratorGeneration,
+    ...(target.turnNumber === 1 && target.initialInstructionId ? { instructionId: target.initialInstructionId } : {}),
+  };
   return { ...base, nativeSessionId, nativeSourceAvailable: true, nativeSourceStatus: "available",
     nativeActivity: "idle", nativeActivityEvidence: { id, kind, nativeSessionId, providerTurnId: id, occurredAt },
     turns: [{ providerTurnId: id, providerOccurredAt: occurredAt, text,
-      transport: "provider-native", data: { nativeSessionId, nativeActivityId: id, nativeTimestampKnown: true } }] };
+      transport: "provider-native", data: { nativeSessionId, nativeActivityId: id, nativeTimestampKnown: true, ...identity } }] };
 }

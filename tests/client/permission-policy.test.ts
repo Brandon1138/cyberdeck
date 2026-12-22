@@ -27,28 +27,18 @@ describe("provider permission policy resolution", () => {
       });
   });
 
-  it("resolves Claude normal and auto modes without hiding sandbox-specific native mode", () => {
-    expect(resolveProviderPermission("claude", "permissioned", "read-only"))
-      .toMatchObject({
+  it.each(["permissioned", "automatic"] as const)("resolves Claude %s to native Auto only", (policy) => {
+    expect(resolveProviderPermission("claude", policy, "read-only"))
+      .toMatchObject({ ok: false, message: expect.stringContaining("read-only") });
+    expect(resolveProviderPermission("claude", policy, "workspace-write"))
+      .toEqual({
         ok: true,
         value: {
-          nativeMode: "normal permissioned mode",
-          launchArguments: ["--permission-mode", "plan"],
-        },
-      });
-    expect(resolveProviderPermission("claude", "permissioned", "workspace-write"))
-      .toMatchObject({
-        ok: true,
-        value: {
-          launchArguments: ["--permission-mode", "manual"],
-        },
-      });
-    expect(resolveProviderPermission("claude", "automatic", "workspace-write"))
-      .toMatchObject({
-        ok: true,
-        value: {
+          provider: "claude",
+          policy: "automatic",
           nativeMode: "auto mode",
           launchArguments: ["--permission-mode", "auto"],
+          application: { kind: "approval-mode", value: "auto" },
         },
       });
   });

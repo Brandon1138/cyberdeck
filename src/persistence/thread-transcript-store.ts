@@ -216,7 +216,10 @@ export class ThreadTranscriptStore implements WorkerTurnTranscriptPort {
     await this.hydrateWorkerLedger(input.sessionId);
     const completed = this.completionLedgers.get(input.sessionId)?.completedTurns ?? 0;
     const observe = input.provider === "antigravity" ? observeAntigravityTurn : input.provider === "grok" ? observeGrokTurn : undefined;
-    const result = await observe?.(this.stateDirectory, input, completed);
+    const launch = input.orchestratorGeneration !== undefined && input.turnNumber === 1
+      ? this.initialInstructions.get(input.sessionId) : undefined;
+    const result = await observe?.(this.stateDirectory, launch?.text !== undefined && launch.id === input.initialInstructionId
+      ? { ...input, initialText: launch.text } : input, completed);
     if (result !== undefined) return result;
     let native: NativeTurnRead;
     try {

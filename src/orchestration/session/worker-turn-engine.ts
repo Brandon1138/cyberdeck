@@ -1,7 +1,7 @@
 import { WorkerTruthObservation } from "../../domain/worker-truth-observation.js";
 import { workerDeliveryHold } from "./worker-delivery-hold.js";
 import type { ModalAnswerAttempt } from "../../domain/modal-descriptor.js";
-import { answerWorkerModal } from "./worker-modal-answer.js";
+import { StartupModal } from "./worker-modal-answer.js";
 import type { SessionRecord } from "../../domain/session.js";
 import {
   providerLimitFromTermination,
@@ -69,6 +69,7 @@ export class WorkerTurnEngine {
   private readonly replay: ReplayObservation;
   private activity: ReturnType<WorkerTurnObservationPort["activity"]> = "unknown";
   private observedWorking = false;
+  private readonly startupModal = new StartupModal();
   private readonly inputReadiness: WorkerInputReadiness;
   private readonly nativeActivity: NativeTurnActivity;
   private readonly completionLedger = new WorkerCompletionLedger();
@@ -225,6 +226,7 @@ export class WorkerTurnEngine {
 
   /** Reset only the replay observation when a new process generation is adopted. */
   resetReplay(replay: string): void {
+    this.startupModal.reset();
     this.replay.reset(replay);
     this.inputReadiness.reset();
   }
@@ -466,15 +468,15 @@ export class WorkerTurnEngine {
   }
 
   private currentModalDescriptor() {
-    return observeWorkerModal(this.record.provider, this.composer, this.activity, this.replay, this.options.effects.hasRuntime?.());
+    const modal = observeWorkerModal(this.record.provider, this.composer, this.activity, this.replay, this.options.effects.hasRuntime?.());
+    return this.startupModal.bind(this.record, modal, this.replay, this.completedTurnCount === 0
+      && this.inputReadiness.pending && !this.observedWorking && !this.options.effects.stopRequested?.());
   }
 
   answerModal(request: { fingerprint: string; answer: string }): ModalAnswerAttempt {
     this.observeComposer();
-    return answerWorkerModal(this.record.provider, this.currentModalDescriptor(), request, {
-      write: (keys) => this.options.effects.write(keys),
-      resetStallObservation: () => this.resetStallObservation(),
-    });
+    return this.startupModal.answer(this.record.provider, this.currentModalDescriptor(), request,
+      keys => this.options.effects.write(keys), () => this.resetStallObservation());
   }
 
   waitResult(completionTarget: number, maxResultChars = 1_200): WorkerResultSnapshot {

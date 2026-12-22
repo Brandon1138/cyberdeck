@@ -124,6 +124,240 @@ async fn enqueue(core: &SessionCore, id: &str, message: &str) -> Value {
         .unwrap()
 }
 
+fn claude_answer(root: &Path, id: &str, n: u64) {
+    use std::io::Write;
+    let project = root
+        .join("projects")
+        .join(store::transcript_lines::claude_project_slug(
+            root.to_str().unwrap(),
+        ));
+    fs::create_dir_all(&project).unwrap();
+    let mut transcript = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(project.join(format!("{id}.jsonl")))
+        .unwrap();
+    for frame in [
+        json!({"type":"assistant","timestamp":now(),"message":{"id":format!("msg_{n}"),
+            "role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":format!("answer {n}")}]}}),
+        json!({"type":"system","subtype":"turn_duration","timestamp":now()}),
+    ] {
+        writeln!(transcript, "{frame}").unwrap();
+    }
+}
+
+const CLAUDE_TRUST: &str = "\x1b[2J\x1b[HQuick safety check: Is this a project you created or one you trust?\r\n❯ No, exit\r\n  Yes, I trust this folder\r\nEnter to confirm · Esc to cancel";
+const CLAUDE_READY: &str =
+    "\x1b[2J\x1b[Hanswer\r\n──────────\r\n❯ \r\n──────────\r\n⏵⏵ auto mode on (shift+tab to cycle)";
+
+#[tokio::test]
+async fn claude_post_turn_receipt_waits_for_current_prompt_and_releases_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reg = registry(root);
+    let core = reg.sessions().unwrap();
+    let live = core.registry();
+    let process = Arc::new(Terminal::default());
+    let mut row = retained(root);
+    row["kind"] = "orchestrator".into();
+    row["initialInstructionId"] = Uuid::new_v4().to_string().into();
+    let id = text(&row["id"]);
+    let session = live.insert(row.clone(), true).unwrap();
+    let epoch = live.adopt(id, process.clone()).unwrap();
+    live.finish_initialization(id, true).unwrap();
+    live.persist(&session).await.unwrap();
+    process.emit(CLAUDE_TRUST);
+    assert_eq!(core.worker_truth(id).unwrap()["state"], "blocked-modal");
+    // Resolution and a real first response precede the end of a synchronized repaint.
+    process.emit("\x1b[?2026h\x1b[2J\x1b[Hanswer 1\r\n❯ \r\n? for shortcuts");
+    session.lock().readiness.started_at = tokio::time::Instant::now() - Duration::from_secs(90);
+    assert_eq!(core.worker_truth(id).unwrap()["state"], "stalled");
+    claude_answer(root, id, 1);
+    core.stage(Stage::Reconcile, session.clone(), epoch)
+        .await
+        .unwrap();
+    let truth = core.worker_truth(id).unwrap();
+    assert_eq!(truth["canonicalTurns"], 1, "{truth}");
+    assert_eq!(truth["pendingInstructions"], 0);
+    assert_eq!(truth["state"], "unknown", "{truth}");
+    assert_eq!(truth["inputReadiness"], "unconfirmed");
+    assert_eq!(truth["lastConfirmed"]["state"], "stalled");
+    assert!(text(&truth["detail"]).contains("redraw"), "{truth}");
+    assert!(truth.get("stallKind").is_none());
+    assert!(!live.ready_for_instruction(id).await.unwrap());
+    let wait = core
+        .wait_for_worker_results(&[(id.into(), 1)], Duration::ZERO, 1000)
+        .await
+        .unwrap();
+    let result = &wait["results"][0];
+    assert_eq!(result["status"], "completed", "{wait}");
+    assert_eq!(result["text"], "answer 1");
+    assert_eq!(result["provenance"], "provider-transcript");
+
+    let sent = enqueue(&core, id, "follow up").await;
+    let instruction = text(&sent["id"]);
+    let current = || {
+        store::InstructionStore::new(root)
+            .get(instruction)
+            .unwrap()
+            .unwrap()
+    };
+    until(|| current()["status"] == "queued").await;
+    assert_eq!(current()["holdReason"], "provider-starting");
+    assert!(text(&current()["holdDetail"]).contains("redraw"));
+    assert_eq!(
+        core.worker_truth(id).unwrap()["inputReadiness"],
+        "delivery-held"
+    );
+    assert!(process.writes.lock().is_empty());
+    // A generation-guarded unattended reply must not bypass the same hold.
+    let reply = live.submit_guarded(id, None, "guarded", row["generation"].as_u64().unwrap());
+    assert!(timeout(Duration::from_millis(50), reply).await.is_err());
+    assert!(process.writes.lock().is_empty());
+    process.emit("\x1b[?2026l");
+    until(|| current()["status"] == "rendered").await;
+    assert_eq!(current()["expectedTurn"], 2);
+    assert_eq!(
+        process.writes.lock().as_slice(),
+        &[Bytes::from_static(b"follow up\x1b[13u")]
+    );
+    process.emit(CLAUDE_READY);
+    claude_answer(root, id, 2);
+    core.stage(Stage::Reconcile, session.clone(), epoch)
+        .await
+        .unwrap();
+    until(|| current()["status"] == "completed").await;
+    let ledger = core.ledger(id).unwrap();
+    assert_eq!(ledger["canonicalTurns"], 2);
+    assert_eq!(ledger["turns"][1]["text"], "answer 2");
+    // Native receipts are joined to the instruction by their durable ordinal.
+    let target = ledger["instructionTargets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["instructionId"] == instruction)
+        .unwrap();
+    assert_eq!(
+        target["expectedTurn"],
+        ledger["turns"][1]["data"]["turnNumber"]
+    );
+    assert_eq!(target["expectedTurn"], 2);
+    assert_eq!(target["renderedAt"], current()["renderedAt"]);
+    assert_eq!(ledger["turns"][1]["data"]["transport"], "provider-native");
+    assert_eq!(core.worker_truth(id).unwrap()["state"], "idle");
+    assert_eq!(process.writes.lock().len(), 1);
+    process.exit();
+    exited(live, id).await;
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_post_turn_earlier_ready_prompt_cannot_authorize_later_unknown_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reg = registry(root);
+    let core = reg.sessions().unwrap();
+    let live = core.registry();
+    let process = Arc::new(Terminal::default());
+    let row = retained(root);
+    let id = text(&row["id"]);
+    let session = live.insert(row.clone(), false).unwrap();
+    let epoch = live.adopt(id, process.clone()).unwrap();
+    live.finish_initialization(id, true).unwrap();
+    process.emit(CLAUDE_READY);
+    process.emit("\x1b[2J\x1b[HWorking… (esc to interrupt)\r\n❯ \r\n? for shortcuts");
+    claude_answer(root, id, 1);
+    core.stage(Stage::Reconcile, session.clone(), epoch)
+        .await
+        .unwrap();
+    // A native receipt can arrive before Claude removes its busy indicator.
+    assert!(!live.ready_for_instruction(id).await.unwrap());
+    process.emit(CLAUDE_READY);
+    assert!(live.ready_for_instruction(id).await.unwrap());
+    for (frame, state) in [
+        ("\x1b[?2026", "unknown"),
+        ("h\x1b[2J\x1b[H❯ \r\n? for shortcuts", "unknown"),
+        ("\x1b[2J\x1b[HSign in to continue\x1b[?2026l", "unknown"),
+        (CLAUDE_TRUST, "blocked-modal"),
+        (
+            "\x1b[2J\x1b[H❯ human draft\r\n? for shortcuts",
+            "blocked-composer",
+        ),
+        (
+            "\x1b[2J\x1b[H❯ \r\ntab to queue message",
+            "blocked-composer",
+        ),
+        (
+            "\x1b[2J\x1b[H2 queued messages\r\n❯ \r\n? for shortcuts",
+            "blocked-composer",
+        ),
+        ("\x1b[2J\x1b[Hanswer 文\r\n❯ \r\n? for shortcuts", "unknown"),
+    ] {
+        process.emit(frame);
+        assert!(!live.ready_for_instruction(id).await.unwrap(), "{frame:?}");
+        let truth = core.worker_truth(id).unwrap();
+        assert_eq!(truth["state"], state, "{frame:?} {truth}");
+        if state == "unknown" {
+            assert_eq!(truth["inputReadiness"], "unconfirmed");
+            let detail = text(&truth["detail"]);
+            assert!(!detail.contains("Sign in") && !detail.contains("answer"));
+        }
+        assert!(process.writes.lock().is_empty());
+    }
+    process.emit(CLAUDE_READY);
+    assert!(live.ready_for_instruction(id).await.unwrap());
+    // Login and raw human input continue to go through the ordinary controller path.
+    process.emit("\x1b[2J\x1b[HSign in to continue");
+    live.attach(id, "human", AttachmentMode::Control, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    live.write(id, Some("human"), Bytes::from_static(b"\x1b"))
+        .await
+        .unwrap();
+    assert_eq!(
+        process.writes.lock().as_slice(),
+        &[Bytes::from_static(b"\x1b")]
+    );
+    process.exit();
+    exited(live, id).await;
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_post_turn_older_receipt_cannot_clear_newer_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reg = registry(root);
+    let core = reg.sessions().unwrap();
+    let live = core.registry();
+    let process = Arc::new(Terminal::default());
+    let mut row = retained(root);
+    row["initialInstructionId"] = Uuid::new_v4().to_string().into();
+    let id = text(&row["id"]);
+    let session = live.insert(row.clone(), true).unwrap();
+    let epoch = live.adopt(id, process.clone()).unwrap();
+    live.finish_initialization(id, true).unwrap();
+    claude_answer(root, id, 1);
+    // Native timestamps use wall-clock milliseconds. This work could be another turn.
+    sleep(Duration::from_millis(10)).await;
+    process.emit("\x1b[2J\x1b[HWorking… (esc to interrupt)");
+    process.emit(CLAUDE_READY);
+    core.stage(Stage::Reconcile, session.clone(), epoch)
+        .await
+        .unwrap();
+    let truth = core.worker_truth(id).unwrap();
+    assert_eq!(truth["canonicalTurns"], 1);
+    assert_eq!(truth["pendingInstructions"], 0);
+    assert_eq!(truth["state"], "unknown", "{truth}");
+    assert_eq!(truth["inputReadiness"], "unconfirmed");
+    assert!(text(&truth["detail"]).contains("work"), "{truth}");
+    assert!(!live.ready_for_instruction(id).await.unwrap());
+    assert!(process.writes.lock().is_empty());
+    process.exit();
+    exited(live, id).await;
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn acknowledgment_during_put_does_not_strand_the_next_instruction() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,12 +1,14 @@
 //! Durable Strigoi control. The provider wake is asynchronous in TypeScript:
 //! callers see the committed intent, not the result of a later launch.
 pub(super) mod admission;
+mod continuation;
 mod continuity;
 mod deadlines;
 mod foreground;
 mod launch;
 mod legacy;
 mod lifecycle;
+mod maintenance;
 mod recovery;
 mod runtime;
 mod succession;
@@ -78,8 +80,17 @@ pub trait Runtime: Send + Sync {
     fn owns(&self, _session: &str) -> bool {
         false
     }
+    fn maintenance_held(&self) -> bool {
+        false
+    }
+    fn stop_detached(&self, _state: &Value) -> Result<()> {
+        Ok(())
+    }
     fn wake_succession(&self) {}
     fn stop_owned(&self, state: &Value) -> Result<()> {
+        if self.maintenance_held() {
+            return self.stop_detached(state);
+        }
         if let Some(reg) = self.sessions() {
             for who in [&identity(state), &state["transition"]["successor"]] {
                 if let Some(id) = who["sessionId"].as_str()
@@ -134,6 +145,9 @@ pub fn register_with(
     ));
     if let Some(feed) = &registry.feed {
         let _ = feed.resident.set(Arc::downgrade(&service));
+    }
+    if let Some(core) = registry.sessions() {
+        maintenance::register(registry, service.clone(), core);
     }
     for method in METHODS {
         let service = service.clone();
@@ -237,6 +251,14 @@ impl Control {
         }
     }
     pub fn execute(&self, method: &str, raw: &(impl RequestParams + ?Sized)) -> MethodResult {
+        if self.runtime.maintenance_held()
+            && !matches!(
+                method,
+                "strigoi.inspect" | "strigoi.suspend" | "strigoi.disable"
+            )
+        {
+            return Err(code("STRIGOI_FROZEN"));
+        }
         let p = params::parse(method, raw)?;
         match method {
             "strigoi.inspect" => return self.inspect(),
@@ -363,6 +385,9 @@ impl Control {
                 return Ok(state);
             }
             state["desired"] = desired.into();
+            if desired != "enabled" {
+                continuation::cancel_pending(&mut state);
+            }
             if desired == "enabled" {
                 remove(&mut state, "hold");
                 if state["transition"].get("predecessor").is_none()
@@ -398,6 +423,9 @@ impl Control {
         let mutation = format!("renew:{id}");
         self.store.with_authority(|| {
             let mut state = self.read()?;
+            if self.runtime.maintenance_held() {
+                return Err(code("STRIGOI_FROZEN"));
+            }
             if let Some(who) = who {
                 self.actor(text(&who["sessionId"]), Some(who))?;
             }

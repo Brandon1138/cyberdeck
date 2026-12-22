@@ -53,6 +53,7 @@ function binding(sessionId: string, key: string, workspaceCwd?: string): Orchest
 
 interface FakeSession {
   id: string;
+  provider: "codex" | "claude";
   cwd: string;
   createdAt: string;
   executionState: string;
@@ -141,6 +142,7 @@ async function harness(options: {
   };
 
   const build = () => new WorkerControlService({
+    audit: { append: async () => undefined },
     coordination,
     registry: registry as never,
     orchestrators: { findBySessionId: async (id: string) => bindings.get(id) } as never,
@@ -186,6 +188,7 @@ async function harness(options: {
       const id = input.id ?? randomUUID();
       sessions.set(id, {
         id,
+        provider: "claude",
         cwd: "/repo/worktrees/w",
         createdAt: new Date(baseMs).toISOString(),
         executionState: "active",
@@ -1116,6 +1119,20 @@ describe("WorkerControlService answer_modal", () => {
     expect(bench.modalPresses).toEqual([]);
   });
 
+  it.each(["revoked", "different primary"])("refuses a trust decision when the second grant check reports %s", async change => {
+    let checks = 0;
+    const { bench, workerId, modal } = await blockedWorker(trustDescriptor(), {
+      evaluate: async () => ++checks === 1
+        ? { allowed: true, reason: "initial", root: "/repo" }
+        : { allowed: change !== "revoked", reason: change, root: change === "revoked" ? "/repo" : "/other" },
+    });
+    const result = await bench.control.control({ actorSessionId: ORC, action: "answer_modal", workerId,
+      fingerprint: modal.fingerprint, answer: "trust", reason: "test" });
+    expect(result.code).toBe("MODAL_POLICY_DENIED");
+    expect(checks).toBe(2);
+    expect(bench.modalPresses).toEqual([]);
+  });
+
   it("presses a policy-permitted answer and journals who answered which dialog", async () => {
     const { bench, workerId, modal } = await blockedWorker();
     bench.setModalAttempt({
@@ -1139,7 +1156,8 @@ describe("WorkerControlService answer_modal", () => {
     ]);
     // Policy saw the worker's own cwd and the descriptor's kind, nothing wider.
     expect(bench.policyEvaluations).toEqual([
-      { cwd: "/repo/worktrees/w", kind: "workspace-trust", sessionId: workerId, answer: "trust" },
+      { cwd: "/repo/worktrees/w", provider: "claude", kind: "workspace-trust", sessionId: workerId, answer: "trust" },
+      { cwd: "/repo/worktrees/w", provider: "claude", kind: "workspace-trust", sessionId: workerId, answer: "trust" },
     ]);
     // The durable journal names the dialog and the answer, beyond the renew's actor/reason audit.
     const audit = bench.coordination.listAudits(workerId)

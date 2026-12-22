@@ -1,9 +1,41 @@
 # Provider interactive prompts: inventory and disposition
 
-A worker parked on a provider's interactive prompt is invisible to autonomy: the truth engine says
-`blocked-modal`, no turn runs, no instruction is delivered, and — before this work — the only
-resolution was the operator walking to the pane. The MIK-141 incident is the canonical case: a
-Cursor worker sat behind "Workspace Trust Required" until a human pressed `a`.
+A startup dialog can block a worker or an Orc before the operator can reach it remotely.
+In MIK-141 a Cursor worker waited behind “Workspace Trust Required” until someone pressed `a`.
+The same failure can look like a stall or unsent composer text when detection misses a dialog.
+
+## Unattended startup
+
+Apply the [unattended operation requirement](control-plane.md#unattended-operation) to **both
+workers and Orcs**. A local keypress to clear routine startup is a failed acceptance run, even
+when the session goes on to answer correctly.
+
+On 2026-12-22, a Claude worker and a Claude Fleet Orc in a fresh temporary directory displayed
+“Trust this folder?” with “No, exit” and “Yes, I trust this folder”. Both reported `stalled`.
+The Codex Fleet Orc showed “Folder access” and “Trust this folder?” with “Trust and continue”
+but reported `blocked-composer`. All three reported `modalOpen: false`. There was no fingerprint
+or answer list for the controller. Both Claude sessions later answered. The operator also observed
+Plan on the Claude worker, a separate [mode selection failure](claude-adapter.md#auto-only-operation).
+The run did not establish a trust grant for the temporary directory.
+
+Use an authorized workspace when one fits the task. Where a grant covers isolated scratch
+workspaces, Cyberdeck should provision and verify the exact directory without asking again.
+Never trust a shared temporary root to cover its children.
+
+Test each provider and role from a fresh directory with local clients detached.
+
+1. With an applicable grant, prevent the exact prompt or answer it through the broker. Check the
+   provider, canonical path, live session, current selection and answer at decision time. Exercise
+   both initial selections and reordered choices. A bare Enter can exit Claude.
+2. With no grant, an unexpected path or changed dialog, leave trust unchanged. Expose a specific
+   remote decision or refusal even before the provider's own remote control is available. Preserve
+   the original instruction. Unknown prompts, logins, hooks and permission changes receive no
+   implicit approval from a launch request.
+3. Check that inspection and waits agree on the blocking prompt. After an authorized resolution,
+   verify one submission, one matching result and no pending instruction. Repeat on resume. Report
+   any manual intervention separately from the eventual reply.
+
+## Prompt inventory
 
 This document is the acceptance-item inventory: every known prompt surface per provider, what
 triggers it, and its disposition. Three dispositions exist:
@@ -16,12 +48,34 @@ triggers it, and its disposition. Three dispositions exist:
   (`src/domain/modal-descriptor.ts`) carried on worker truth, and an orchestrator holding the lease
   may press one *enumerated* answer through `worker_ctl answer_modal`, policy- and
   fingerprint-checked, journaled per press. Free text never reaches the PTY.
-- **operator-only** — surfaced to the operator exactly as today. Login prompts and anything
+- **operator-only** — requires an operator decision. Login prompts and anything
   unrecognized are permanently here; per-action permission approvals are here *by policy* (they are
   recognized and described, but `ANSWERABLE_MODAL_KINDS` excludes them — answering them wholesale
   would be `--dangerously-skip-permissions` with extra steps).
 
-The mechanism's guarantees, independent of provider:
+## Claude and Codex startup folder decisions
+
+The host broker checks the operator's existing modal-answer grant before provisioning
+an exact checkout. A linked checkout must be registered with the granted primary.
+An alias, subdirectory, shared root or project with local provider hooks or settings
+requires operator inspection. The host checks scope again at the write boundary.
+`workspace.trust.requested` in the broker journal records the proposed provider,
+cwd and method before the change. A request alone is never evidence of a write.
+
+If a prompt remains, inspect the worker's `truth.modal` or the peer's
+`target.truth.modal`. Both surfaces use `blocked-modal`, `modalOpen: true` and
+`kind: "workspace-trust"`. The fingerprint binds the session, generation, cwd
+and rendered choice, including the highlight. A changed highlight requires a fresh
+decision. A missing or ambiguous choice, a different folder or a previously sent
+decision leaves the answer list empty. Human control continues to take priority.
+
+The operator can check `cyberdeck modal-answers status --root <primary-repository>`.
+Only the operator can enable that grant. With the grant, the current worker controller
+uses `worker_ctl answer_modal` and a bound peer uses `cyberdeck_orchestrator_answer_modal`.
+Pass the current fingerprint and an offered ID. Confirm the next state by inspecting
+again. A successful press does not establish provider readiness or approve any hooks.
+
+## Common prompt behavior
 
 - Detection: `blockedPromptIndexInTail` (`src/domain/terminal-replay.ts`) decides *that* a modal
   blocks; `describeBlockedModal` decides *which*, over the same stripped tail, and always answers —
@@ -41,8 +95,8 @@ The mechanism's guarantees, independent of provider:
 
 | Prompt | Trigger | On-screen shape | Disposition |
 | --- | --- | --- | --- |
-| Folder trust | First launch in a cwd `~/.claude.json` has no accepted entry for | "Do you trust the files in this folder?" · `1. Yes, proceed` / `2. No, exit` | **avoid** — `ClaudeWorkspaceTrust` writes `projects["<cwd>"].hasTrustDialogAccepted: true` pre-spawn (grant-gated). Answer path (`trust`/`exit`) as fallback. |
-| Plan-mode gate | Worker in plan mode finishes its plan | "Would you like to proceed?" · auto-accept / manually approve / keep planning | **answer** — `plan-confirm`: `proceed-auto`, `proceed-manual`, `keep-planning`. The wording differs from the permission prompt ("Would you like" vs "Do you want"), which is the classifier. |
+| Folder trust | First launch without an accepted entry in `~/.claude.json` | “Do you trust the files in this folder?” or [“Trust this folder?”](#unattended-startup) | **avoid** — under a grant, `ClaudeWorkspaceTrust` sets `projects["<cwd>"].hasTrustDialogAccepted` before launch. Use `trust` or `exit` only for a recognized dialog with verified choices. |
+| Plan-mode gate | A session entered Plan | "Would you like to proceed?" | **avoid** — [Auto only](claude-adapter.md#auto-only-operation). Keep `plan-confirm` recognition for diagnosis. A plan confirmation is evidence of mode drift and cannot satisfy startup acceptance. |
 | Permission approval | Tool call outside allowed permissions in `prompt` approval mode | "Claude needs your permission…" / "Do you want to proceed?" | **operator-only by policy** — recognized as `permission-approval`, described to the orchestrator, refused with `MODAL_POLICY_DENIED`. |
 | Login | Expired/absent credentials | "…needs authentication" | **operator-only always** — `login` has an empty answer set; a keypress cannot answer it safely. |
 
@@ -54,7 +108,7 @@ post-answer worker's first turn as the screen reports it.
 
 | Prompt | Trigger | On-screen shape | Disposition |
 | --- | --- | --- | --- |
-| Project trust | First launch in a cwd `~/.codex/config.toml` has no `[projects."<cwd>"]` for | "Do you trust the contents of this project?" · allow / ask every time | **avoid** — `CodexWorkspaceTrust` appends `[projects."<cwd>"]\ntrust_level = "trusted"` (grant-gated; an existing entry at *any* level is never overridden). Answer path as fallback. |
+| Project trust | First launch without a project entry in `~/.codex/config.toml` | “Do you trust the contents of this project?” or [“Folder access”](#unattended-startup) | **avoid** — under a grant, `CodexWorkspaceTrust` appends `[projects."<cwd>"]\ntrust_level = "trusted"` and preserves existing entries at any trust level. Only recognized dialogs allow a broker answer. |
 | MCP tool approval | MCP tool call under a config that prompts (`MCP_APPROVAL_PROMPTS_REMAIN` shortfall already warns at dispatch) | "Codex needs your approval…" naming an MCP tool · default `Yes, proceed` | **answer** — reclassified `mcp-approval` when the approval text names MCP or a `cyberdeck_` tool: `approve` (Enter on the default) / `deny` (Esc). Granting covers Cyberdeck's own injected server — the self-inflicted park. |
 | Command / patch approval | `Would you like to run the following command / apply the following changes?` | selection list, default `Yes, proceed` | **operator-only by policy** — recognized as `permission-approval`, refused. Prefer fixing the dispatch's approval mode. |
 | Login | Expired/absent credentials | "…needs authentication" | **operator-only always**. |
@@ -78,10 +132,7 @@ post-answer worker's first turn as the screen reports it.
 
 ## Key-byte confidence
 
-The recognition regexes extend the ones `blockedPromptIndexInTail` has been matching in production.
-The key bytes are best-known mappings, chosen for determinism (digit selection where digits select
-directly, the documented single key for Cursor's `a`, Enter only where the provider's default is
-the affirmative, Esc for every dismissal). Two safety properties do not depend on their
-correctness: a wrong key cannot be worse than what the descriptor enumerated for that exact dialog,
-and a dialog that reshapes across provider versions changes its fingerprint and (if the wording
-moves) drops to `unknown` — failing closed to the operator, never pressing blind.
+A matching fingerprint identifies the dialog. The highlighted choice can still change. Before
+acting, verify that the provider-specific action selects the intended answer in the current
+layout. Reject a stale or ambiguous selection and surface the updated decision remotely. Test
+both the resulting trust state and the session's ability to accept its queued instruction.

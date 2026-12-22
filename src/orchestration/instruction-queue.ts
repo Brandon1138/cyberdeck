@@ -2,6 +2,7 @@ import { admitted, type StrigoiAdmission } from "./strigoi-admission.js";
 import { observeInstructionRepository } from "./observed-instruction-repository.js";
 import { randomUUID } from "node:crypto";
 import { recoverPendingInstructions } from "./instruction-recovery.js";
+import { initialInstructionReceipt, managedPeer } from "./session/recover-initial-instruction.js";
 import type { WorkerTurnLedger } from "./session/worker-turn-ports.js";
 import { z } from "zod";
 import { grantAllows } from "../domain/capability.js";
@@ -153,21 +154,34 @@ export class InstructionQueue {
 
   /**
    * Account for a startup brief after restart without ever resending its prompt. A native launch
-   * receipt (Claude, Codex) settles from the provider's own transcript. A non-native one (Cursor)
+   * receipt settles from the provider's own transcript. A non-native one (Cursor)
    * was persisted before the spawn and is flushed only after the create returns, so a broker that
    * exits in between leaves it `accepted` with no later boundary obliged to deliver it: recovery
    * delivers it to a live target or retires it as undelivered.
    */
-  async recoverLaunchInstructions(readCanonicalTurns: (sessionId: string) => Promise<number | { canonicalTurns: number; cancelled?: boolean | undefined; pending?: string | undefined }>): Promise<void> {
+  async recoverLaunchInstructions(readCanonicalTurns: (sessionId: string) => Promise<number | { canonicalTurns: number; cancelled?: boolean | undefined; pending?: string | undefined; ledger?: WorkerTurnLedger }>): Promise<void> {
     for (const record of await (this.store.listUnsettled?.() ?? this.store.list())) {
       if (record.launch === undefined || ["completed", "undelivered", "cancelled"].includes(record.status)) continue;
       await this.serialize(record.targetSessionId, async () => {
         const current = (await this.store.list(record.targetSessionId)).find(({ id }) => id === record.id)!;
         if (["completed", "undelivered", "cancelled"].includes(current.status)) return;
+        let target: SessionRecord | undefined;
+        try { target = this.registry.get(record.targetSessionId); } catch { /* Missing launch attempt. */ }
         if (record.launch === true) {
           const recovery = await readCanonicalTurns(record.targetSessionId);
+          let cancelled = typeof recovery === "object" && recovery.cancelled === true;
+          if (target && managedPeer(target)) {
+            const receipt = typeof recovery === "object" && recovery.ledger
+              ? initialInstructionReceipt(recovery.ledger, target) : undefined;
+            if (target.initialInstructionId !== record.id || record.expectedTurn !== 1
+              || (!receipt?.completed && !receipt?.cancelled)) {
+              await this.persistState(current, "queued", { holdReason: "native-recovery-unavailable" });
+              return;
+            }
+            cancelled = receipt.cancelled === true;
+          }
           const canonicalTurns = typeof recovery === "number" ? recovery : recovery.canonicalTurns;
-          if (typeof recovery !== "number" && recovery.cancelled === true) {
+          if (cancelled) {
             await this.persistState(current, "cancelled", { holdReason: undefined });
             return;
           }
@@ -181,8 +195,6 @@ export class InstructionQueue {
             return;
           }
         }
-        let target: SessionRecord | undefined;
-        try { target = this.registry.get(record.targetSessionId); } catch { /* Missing launch attempt. */ }
         if (target === undefined || !["starting", "active"].includes(target.executionState)) {
           await this.persistState(current, "undelivered", { holdReason: "worker-terminal" });
         } else if (current.status === "accepted" || current.status === "queued") {

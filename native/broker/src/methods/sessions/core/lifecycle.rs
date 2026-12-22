@@ -203,6 +203,7 @@ impl SessionCore {
         if self.closing.load(Ordering::Acquire) {
             return Err(internal("Broker is shutting down"));
         }
+        self.check_maintenance()?;
         let session = self.registry().session(id)?;
         if session.lock().record["kind"] == "orchestrator" {
             self.resident_hook(id, true).await?;
@@ -237,6 +238,9 @@ impl SessionCore {
         if retry {
             self.assembly.retry_initial_instruction_recovery(id).await?
         }
+        let draft = session.lock().record.clone();
+        let adapter = self.registry().adapter(text(&draft["provider"]))?;
+        adapter.validate_sandbox(&draft)?;
         let previous = self.registry().detach_for_resume(id)?;
         let epoch = session.lock().epoch;
         let barrier = async {
@@ -257,7 +261,6 @@ impl SessionCore {
                 handle.kill(None)?
             }
             draft["generation"] = (draft["generation"].as_u64().unwrap_or(1) + 1).into();
-            let adapter = self.registry().adapter(text(&draft["provider"]))?;
             let tail = session.lock().launch_tail.clone();
             drop(tail.lock().await);
             let (plan, _) = self.plan(&adapter, &mut draft, None, false, true).await?;
@@ -296,7 +299,12 @@ impl SessionCore {
                 record["recoveryProcessGroup"] = group.into()
             }
             remove(record, "retirementObservation");
-            for k in ["generation", "codexActorMarker", "execution"] {
+            for k in [
+                "generation",
+                "approvalMode",
+                "codexActorMarker",
+                "execution",
+            ] {
                 if let Some(v) = draft.get(k) {
                     record[k] = v.clone()
                 }
@@ -403,6 +411,12 @@ impl SessionCore {
         for row in self.registry().list() {
             let id = text(&row["id"]);
             if let Ok(session) = self.registry().session(id) {
+                let held = self.maintenance.lock().as_deref() == Some(id);
+                if held && session.lock().handle.is_none() {
+                    // There is no local owner to stop. Do not send an exit,
+                    // cancel the durable generation, or wait for its provider.
+                    continue;
+                }
                 if row["exitCode"].is_null() {
                     // A concurrent wait may already see a durable receipt
                     // while its preview and attention writes are in flight.

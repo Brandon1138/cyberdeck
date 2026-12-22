@@ -245,7 +245,7 @@ impl Live {
         let cursor = p["provider"] == "cursor";
         req["sandbox"] = p["sandbox"]
             .as_str()
-            .unwrap_or(if cursor {
+            .unwrap_or(if cursor || p["provider"] == "claude" {
                 "workspace-write"
             } else {
                 "read-only"
@@ -260,7 +260,7 @@ impl Live {
             }
             req["approvalMode"] = "auto".into();
         } else {
-            self.approval(&mut req, false)?;
+            self.approval(&mut req)?;
         }
         self.worker.validate_worker(&req)?;
         if req.get("workspace").is_some() {
@@ -295,7 +295,9 @@ impl Live {
     pub(super) fn start_worker(self: &Arc<Self>, p: Value) -> Started {
         let actor = text(&p["actorSessionId"]).to_owned();
         let err = |e| (e, None);
-        drop(self.feed.mutation_permit(&actor).map_err(err)?);
+        self.feed
+            .dispatch_preflight(&actor, "worker.start")
+            .map_err(err)?;
         let (req, prompt, warnings) = self.plan(&p).map_err(err)?;
         self.feed
             .admitted(&actor, || self.authorize_start(&p, false))

@@ -25,6 +25,8 @@ export interface NoticeHookArguments {
   format: NoticeHookFormat;
   event: string;
   bindOnly: boolean;
+  generation?: number;
+  initialInstructionId?: string;
 }
 
 export function parseNoticeHookArguments(argv: readonly string[]): NoticeHookArguments | undefined {
@@ -46,12 +48,18 @@ export function parseNoticeHookArguments(argv: readonly string[]): NoticeHookArg
   const stateDirectory = values.get("state-directory");
   const format = NoticeHookFormatSchema.safeParse(values.get("format") ?? "claude");
   if (sessionId === undefined || stateDirectory === undefined || !format.success) return undefined;
+  const generation = values.get("generation");
+  const instruction = values.get("initial-instruction-id");
+  if (generation !== undefined && (!Number.isSafeInteger(Number(generation)) || Number(generation) < 1)) return undefined;
+  if (instruction !== undefined && generation !== "1") return undefined;
   return {
     sessionId,
     stateDirectory,
     format: format.data,
     event: values.get("event") ?? "PostToolUse",
     bindOnly,
+    ...(generation === undefined ? {} : { generation: Number(generation) }),
+    ...(instruction === undefined ? {} : { initialInstructionId: instruction }),
   };
 }
 
@@ -79,7 +87,7 @@ export async function runNoticeHookEntry(io: NoticeHookEntryIo): Promise<void> {
       if (parsed.event !== "Stop") await recordAntigravityConversationFromHook(data);
       if (parsed.bindOnly && (parsed.event === "Stop" || parsed.event === "PreInvocation")) {
         const { recordAntigravityTurn } = await import("./antigravity-turn-hook.js");
-        await recordAntigravityTurn({ ...data, event: parsed.event });
+        await recordAntigravityTurn({ ...parsed, ...data });
       }
     } catch { /* An incomplete hook must never publish an answer. */ }
   }

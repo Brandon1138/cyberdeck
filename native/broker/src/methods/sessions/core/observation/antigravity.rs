@@ -1,12 +1,39 @@
-//! Resolve a managed worker's completed answer, never the transient TUI frame.
+//! Resolve a managed session's completed answer, never the transient TUI frame.
 //! The actor hook persists only source coordinates. Revalidate the binding,
 //! ordinal and hash before consuming the provider's own transcript.
-use super::managed::{completion, prefix, read_json, uuid};
+use super::managed::{completion, prefix, read_json, trim_request, uuid};
 use super::{CaptureWorkerTurns, Path, Value, jsjson};
 use sha2::{Digest, Sha256};
 use std::fs;
 
-fn answer(bytes: &[u8], p: &Value) -> Option<String> {
+// Mirror sameQuestion in antigravity-transcript.ts. Only the complete
+// USER_REQUEST can be the brief, never text quoted in provider metadata.
+fn same_question(frame: &str, message: &str) -> bool {
+    let message = trim_request(message);
+    if trim_request(frame) == message {
+        return true;
+    }
+    let Some((request, mut extra)) = frame
+        .strip_prefix("<USER_REQUEST>\n")
+        .and_then(|v| v.split_once("\n</USER_REQUEST>"))
+    else {
+        return false;
+    };
+    if trim_request(request) != message || extra.contains("<USER_REQUEST>") {
+        return false;
+    }
+    for tag in ["ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"] {
+        if let Some(content) = extra.strip_prefix(&format!("\n<{tag}>\n")) {
+            let Some((_, tail)) = content.split_once(&format!("\n</{tag}>")) else {
+                return false;
+            };
+            extra = tail;
+        }
+    }
+    trim_request(extra).is_empty()
+}
+
+fn answer(bytes: &[u8], p: &Value, brief: Option<&str>) -> Option<String> {
     let (mut step, mut turn, mut offset) = (None, 0u64, 0u64);
     let mut text = None;
     for row in bytes.split_inclusive(|c| *c == b'\n') {
@@ -24,6 +51,8 @@ fn answer(bytes: &[u8], p: &Value) -> Option<String> {
             if v["source"] != "USER_EXPLICIT"
                 || v["status"] != "DONE"
                 || v["content"].as_str()?.is_empty()
+                || brief
+                    .is_some_and(|s| !same_question(v["content"].as_str().unwrap_or_default(), s))
             {
                 return None;
             }
@@ -44,7 +73,12 @@ fn answer(bytes: &[u8], p: &Value) -> Option<String> {
     text.filter(|_| p["turn"] == turn)
 }
 
-pub(super) fn verified(root: &Path, input: &CaptureWorkerTurns, p: &Value) -> Option<Value> {
+pub(super) fn verified(
+    root: &Path,
+    input: &CaptureWorkerTurns,
+    p: &Value,
+    brief: Option<&str>,
+) -> Option<Value> {
     let id = &input.session_id;
     let bindings = root.join("threads/antigravity-conversations");
     let own = bindings.join(format!("{id}.json"));
@@ -95,7 +129,7 @@ pub(super) fn verified(root: &Path, input: &CaptureWorkerTurns, p: &Value) -> Op
     if hex::encode(Sha256::digest(&bytes)) != p["sha256"].as_str()? {
         return None;
     }
-    let result = answer(&bytes, p)?;
+    let result = answer(&bytes, p, brief)?;
     if read_json(&own)? != b {
         return None;
     }
@@ -135,12 +169,12 @@ mod tests {
         let transcript = root.join(format!(
             ".gemini/antigravity-cli/brain/{native}/.system_generated/logs/transcript.jsonl"
         ));
-        let read = || observe(&root, &input, 0, false).unwrap();
+        let read = || observe(&root, &input, 0, false, None).unwrap();
         let empty = |v: &Value| {
             assert_eq!(v["nativeFallbackAllowed"], false);
             assert_eq!(v["turns"], json!([]));
         };
-        assert!(observe(&root, &input, 0, false).is_none());
+        assert!(observe(&root, &input, 0, false, None).is_none());
         for path in [dir.as_path(), &bindings, transcript.parent().unwrap()] {
             fs::create_dir_all(path).unwrap();
         }
@@ -170,8 +204,8 @@ mod tests {
             sample["nativeActivityEvidence"]["providerTurnId"],
             format!("{native}:1")
         );
-        empty(&observe(&root, &input, 0, true).unwrap());
-        empty(&observe(&root, &input, 1, false).unwrap());
+        empty(&observe(&root, &input, 0, true, None).unwrap());
+        empty(&observe(&root, &input, 1, false, None).unwrap());
         for (k, v) in [
             ("nativeSessionId", json!("other")),
             ("turn", json!(2)),
@@ -212,7 +246,7 @@ mod tests {
         let a = "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"OK\"}\n";
         let p = json!({"turn":1,"step":1,"offset":q.len()});
         assert_eq!(
-            answer(format!("{q}{a}").as_bytes(), &p).as_deref(),
+            answer(format!("{q}{a}").as_bytes(), &p, None).as_deref(),
             Some("OK")
         );
         for tail in [
@@ -222,7 +256,7 @@ mod tests {
             format!("{a}{{\"step_index\":2,\"type\":\"TOOL_CALL\"}}\n"),
             format!("{a}{a}"),
         ] {
-            assert!(answer(format!("{q}{tail}").as_bytes(), &p).is_none());
+            assert!(answer(format!("{q}{tail}").as_bytes(), &p, None).is_none());
         }
     }
 }

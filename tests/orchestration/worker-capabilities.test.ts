@@ -20,7 +20,8 @@ describe("worker provider capabilities", () => {
       expect.objectContaining({
         provider: "claude",
         models: ["haiku", "sonnet", "opus", "fable"],
-        approvalModes: ["prompt", "auto"],
+        // Legacy requests can normalize to Auto. New launches advertise only Auto.
+        approvalModes: ["auto"],
       }),
       expect.objectContaining({
         provider: "cursor",

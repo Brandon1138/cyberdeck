@@ -11,18 +11,36 @@ import { enableReplyTool, supportsWorkspaceReply, workspaceAnswers } from "./pil
 
 const launch = action => action === "start-worker" || action === "start-orc";
 const replyName = id => "501-reply-"+id+".txt";
-const safeState = new Set(["active","starting","exited","stopped","cancelled","failed","interrupted","completed"]);
+const safeState = new Set(["active","starting","errored","exited","stopped","cancelled","failed","interrupted","completed"]);
+const safeAttention = new Set(["working","needs-approval","needs-input","done","stopping","stopped","interrupted","failed"]);
 const exactRow = (r,p) => r && (p.kind==="orchestrator" || r.name===p.name) && r.cwd===p.cwd && r.kind===p.kind &&
   r.provider===p.provider && r.model===p.model && (r.effort??undefined)===p.effort &&
   r.sandbox===p.sandbox && r.approvalMode===p.approvalMode &&
-  (p.kind==="orchestrator" ? r.orchestratorScope==="fleet" : !r.parentSessionId) &&
+  !r.parentSessionId && (p.kind==="orchestrator" ? r.orchestratorScope==="fleet" : !r.orchestratorScope) &&
   typeof r.id==="string" && uuid.test(r.id) && Number.isSafeInteger(r.generation) && r.generation>0;
+const handle = p => p?.sessionId ? {target:p.target,launchId:p.id,sessionId:p.sessionId,generation:p.generation} : undefined;
+const uniqueRow = (rows,id) => {
+  const found=rows.filter(r=>r.id===id);
+  return found.length===1 ? found[0] : undefined;
+};
+
+function belongs(entry,p) {
+  if (!entry || !p || entry.command.target!==p.target) return false;
+  if (entry.command.id===p.id) return true;
+  if (entry.command.action!=="message" || !p.sessionId) return false;
+  const sent=entry.events.find(e=>e.packet.status==="sending");
+  if (!sent) return false;
+  const pin=JSON.parse(sent.packet.text);
+  // Pre-handle receipts named the unique session and target only.
+  return isDeepStrictEqual(pin,handle(p)) || isDeepStrictEqual(pin,{target:p.target,sessionId:p.sessionId});
+}
 
 function describeRow(p,r) {
+  const verified=exactRow(r,p) && p.sessionId===r.id && p.generation===r.generation;
   return {target:p.target,kind:p.kind,workspace:p.workspace,provider:p.provider,model:p.model,effort:p.effort,
-    sessionId:p.sessionId,generation:p.generation,approvalMode:p.approvalMode,sandbox:p.sandbox,
-    state:["approval","rejected"].includes(p.phase)?p.phase:!p.sessionId?"unconfirmed":!exactRow(r,p) ||
-      p.sessionId!==r.id || p.generation!==r.generation?"unavailable":
+    handle:handle(p),sessionId:p.sessionId,generation:p.generation,approvalMode:p.approvalMode,sandbox:p.sandbox,
+    attention:verified && safeAttention.has(r.attentionState)?r.attentionState:undefined,
+    state:["approval","rejected"].includes(p.phase)?p.phase:!p.sessionId?"unconfirmed":!verified?"unavailable":
       safeState.has(r.executionState)?r.executionState:"unknown"};
 }
 
@@ -73,12 +91,12 @@ export function promptFor(cmd,sandbox,answerCommand) {
 }
 
 
-export function createDirect({settings,config,ledger,deck,api,clock=Date.now,warn=()=>{},reviewDot}) {
+export function createDirect({settings,config,ledger,deck,api,clock=Date.now,warn=()=>{},reviewDot,current=()=>true}) {
   const identity=settings.identity;
   const answers=workspaceAnswers({settings,ledger,finished,confirm:async id=>{
     const entry=ledger.get(id);
     const p=entry?.command.target && mine(entry.command.target);
-    if (!p || !valid(p) || p.phase!=="bound") return false;
+    if (!belongs(entry,p) || !valid(p) || p.phase!=="bound") return false;
     const matches=(await deck.rows()).filter(row=>row.id===p.sessionId);
     return matches.length===1 && matches[0].generation===p.generation && exactRow(matches[0],p)
       && isDeepStrictEqual(mine(entry.command.target),p) && valid(p);
@@ -88,12 +106,17 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     return p?.owner===identity?p:null;
   };
   const handles = cmd => launch(cmd.action) || ["models","result","dot-decision"].includes(cmd.action) ||
-    (cmd.action==="status" && !!cmd.target) || (cmd.action==="message" && !!mine(cmd.target));
-  const reject = (cmd,why) => ledger.append(cmd.id,"rejected",why,true);
-  const completed = (cmd,value) => ledger.append(cmd.id,"completed",JSON.stringify(value),true);
-  const uncertain = (cmd,reason) => ledger.append(cmd.id,"unknown",reason+" Check this ID in Fleet. Do not relaunch.");
+    (cmd.action==="status" && !!cmd.target) || (cmd.action==="message" && (!!cmd.handle || !!ledger.session(cmd.target)));
+  const record = (cmd,status,text,receipt,close=false) =>
+    ledger.append(cmd.id,status,text,close,undefined,{updatedAt:clock(),...receipt});
+  const reject = (cmd,why) => record(cmd,"rejected",why,{dispatchState:"rejected",reason:why},true);
+  const completed = (cmd,value) => record(cmd,"completed",JSON.stringify(value),
+    {dispatchState:"sent",lastProvenStep:"replied"},true);
+  const uncertain = (cmd,reason) => record(cmd,"unknown",reason+" Check this ID in Fleet. Do not relaunch.",
+    {dispatchState:"unknown",reason});
   function valid(p) {
-    return p && p.owner===identity && Object.hasOwn(settings.workspaces,p.workspace) &&
+    return p && p.owner===identity && current() && !Object.hasOwn(config.targets,p.target) &&
+      Object.hasOwn(settings.workspaces,p.workspace) &&
       join(settings.workspaces[p.workspace],p.id)===p.cwd && realpathSync(p.cwd)===p.cwd;
   }
   function finished(id,digest) {
@@ -132,12 +155,24 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     const rows=names.length?await deck.rows():[];
     const targets=names.slice(0,40).map(name=>{
       const p=mine(name);
-      return {target:name,state:describeRow(p,rows.find(r=>r.id===p.sessionId)).state,kind:p.kind};
+      return {target:name,state:describeRow(p,uniqueRow(rows,p.sessionId)).state,kind:p.kind};
     });
     return {total:names.length,targets,workspaces:Object.keys(settings.workspaces)};
   }
+  // The reviewer and relay can be different processes. Reconstruct the
+  // challenge from current local policy before releasing a ready brief,
+  // including after a restart with a revoked or replaced pairing.
+  function stillApproved(p,cmd,issue) {
+    const proof=ledger.launchConsent(cmd.id);
+    const spec=selection(settings,cmd);
+    if (!spec || !Object.keys(spec).every(k=>spec[k]===p[k]) ||
+        proof?.kind!=="per-create" || Date.parse(issue.createdAt)<settings.armedAt) return false;
+    if (proof.source!=="chatgpt-dot") return cmd.approval!=="paired" && proof.channel==="terminal";
+    if (!settings.dot || !(clock()<(proof.expiresAt??proof.issuedAt+120_000))) return false;
+    return challengeFor(config,issue,cmd,p).challenge===proof.challenge;
+  }
   async function deliver(p,cmd,issue) {
-    const row=(await deck.rows()).find(r=>r.id===p.sessionId);
+    const row=uniqueRow(await deck.rows(),p.sessionId);
     if (!valid(p) || describeRow(p,row).state!=="active")
       return reject(cmd,"No active session matching this pin. No prompt sent.");
     if (["attached","controlled"].includes(row.attachmentState) || ["needs-approval","needs-input"].includes(row.attentionState))
@@ -153,53 +188,75 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       try { callback=await answers.prepare(p.cwd,cmd.id,false,p.replyTool); }
       catch { return reject(cmd,"Local reply helper unavailable. No prompt sent."); }
     }
-    ledger.append(cmd.id,"sending",JSON.stringify({target:p.target,sessionId:p.sessionId}));
+    if (cmd.action==="start-orc" || cmd.approval==="paired") {
+      try {
+        if ((cmd.action==="start-orc" && !await deck.peerEnabled(p.cwd)) || !stillApproved(p,cmd,issue))
+          return reject(cmd,"Session created but approval expired or revoked. No brief sent.");
+      } catch { return reject(cmd,"Session created but approval could not be verified. No brief sent."); }
+    }
+    if (!valid(p) || !isDeepStrictEqual(mine(cmd.target),p) || Date.parse(issue.createdAt)+900000<=clock())
+      return reject(cmd,"Session or request changed. No prompt sent.");
+    if (!record(cmd,"sending",JSON.stringify(handle(p)),{dispatchState:"claimed",brokerId:p.sessionId})) return;
     try {
       await deck.promptSession(p.sessionId,promptFor(cmd,p.sandbox,callback),p.generation);
     } catch (error) {
+      if (ledger.get(cmd.id).events.at(-1)?.close) return;
       warn("prompt-"+safeCode(error),issue.number);
-      return uncertain(cmd,"Prompt delivery unconfirmed.");
+      if (["socket","connect"].includes(error?.stage) || submitRefused.has(error?.brokerCode))
+        return reject(cmd,"session.submit refused ("+safeCode(error)+"). No unguarded send attempted.");
+      return uncertain(cmd,"session.submit unconfirmed ("+safeCode(error)+").");
     }
     if (!ledger.get(cmd.id).events.at(-1)?.close)
-      ledger.append(cmd.id,"forwarded","Prompt sent to "+p.target+". Waiting for its explicit answer.");
+      record(cmd,"forwarded","Prompt sent to "+p.target+". Waiting for its explicit answer.",
+        {dispatchState:"sent",lastProvenStep:"queued",brokerId:p.sessionId});
   }
-  async function start(p,cmd,issue,invoke) {
+  async function start(p,cmd,issue,invoke,beforeLaunch) {
     const dir=join(settings.workspaces[p.workspace],p.id);
-    if (dir!==p.cwd || realpathSync(settings.workspaces[p.workspace])!==settings.workspaces[p.workspace])
+    if (!current() || dir!==p.cwd || realpathSync(settings.workspaces[p.workspace])!==settings.workspaces[p.workspace])
       return reject(cmd,"Workspace mismatch.");
     mkdirSync(dir,{mode:0o700});
     if (p.replyTool) enableReplyTool(dir);
-    await api.check(issue);
-    if (Date.parse(issue.createdAt)+900000<=clock()) return reject(cmd,"Launch expired.");
-    let sessionId,diagnostic;
+    try { await api.check(issue); }
+    catch { return reject(cmd,"Launch request could not be revalidated. No launch attempted."); }
+    if (beforeLaunch) {
+      try { await beforeLaunch(); }
+      catch { return reject(cmd,"Approval or Fleet permission could not be revalidated. No launch attempted."); }
+    }
+    if (!valid(p) || Date.parse(issue.createdAt)+900000<=clock()) return reject(cmd,"Launch expired or revoked.");
+    const orc=p.kind==="orchestrator";
+    const method=orc?"orchestrator.create":"session.start";
+    let receipt,diagnostic;
     try {
-      const out=await invoke(p);
-      if (typeof out==="string" && uuid.test(out.trim())) sessionId=out.trim();
-      else {
-        const receipt=typeof out==="string" ? JSON.parse(out) : out;
-        sessionId=receipt?.sessionId??receipt?.id;
-      }
+      receipt=await invoke(p);
+      if (!exactRow(receipt,p) || receipt.generation!==1)
+        return uncertain(cmd,"Invalid "+method+" receipt. No prompt sent.");
     } catch (error) {
       diagnostic=safeCode(error);
       warn("start-"+diagnostic,issue.number);
-      // If the CLI reply was lost, reconcile only the unique, exact new
-      // session. There is deliberately no second launch here or on restart.
+      if (["socket","connect"].includes(error?.stage) || refused.has(diagnostic))
+        return reject(cmd,method+" refused ("+diagnostic+"). No prompt sent.");
+      // Only a lost worker response can be reconciled by its exact unique
+      // name + new private cwd. An Orc requires a verified peer binding.
+      if (orc || error?.stage!=="response")
+        return uncertain(cmd,method+" unconfirmed ("+diagnostic+"). No prompt sent.");
     }
-    const rows=await deck.rows();
+    let rows;
+    try { rows=await deck.rows(); }
+    catch { return uncertain(cmd,method+" could not be verified with session.list. No prompt sent."); }
     const matches=rows.filter(r=>exactRow(r,p));
-    if (!matches.length && ["PROVIDER_PERMISSION_MODE_NOT_APPLIED","ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED",
-        "SELECTION_UNSUPPORTED","UNSUPPORTED_MODEL","MODEL_UNSUPPORTED"].includes(diagnostic))
-      return reject(cmd,"Launch refused by the provider or broker ("+diagnostic+"). No prompt sent.");
-    if (matches.length!==1 || (sessionId && matches[0].id!==sessionId))
-      return uncertain(cmd,"No unique verified launch receipt.");
+    if (matches.length!==1 || matches[0].generation!==1 || !uniqueRow(rows,matches[0].id) ||
+        (receipt && matches[0].id!==receipt.id))
+      return uncertain(cmd,"No unique verified "+method+" launch receipt.");
     const r=matches[0];
     ledger.bind(cmd.id,r.id,r.generation);
     const bound=mine(p.target);
     // The operator terminal exits after approval. Only the running relay can
     // own the per-request reply socket for the entire lifetime of the brief.
-    if (p.kind==="orchestrator" && r.executionState==="active")
-      return ledger.append(cmd.id,"ready",JSON.stringify(describeRow(bound,r)));
-    ledger.append(cmd.id,"started",JSON.stringify(describeRow(bound,r)));
+    const ready=(orc || cmd.approval==="paired") && r.executionState==="active";
+    record(cmd,ready?"ready":"started",JSON.stringify({...describeRow(bound,r),
+      method,verifiedBy:receipt?"receipt-and-list":"reconciled-list"}),
+      {dispatchState:"launched",lastProvenStep:"launched",brokerId:r.id});
+    if (ready) return;
     if (r.executionState!=="active") return uncertain(cmd,"Session is not active. No prompt sent.");
     await deliver(bound,cmd,issue);
   }
@@ -208,10 +265,16 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       if (!settings.dot || !reviewDot) return reject(cmd,"No paired Dot approval channel.");
       try {
         const status=await reviewDot({decision:cmd,decisionIssue:issue});
-        return completed(cmd,{requestId:cmd.requestId,status});
-      } catch {
+        const request=ledger.get(cmd.requestId);
+        const p=request?.command.target && mine(request.command.target);
+        return completed(cmd,{requestId:cmd.requestId,status,handle:p?.id===cmd.requestId?handle(p):undefined});
+      } catch (error) {
+        if (error?.code==="PEER_DISABLED")
+          return reject(cmd,"orchestrator.peerCreate reports no enabled Fleet grant. No Orc created.");
+        if (error?.code==="PEER_STATUS_UNAVAILABLE")
+          return reject(cmd,"orchestrator.peerCreate status unavailable on the configured broker. No Orc created.");
         const original=ledger.get(cmd.requestId);
-        if (original?.command.action==="start-orc" && ledger.session(original.command.target)?.phase==="starting")
+        if (launch(original?.command.action) && ledger.session(original.command.target)?.phase==="starting")
           return uncertain(cmd,"Launch outcome unknown. Check the original request.");
         return reject(cmd,"Decision was not verified or the request is no longer pending.");
       }
@@ -220,17 +283,17 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     if (cmd.action==="result") {
       const past=ledger.get(cmd.requestId);
       const p=past?.command.target && mine(past.command.target);
-      if (!p || (past.command.id!==p.id && past.command.action!=="message"))
+      if (!belongs(past,p))
         return reject(cmd,"No direct request with that ID.");
       const last=past.events.at(-1)?.packet;
-      return completed(cmd,{requestId:cmd.requestId,target:p.target,sessionId:p.sessionId,
+      return completed(cmd,{requestId:cmd.requestId,target:p.target,sessionId:p.sessionId,handle:handle(p),
         status:last?.status??"unconfirmed",text:last?.text});
     }
     if (cmd.action==="status") {
       const p=mine(cmd.target);
-      if (!p) return reject(cmd,"Unknown direct target.");
+      if (!p || (cmd.handle && !isDeepStrictEqual(handle(p),cmd.handle))) return reject(cmd,"Unknown direct target or handle.");
       const rows=p.sessionId?await deck.rows():[];
-      return completed(cmd,{...describeRow(p,rows.find(r=>r.id===p.sessionId)),
+      return completed(cmd,{...describeRow(p,uniqueRow(rows,p.sessionId)),
         latestRequest:ledger.latest(p.target,p.id)});
     }
     if (Date.parse(issue.createdAt)<settings.armedAt) return reject(cmd,"Request predates activation.");
@@ -247,17 +310,28 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
         kind:orc?"orchestrator":"worker"};
       if (plan.sandbox==="read-only" && !supportsWorkspaceReply(plan.cwd,cmd.id))
         return reject(cmd,"Workspace path too long for the reply socket. No launch attempted.");
-      const approval=orc && settings.dot && reviewDot ? challengeFor(config,issue,cmd,plan) : undefined;
-      ledger.register(plan,orc?"approval":"starting");
-      if (approval) return ledger.append(cmd.id,"approval",JSON.stringify(approval));
-      if (orc) return ledger.append(cmd.id,"approval","Operator confirmation required. Review this Fleet Orc in a trusted terminal using 501-approve "+cmd.id+
-        ". Only an explicit yes there can authorize this request. A queue message cannot approve it.");
+      const paired=cmd.approval==="paired";
+      if (paired && (!settings.dot || !reviewDot)) return reject(cmd,"Paired confirmation unavailable.");
+      if (orc || paired) {
+        const approval=settings.dot && reviewDot ? JSON.stringify(challengeFor(config,issue,cmd,plan)) :
+          "Operator confirmation required. Review this Fleet Orc in a trusted terminal using 501-approve "+cmd.id+
+          ". Only an explicit yes there can authorize this request. A queue message cannot approve it.";
+        ledger.register(plan,"approval");
+        return record(cmd,"approval",approval,{dispatchState:"approval"});
+      }
+      // Consent is the explicit authenticated dispatch itself. Never invent
+      // an operator quote or convert it to permission for another launch.
+      ledger.register(plan,"starting",{kind:"dispatch",channel:"owner-issue",authorId:issue.authorId,
+        requestId:cmd.id,issueId:issue.issueId,expiresAt:Date.parse(issue.createdAt)+900000});
       await start(plan,cmd,issue,p=>deck.launchWorker(p));
       return;
     }
     const p=mine(cmd.target);
-    if (cmd.action!=="message" || !p?.sessionId) return reject(cmd,"No verified target session.");
-    if (cmd.inReplyTo && ledger.get(cmd.inReplyTo)?.command.target!==cmd.target)
+    if (cmd.action!=="message" || !p?.sessionId || (cmd.handle && !isDeepStrictEqual(handle(p),cmd.handle)))
+      return reject(cmd,"No verified target session.");
+    if (["ready","started","approval"].includes(ledger.get(p.id)?.events.at(-1)?.packet.status))
+      return reject(cmd,"Initial brief still pending. No follow-up sent.");
+    if (cmd.inReplyTo && !belongs(ledger.get(cmd.inReplyTo),p))
       return reject(cmd,"Invalid parent for this target.");
     await deliver(p,cmd,issue);
   }
@@ -272,18 +346,19 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       const age=clock()-Date.parse(issue.createdAt);
       const last=events.at(-1)?.packet.status;
       try {
-        if (last==="ready" && cmd.action==="start-orc" && p.id===cmd.id && p.phase==="bound") {
+        if (last==="ready" && launch(cmd.action) && p.id===cmd.id && p.phase==="bound") {
           try { await deliver(p,cmd,issue); }
-          catch { uncertain(cmd,"Could not verify the approved Orc before delivery."); }
+          catch { uncertain(cmd,"Could not verify the approved session before delivery."); }
           continue;
         }
         if (last==="approval" && p.phase==="approval" && cmd.id===p.id && age>=900000) {
-          ledger.append(cmd.id,"rejected","The approval window expired. No Orc created.",true,"approval");
+          ledger.append(cmd.id,"rejected","The approval window expired. No session created.",true,"approval",
+            {dispatchState:"rejected",reason:"expired"});
           continue;
         }
         // The interactive approver is a separate process. Give it time to
         // commit a receipt before reporting an interrupted handoff.
-        if (cmd.action==="start-orc" && p.phase!=="approval" && age>=1200000 &&
+        if (launch(cmd.action) && p.phase!=="approval" && age>=1200000 &&
             ["approval","started","sending"].includes(last))
           uncertain(cmd,"No final receipt for the approved launch.");
         if (!p.sessionId || !events.some(e=>e.packet.status==="sending")) continue;
@@ -300,16 +375,21 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
         const text=answer(p.cwd,cmd.id);
         if (!text) continue;
         rows??=await deck.rows();
-        const row=rows.find(r=>r.id===p.sessionId);
-        if (exactRow(row,p) && row.generation===p.generation)
-          ledger.append(cmd.id,"reply",text,true);
+        const row=uniqueRow(rows,p.sessionId);
+        if (exactRow(row,p) && row.generation===p.generation && isDeepStrictEqual(mine(cmd.target),p))
+          record(cmd,"reply",text,{dispatchState:"sent",lastProvenStep:"replied"},true);
       } catch { warn("reply unavailable"); }
     }
   }
   return {handles,dispatch,collect,roster,start,close:()=>answers.closeFinished()};
 }
 
+const refused=new Set(["PROVIDER_PERMISSION_MODE_NOT_APPLIED","ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED",
+  "SELECTION_UNSUPPORTED","UNSUPPORTED_MODEL","MODEL_UNSUPPORTED","METHOD_NOT_FOUND","INVALID_REQUEST",
+  "ORCHESTRATOR_PROVIDER_UNSUPPORTED","APPROVAL_MODE_NOT_SUPPORTED"]);
+const submitRefused=new Set(["SESSION_NOT_ACTIVE","SESSION_BUSY","NOT_SESSION_CONTROLLER","SESSION_NOT_FOUND",
+  "INVALID_REQUEST","METHOD_NOT_FOUND"]);
 function safeCode(error) {
-  const code=String(error?.stderr??"").match(/\b[A-Z][A-Z_]{3,48}_[A-Z_]+\b/)?.[0];
-  return code ?? (Number.isInteger(error?.code)?"exit-"+error.code:"unconfirmed");
+  if (refused.has(error?.brokerCode) || submitRefused.has(error?.brokerCode)) return error.brokerCode;
+  return ["socket","connect","response","broker","protocol"].includes(error?.stage)?error.stage:"unconfirmed";
 }

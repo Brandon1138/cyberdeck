@@ -306,6 +306,12 @@ impl ReplayDigest {
     pub fn current_screen(&self) -> Option<&RenderedTerminalScreen> {
         self.screen.snapshot()
     }
+    pub(crate) fn input_projection_gap(&self) -> Option<&'static str> {
+        if !self.decoder.is_empty() || self.carry.starts_with('\x1b') || self.discarding_osc {
+            return Some("The terminal output ends in a partial character or control sequence.");
+        }
+        self.screen.projection_gap()
+    }
     pub fn input_frame_text(&self) -> &str {
         self.screen.text()
     }
@@ -383,7 +389,8 @@ impl ReplayDigest {
         c.input_ready = Some(
             !c.modal_open
                 && !c.occupied
-                && (provider != "cursor" || activity != ProviderTerminalActivity::Working)
+                && (!matches!(provider, "cursor" | "claude")
+                    || activity != ProviderTerminalActivity::Working)
                 && if provider == "grok" {
                     frame_input_ready(provider, &self.frame_text())
                 } else {

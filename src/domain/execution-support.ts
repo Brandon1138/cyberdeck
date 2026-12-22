@@ -27,7 +27,7 @@ const CONTAINER_REFUSED = ["scout profile", "image attachments", "worker-provisi
 const AUTH_GATE = "an authorized provider canary (scripts/provider-canary.ts) proving login, one native turn, one native tool, MCP report-back and generation-2 resume";
 export const PROVIDER_EXECUTION_SUPPORT: Readonly<Record<"claude" | "codex" | "cursor" | "antigravity" | "grok", ProviderExecutionSupport>> = {
   claude: {
-    host: { status: "supported", reason: "unchanged host launch, resume and permission flags; regression tests" },
+    host: { status: "supported", reason: "native Auto on start and resume. Host read-only is unsupported. Verified with fixtures." },
     container: { status: "unproved", reason: "subscription canary proves a native turn/tool and attribution; full report-back/resume acceptance remains unproved",
       gate: AUTH_GATE, transports: ["pty", "pipe"], authentication: ["api-key file (ANTHROPIC_API_KEY)", "subscription access token (selected Keychain item or setup-token file)"],
       resume: "explicit native session id persisted from the guest SessionStart hook; unproved against the real CLI",

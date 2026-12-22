@@ -1,3 +1,4 @@
+import { visibleThreadPage } from "./visible-thread-page.js";
 import type { LaunchAdmission } from "./session/session-ports.js";
 import { admitted, type StrigoiAdmission } from "./strigoi-admission.js";
 import { statusRecord, boundedRecord } from "./agent-thread-projection.js";
@@ -334,6 +335,7 @@ export interface AgentControlOptions {
   /** Minimum elapsed time between graceful request and force escalation. */
   forceStopGraceMs?: number;
   providerPermissions?: ProviderPermissionPreferenceReader;
+  defaultExecutor?: "host" | "orbstack-container" | undefined;
   /** Wave 1 lease/event substrate used for opt-in intervention-aware waits. */
   workerCoordination?: WorkerInterventionProjection;
   /** Poll cadence for intervention events while a registry wait remains open. */
@@ -363,6 +365,7 @@ export class AgentControlService {
   private readonly segmentSeconds: number;
   private readonly audit: AgentControlOptions["audit"];
   private readonly forceStopGraceMs: number;
+  private readonly defaultExecutor: "host" | "orbstack-container";
   private readonly providerPermissions: ProviderPermissionPreferenceReader | undefined;
   private readonly workerCoordination: WorkerInterventionProjection | undefined;
   private readonly interventionPollMs: number;
@@ -389,6 +392,7 @@ export class AgentControlService {
     this.segmentSeconds = Math.max(1, Math.min(options.segmentSeconds ?? MAX_WAIT_SEGMENT_SECONDS, MAX_WAIT_SECONDS));
     this.audit = options.audit;
     this.forceStopGraceMs = Math.max(1_000, options.forceStopGraceMs ?? 5_000);
+    this.defaultExecutor = options.defaultExecutor ?? "host";
     this.providerPermissions = options.providerPermissions;
     this.workerCoordination = options.workerCoordination;
     this.interventionPollMs = Math.max(10, options.interventionPollMs ?? 100);
@@ -423,11 +427,7 @@ export class AgentControlService {
       "thread.list",
       binding.scope.kind === "workspace" ? { cwd: binding.scope.cwd } : {},
     );
-    const visible = this.registry.list().filter((record) =>
-      record.id !== request.actorSessionId && inScope(binding.grant.scope, record)
-    );
-    const page = visible.slice(request.cursor, request.cursor + request.limit);
-    const nextCursor = request.cursor + page.length;
+    const { page, total, nextCursor } = visibleThreadPage(this.registry.list(), request, binding.grant.scope);
     return {
       view: request.view,
       threads: page.map((record) => {
@@ -436,10 +436,10 @@ export class AgentControlService {
           ? statusRecord(record, truth)
           : { ...boundedRecord(record), ...(truth === undefined ? {} : { truth }) };
       }),
-      total: visible.length,
+      total,
       cursor: request.cursor,
       returned: page.length,
-      ...(nextCursor < visible.length ? { nextCursor } : {}),
+      ...(nextCursor < total ? { nextCursor } : {}),
     };
   }
 
@@ -760,12 +760,13 @@ export class AgentControlService {
       );
     }
     const cursor = request.provider === "cursor";
-    const sandbox = request.sandbox ?? (cursor ? "workspace-write" : "read-only");
+    const claude = request.provider === "claude";
+    const sandbox = request.sandbox ?? (cursor || claude ? "workspace-write" : "read-only");
     if (cursor && (sandbox === "read-only" || request.approvalMode === "prompt")) {
       throw new AgentControlError("PROVIDER_APPROVAL_MODE_UNSUPPORTED",
         "Managed Cursor workers require workspace-write and Run Everything. Use the Scout profile for read-only inspection.");
     }
-    const approvalMode = cursor ? "auto" : request.approvalMode
+    const approvalMode = cursor || claude ? "auto" : request.approvalMode
       ?? await this.configuredApprovalMode(request.provider, sandbox);
     // Judged against what the providers advertise right now, which is the same set Fleet's composer
     // and `cyberdeck_provider_capabilities` are served, so an offered model can never be a refused one.
@@ -795,6 +796,7 @@ export class AgentControlService {
       sandbox,
       approvalMode,
       writableRoots: workspaceWritableRoots(workspace),
+      claudeReadOnlyMount: (request.executor ?? this.defaultExecutor) === "orbstack-container",
       // Every delegated worker is started with `kind: "worker"`, which is what makes the adapters
       // inject the Cyberdeck MCP server.
       mcpInjected: true,
@@ -1338,10 +1340,6 @@ function actorFamilyKey(record: SessionRecord): string | undefined {
     return orchestratorKey({ kind: "workspace", cwd: record.cwd });
   }
   return undefined;
-}
-
-function inScope(scope: { kind: string; cwd?: string }, record: SessionRecord): boolean {
-  return scope.kind === "fleet" || (scope.kind === "workspace" && scope.cwd === record.cwd);
 }
 
 function taskName(prompt: string): string {

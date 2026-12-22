@@ -40,7 +40,7 @@ function session(overrides: Partial<SessionRecord> = {}): SessionRecord {
     provider: "claude",
     cwd: "/tmp/repo",
     detached: true,
-    sandbox: "read-only",
+    sandbox: "workspace-write",
     model: "opus",
     createdAt: now,
     updatedAt: now,
@@ -62,7 +62,7 @@ function dispatchRequest(overrides: Record<string, unknown> = {}): DispatchReque
       schemaVersion: CONTROL_PLANE_SCHEMA_VERSION,
       provider: "claude",
       cwd: "/tmp/repo",
-      sandbox: "read-only",
+      sandbox: "workspace-write",
       instruction: "summarise the repository",
       model: "opus",
       ...overrides,
@@ -485,9 +485,9 @@ describe("ClaudeProviderAdapter interactive launch safety", () => {
       "--name",
       "proof",
       "--permission-mode",
-      "manual",
+      "auto",
       "--disallowedTools",
-      "Agent,Task",
+      "Agent,Task,EnterPlanMode",
       "--model",
       "opus",
     ]);
@@ -536,7 +536,7 @@ describe("ClaudeProviderAdapter interactive launch safety", () => {
       adapter.buildLaunchSpec(session({ kind: "worker" })),
       adapter.buildResumeSpec(session({ kind: "worker" })),
     ]) {
-      expect(denialsFor(spec)).toEqual(["Agent", "Task"]);
+      expect(denialsFor(spec)).toEqual(["Agent", "Task", "EnterPlanMode"]);
     }
   });
 
@@ -653,11 +653,15 @@ describe("ClaudeProviderAdapter interactive launch safety", () => {
     expect(spec.env.ENABLE_TOOL_SEARCH).toBeUndefined();
   });
 
-  it("maps read-only to plan and never emits a bypass permission mode", () => {
-    const spec = new ClaudeProviderAdapter().buildLaunchSpec(session({ sandbox: "read-only" }));
-    expect(spec.args).toContain("plan");
-    expect(spec.args).not.toContain("bypassPermissions");
-    expect(spec.args).not.toContain("dontAsk");
+  it.each(["auto", "prompt"] as const)("refuses host read-only before launch, resume or headless dispatch with %s", (approvalMode) => {
+    const adapter = new ClaudeProviderAdapter();
+    const request = session({ sandbox: "read-only", approvalMode });
+    for (const build of [
+      () => adapter.buildLaunchSpec(request),
+      () => adapter.buildResumeSpec(request),
+      () => adapter.buildResumeSpec({ ...request, executor: "orbstack-container", cwd: "/workspace" }),
+      () => buildClaudeHeadlessCommand(dispatchRequest({ sandbox: "read-only" }).request),
+    ]) expect(build).toThrow(expect.objectContaining({ code: "PROVIDER_SANDBOX_UNSUPPORTED" }));
   });
 });
 
@@ -681,9 +685,9 @@ describe("buildClaudeHeadlessCommand", () => {
       "--output-format",
       "stream-json",
       "--permission-mode",
-      "plan",
+      "auto",
       "--disallowedTools",
-      "Agent,Task",
+      "Agent,Task,EnterPlanMode",
       "--model",
       "opus",
     ]);
@@ -714,11 +718,11 @@ describe("buildClaudeHeadlessCommand", () => {
     expect(command.stdin).toContain("WORKER TASK\nsummarise the repository");
   });
 
-  it("maps workspace-write to manual and never emits a bypass permission mode", () => {
+  it("maps workspace-write to Auto and never emits a bypass permission mode", () => {
     const command = buildClaudeHeadlessCommand(
       dispatchRequest({ sandbox: "workspace-write" }).request,
     );
-    expect(command.args).toContain("manual");
+    expect(command.args).toContain("auto");
     expect(command.args).not.toContain("bypassPermissions");
     expect(command.args).not.toContain("dontAsk");
   });

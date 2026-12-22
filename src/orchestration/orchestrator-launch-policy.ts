@@ -13,17 +13,16 @@ export async function prepareOrchestratorLaunch(selection: Selection, scope: Orc
   preferences?: ProviderPermissionPreferenceReader, capabilities: readonly CyberdeckCapability[] = ORCHESTRATOR_GRANT_CAPABILITIES,
   name = `Cyberdeck orchestrator (${selection.provider}${selection.model === undefined ? "" : `:${selection.model}`})`,
 ): Promise<{ request: StartSessionRequest; warnings: string[] }> {
-  let approvalMode = selection.approvalMode;
+  const sandbox = orchestratorSandbox(selection.provider);
+  let approvalMode: ApprovalMode | undefined = selection.provider === "claude" ? "auto" : selection.approvalMode;
   if (approvalMode === undefined) {
     const policy = (await preferences?.list())?.[selection.provider];
     if (policy !== undefined) {
-      const resolution = resolveProviderPermission(selection.provider, policy, "read-only");
+      const resolution = resolveProviderPermission(selection.provider, policy, sandbox);
       if (!resolution.ok) throw Object.assign(new Error(resolution.message), { code: "APPROVAL_MODE_NOT_SUPPORTED" });
       approvalMode = resolution.value.application.kind === "post-launch-command" ? "auto" : resolution.value.application.value;
     }
   }
-  approvalMode ??= selection.provider === "claude" ? "auto" : undefined;
-  const sandbox = orchestratorSandbox(selection.provider);
   const plan = resolveProviderPermissionPlan(selection.provider, { sandbox, approvalMode, mcpInjected: true, codexApproveForMe: selection.provider === "codex" });
   if (!plan.ok) throw Object.assign(new Error(plan.message), { code: plan.code });
   return { request: { ...selection, ...(approvalMode === undefined ? {} : { approvalMode }), sandbox,

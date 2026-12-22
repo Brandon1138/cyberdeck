@@ -32,6 +32,8 @@ export class GrokProviderAdapter implements ProviderAdapter {
     const { mcp, stateDirectory } = this.options;
     return {
       id: s.id, cwd: s.cwd, kind: s.kind ?? null, sandbox: s.sandbox,
+      ...(s.kind === "orchestrator" ? { generation: s.generation ?? 1,
+        ...((s.generation ?? 1) === 1 && s.initialInstructionId ? { initialInstructionId: s.initialInstructionId } : {}) } : {}),
       model: s.model ?? null, effort: s.effort ?? null, instructions: s.providerInstructions ?? null,
       binding: join(stateDirectory, "grok", "bindings", s.id + ".json"),
       reply: s.sandbox === "read-only" && hasReplyPort(s.cwd) ? relayServer(s.cwd, mcp) : null,

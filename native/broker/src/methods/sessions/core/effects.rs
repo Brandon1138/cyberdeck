@@ -38,6 +38,11 @@ impl SessionEffects for Effects {
         }
         Ok(())
     }
+    fn resident_link_lost(&self, id: &str) {
+        if let Some(core) = self.0.upgrade() {
+            *core.maintenance.lock() = Some(id.into());
+        }
+    }
     fn observe_output(&self, r: &mut RuntimeSession, data: &Bytes) {
         if let Some(core) = self.0.upgrade() {
             if r.headless() {

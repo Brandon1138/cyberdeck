@@ -35,6 +35,9 @@ export const BrokerEventTypeSchema = z.enum([
   "session.deleted",
   /** Cyberdeck created a worktree for a worker. `data` names the path, branch, base, and repository. */
   "workspace.provisioned",
+  /** Intent for an exact, grant-scoped folder decision. A request alone is not a receipt. */
+  "workspace.trust.requested",
+  "workspace.trust.result",
   "scout.report.captured",
   "scout.budget.exhausted",
   "scout.launch.failed",

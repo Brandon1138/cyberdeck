@@ -24,7 +24,7 @@ import { WorkerTurnObservationAdapter } from "../../src/runtime/worker-turn-obse
 const CLEAR = "\u001b[2J\u001b[H";
 const READY = {
   codex: `\u001b]0;Codex\u0007${CLEAR}› Ask Codex to do anything\n  ? for shortcuts  100% context left\n`,
-  claude: `\u001b]0;Claude\u0007${CLEAR}────────────────────\n❯ \n────────────────────\n  ? for shortcuts\n`,
+  claude: `\u001b]0;Claude\u0007${CLEAR}────────────────────\n❯ \n────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n`,
   cursor: `${CLEAR}→ Add a follow-up\n`,
   antigravity: `${CLEAR}│ > Ask Gemini about this codebase │\n? for shortcuts\n`,
 } as const;
@@ -38,6 +38,7 @@ class ScriptedRuntime implements SessionRuntime {
   write(data: Buffer) { this.writes.push(Buffer.from(data)); }
   resize() {}
   snapshot() { return Buffer.from(this.replay); }
+  resetReplay() { this.replay = CLEAR; }
   kill() { for (const listener of this.exit) listener(0); }
   onOutput(listener: (chunk: Buffer) => void) {
     this.output.add(listener);
@@ -75,6 +76,14 @@ async function harness(provider: ProviderId = "codex", initialPrompt?: string, n
           buildLaunchSpec: (session) => ({ executable: "fixture", args: [], cwd: session.cwd, env: {} }),
           buildResumeSpec: (session) => ({ executable: "fixture", args: [], cwd: session.cwd, env: {} }),
         };
+  if (adapter instanceof ClaudeProviderAdapter && initialPrompt === undefined) {
+    // Exercise the delivery gate with a blank replay after the separate admission check.
+    const verify = adapter.verifyLaunch;
+    vi.spyOn(adapter, "verifyLaunch").mockImplementation(async (terminal) => {
+      await verify(terminal);
+      handles.at(-1)!.resetReplay();
+    });
+  }
   const registry = new SessionRegistry({
     config: BrokerRuntimeConfigSchema.parse(now === undefined ? {} : { workerStallSeconds: 1 }),
     ...(now === undefined ? {} : { now }),
@@ -82,6 +91,7 @@ async function harness(provider: ProviderId = "codex", initialPrompt?: string, n
     adapters: { [provider]: adapter },
     sessionRuntimeFactory: () => {
       const handle = new ScriptedRuntime();
+      if (provider === "claude") handle.emit(READY.claude);
       handles.push(handle);
       return handle;
     },
@@ -90,11 +100,11 @@ async function harness(provider: ProviderId = "codex", initialPrompt?: string, n
   });
   const record = await registry.start({
     provider, model: provider === "claude" ? "opus" : undefined,
-    cwd: directory, sandbox: "read-only", detached: true, kind: "orchestrator",
+    cwd: directory, sandbox: provider === "claude" ? "workspace-write" : "read-only", detached: true, kind: "orchestrator",
   }, initialPrompt);
   const binding: OrchestratorBinding = {
     key: "fleet", kind: "primary", sessionId: record.id, provider,
-    cwd: directory, sandbox: "read-only", scope: { kind: "fleet" },
+    cwd: directory, sandbox: record.sandbox, scope: { kind: "fleet" },
     grant: { subjectSessionId: record.id, capabilities: [...ORCHESTRATOR_GRANT_CAPABILITIES], scope: { kind: "fleet" } },
     createdAt: record.createdAt, updatedAt: record.createdAt,
   };
@@ -256,12 +266,13 @@ describe("automated provider startup delivery", () => {
     },
   );
 
-  it.each(["codex", "claude"] as const)("preserves the first %s turn started through native launch arguments", async (provider) => {
+  it.each(["codex", "claude"] as const)("preserves the first %s turn started through the launch coordinator", async (provider) => {
     const { registry, record, handles } = await harness(provider, "Answer the launch prompt.");
     handles[0]!.emit(`\u001b]0;⠹ Working\u0007${CLEAR}Working\nesc to interrupt\n`);
     handles[0]!.emit(`${READY[provider]}\n`);
     await vi.waitFor(() => expect(registry.workerTruth(record.id).completedTurns).toBe(1));
-    expect(handles[0]!.writes).toEqual([]);
+    expect(handles[0]!.writes).toHaveLength(provider === "claude" ? 1 : 0);
+    if (provider === "claude") expect(handles[0]!.writes[0]!.toString()).toContain("Answer the launch prompt.");
   });
 
   it("keeps human control ahead of a Claude startup brief and flushes after detach", async () => {
@@ -279,7 +290,7 @@ describe("automated provider startup delivery", () => {
   it("keeps a directed Claude handoff durable during startup and replays it until explicit acknowledgement", async () => {
     const { registry, record, handles, queue, directory, binding } = await harness("claude");
     const worker = await registry.start({
-      provider: "claude", model: "opus", kind: "worker", cwd: directory, sandbox: "read-only", detached: true,
+      provider: "claude", model: "opus", kind: "worker", cwd: directory, sandbox: "workspace-write", detached: true,
     });
     cleanups.push(async () => { await registry.stop(worker.id); });
     const coordination = new WorkerCoordinationService({ store: new WorkerCoordinationStore(directory) });

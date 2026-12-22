@@ -283,6 +283,19 @@ impl LiveRegistry {
                 fingerprint,
                 answer,
                 |data| {
+                    if matches!(provider.as_str(), "claude" | "codex")
+                        && descriptor
+                            .as_ref()
+                            .is_some_and(|d| d["kind"] == "workspace-trust")
+                    {
+                        if r.trust_answered {
+                            return Err(RegistryError::new(
+                                "SESSION_BUSY",
+                                "Folder decision already sent",
+                            ));
+                        }
+                        r.trust_answered = true;
+                    }
                     r.runtime()?.write(data)?;
                     r.stall_since = Instant::now();
                     r.revision += 1;

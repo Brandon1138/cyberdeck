@@ -205,6 +205,17 @@ impl SessionCore {
         let seconds = r.stall_since.elapsed().as_secs();
         let window = self.config["workerStallSeconds"].as_u64().unwrap_or(60);
         let mut stalled = None;
+        let claude_gap = if r.claude_follow_up() {
+            r.claude_prompt_gap().or_else(|| match r.delivery_hold() {
+                Some("provider-busy") => Some("Newer work has no matching completion evidence."),
+                Some("native-evidence-unavailable") => {
+                    Some("Current Claude activity is unconfirmed by the bound transcript.")
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         let (state, detail): (&str, String) = if r.terminal_finalizing {
             truth["composerOccupied"] = false.into();
             truth["modalOpen"] = false.into();
@@ -242,13 +253,18 @@ impl SessionCore {
             "starting"=>("starting","Provider process launching".into()),
             _ if r.composer.modal_open||activity==NeedsInput=>("blocked-modal",if r.composer.occupied{"Blocked on a provider prompt with unsent text in the composer"}else{"Blocked on a provider prompt; no turn will run until it is answered"}.into()),
             _ if r.composer.occupied&&activity!=Working=>("blocked-composer","Unsent text is sitting in the provider composer; no turn is running".into()),
-            _ if completed>0 && r.awaiting_input_ready() && activity!=Working=>{
+            _ if completed>0 && (r.awaiting_input_ready() || claude_gap.is_some()) && activity!=Working=>{
                 // A receipt ends a turn. It does not establish a safe input
                 // boundary, nor can a held follow-up restart the provider.
                 let held = r.delivery_held;
                 truth["inputReadiness"] = if held { "delivery-held" } else { "unconfirmed" }.into();
                 let reason = if held { "Message held until the input box is ready" } else { "Input readiness is unconfirmed" };
-                ("unknown", format!("{reason} after {completed} settled turn(s)"))
+                let mut detail = format!("{reason} after {completed} settled turn(s)");
+                if let Some(gap) = claude_gap {
+                    detail.push_str(". ");
+                    detail.push_str(gap);
+                }
+                ("unknown", detail)
             }
             _ if r.awaiting_input_ready()&&activity!=Working=>{
                 if let Some(n)=r.readiness.stalled_for_seconds(window){
@@ -282,6 +298,15 @@ impl SessionCore {
         if state == "blocked-modal"
             && let Some(modal) = self.registry().effects.modal(r)
         {
+            if modal["kind"] == "workspace-trust" && matches!(r.provider(), "claude" | "codex") {
+                truth["detail"] = if modal["answers"].as_array().is_none_or(Vec::is_empty) {
+                    "Folder trust needs operator inspection. No verified answer is available for this screen."
+                } else if record["kind"] == "orchestrator" {
+                    "Folder trust requires an operator modal-answers grant on the primary repository. Inspect the path and use cyberdeck_orchestrator_answer_modal with this fingerprint and an offered answer."
+                } else {
+                    "Folder trust requires an operator modal-answers grant on the primary repository. Inspect the path and use worker_ctl answer_modal with this fingerprint and an offered answer."
+                }.into();
+            }
             truth["modal"] = modal
         }
         if let Some(seconds) = stalled {

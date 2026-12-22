@@ -32,6 +32,7 @@ function harness(allowed = true, provider = "claude", text = CLAUDE_TRUST) {
       : { status: "fingerprint-mismatch" as const, descriptor: modal });
   const append = vi.fn(async (_event: BrokerEvent) => undefined);
   const policy = new ModalAnswerPolicy({ grants: { allowsRoot: async () => allowed },
+    trustRoot: async () => "/repo",
     probe: { gitCommonDirectory: async () => "/repo/.git", primaryWorktree: async () => "/repo" }, canonicalize: async (path) => path });
   const deps = { registry: { get: (id: string) => records.get(id)!, answerWorkerModal: press,
     workerTruth: () => ({ state: "blocked-modal" as const, modal, completedTurns: 0, canonicalTurns: 0,

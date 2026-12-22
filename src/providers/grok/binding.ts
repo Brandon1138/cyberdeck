@@ -7,6 +7,9 @@ export interface GrokConfig {
   id: string;
   cwd: string;
   kind: string | null;
+  /** Launch-local identity. The persistent ACP binding survives resume. */
+  generation?: number;
+  initialInstructionId?: string;
   sandbox: "read-only" | "workspace-write";
   model: string | null;
   effort?: string | null;

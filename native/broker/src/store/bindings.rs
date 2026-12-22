@@ -350,7 +350,7 @@ impl OrchestratorStore {
     fn select_resident<T>(&mut self, select: impl FnOnce(&Resident) -> T) -> Result<T> {
         let (active, value) = self
             .resident
-            .read_selected(|s| {
+            .read_reconciled(|s| {
                 (
                     s.state["activeBinding"]["sessionId"]
                         .as_str()
@@ -358,6 +358,7 @@ impl OrchestratorStore {
                     select(s),
                 )
             })
+            .map(|pair| pair.0)
             .map_err(|e| {
                 StoreError::diagnostic(
                     "STRIGOI_CORRUPT_STATE",

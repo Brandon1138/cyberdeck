@@ -66,15 +66,27 @@ async fn write<S: AsyncWrite + Unpin>(stream: &mut S, frame: ServerFrame) -> io:
     stream.write_all(&bytes?).await
 }
 
+#[cfg(test)]
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    registry: Arc<MethodRegistry>,
+    request_shutdown: mpsc::Sender<()>,
+    drain: watch::Receiver<()>,
+) -> io::Result<()> {
+    serve_peer(stream, registry, request_shutdown, drain, None).await
+}
+
+pub(super) async fn serve_peer<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     registry: Arc<MethodRegistry>,
     request_shutdown: mpsc::Sender<()>,
     mut drain: watch::Receiver<()>,
+    peer: Option<u32>,
 ) -> io::Result<()> {
     let mut pending = BytesMut::new();
     let mut decoder = JsonlDecoder::default();
-    let (context, mut events) = Connection::new();
+    let (mut context, mut events) = Connection::new();
+    context.operator_peer = peer;
     let mut in_flight = FuturesUnordered::new();
     let mut reading = true;
     // At most one read's complete frames await admission. The first large

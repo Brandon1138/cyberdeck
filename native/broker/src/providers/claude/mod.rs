@@ -3,6 +3,7 @@ pub mod dispatch;
 pub mod settings;
 pub mod stream;
 pub mod trust;
+pub(crate) mod verify_auto;
 
 use super::{
     CyberdeckMcpLaunch, Environment, Launch, LaunchFile, ProviderLaunchSpec, Result,
@@ -41,9 +42,9 @@ fn no_subagents(args: &mut Vec<String>, orchestrator: bool) {
         &[
             "--disallowedTools",
             if orchestrator {
-                "Agent,Task,Skill(update-config)"
+                "Agent,Task,EnterPlanMode,Skill(update-config)"
             } else {
-                "Agent,Task"
+                "Agent,Task,EnterPlanMode"
             },
         ],
     );
@@ -64,6 +65,8 @@ fn ceilings(mut env: Environment) -> Environment {
 pub struct ClaudeProviderAdapter {
     pub source: Environment,
     pub home: PathBuf,
+    /// Set only by the guest adapter. OrbStack inspects the bind mount before spawn.
+    pub(crate) guest_workspace_mount: bool,
     /// App state root for worker-mcp.json and orchestrator-mcp.json.
     pub app_state: PathBuf,
     pub launch_files: SessionLaunchFiles,
@@ -82,6 +85,7 @@ impl ClaudeProviderAdapter {
         Self {
             source,
             home,
+            guest_workspace_mount: false,
             app_state,
             launch_files: SessionLaunchFiles::default(),
             mcp: None,
@@ -105,6 +109,7 @@ impl ClaudeProviderAdapter {
 impl ClaudeProviderAdapter {
     pub fn plan(&self, session: &mut Value, mode: Launch<'_>) -> Result<super::LaunchPlan> {
         let mut spec = self.build_spec(session, mode)?;
+        session["approvalMode"] = "auto".into();
         let files = self.prepare_launch(session, &mut spec)?;
         Ok(super::LaunchPlan { spec, files })
     }
@@ -130,7 +135,11 @@ impl ClaudeProviderAdapter {
             &mut args,
             &["--name", session["name"].as_str().unwrap_or(id)],
         );
-        permissions::add(&mut args, self.id(), session)?;
+        let guest_mount = self.guest_workspace_mount
+            && session["kind"] == "worker"
+            && session["executor"] == "orbstack-container"
+            && cwd == "/workspace";
+        permissions::add(&mut args, self.id(), session, guest_mount)?;
         no_subagents(&mut args, orchestrator);
         extend(&mut args, &["--model", required(session, "model")?]);
         if let Some(effort) = session["effort"].as_str() {
@@ -286,7 +295,7 @@ pub fn build_headless_command(
             "--output-format",
             "stream-json",
             "--permission-mode",
-            permissions::claude_mode(required(request, "sandbox")?, false),
+            permissions::claude_mode(required(request, "sandbox")?, false)?,
         ],
     );
     no_subagents(&mut args, false);

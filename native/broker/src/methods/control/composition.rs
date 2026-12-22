@@ -157,7 +157,7 @@ async fn writable_registry_routes_worker_job_resident_editor_and_drains() {
         &reg,
         "job.submit",
         json!({"request":{"provider":"claude","model":"sonnet","cwd":root,
-        "sandbox":"read-only","instruction":"local wire job"},"idempotencyKey":"wire"}),
+        "sandbox":"workspace-write","instruction":"local wire job"},"idempotencyKey":"wire"}),
     )
     .await
     .unwrap();

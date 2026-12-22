@@ -90,7 +90,12 @@ impl Snapshot {
     }
 }
 impl Live {
-    pub(crate) fn approval(&self, p: &mut Value, orc: bool) -> Result<(), RpcError> {
+    pub(crate) fn approval(&self, p: &mut Value) -> Result<(), RpcError> {
+        // Legacy prompt requests and saved preferences cannot select a second Claude mode.
+        if p["provider"] == "claude" {
+            p["approvalMode"] = "auto".into();
+            return Ok(());
+        }
         if p.get("approvalMode").is_some() {
             return Ok(());
         }
@@ -118,7 +123,6 @@ impl Live {
                 ));
             }
             Some(policy) => policy == "automatic",
-            None if orc && provider == "claude" => true,
             None => return Ok(()),
         };
         p["approvalMode"] = if auto { "auto" } else { "prompt" }.into();
@@ -193,9 +197,6 @@ pub(crate) fn warnings(p: &Value, orc: bool) -> Vec<&'static str> {
     match text(&p["provider"]) {
         "codex" if !orc => vec![
             "codex applies automatic approval to shell execution but not to Cyberdeck MCP tool calls, so a session that reports over MCP will still stop at an interactive approval prompt. Instruct it to report through the `cyberdeck` CLI instead.",
-        ],
-        "claude" if p["sandbox"] == "read-only" => vec![
-            "Claude's only write-denying permission mode is `plan`, which still asks before leaving it. Automatic approval cannot be honored without widening the read-only sandbox this request asked for.",
         ],
         "cursor" if p["sandbox"] == "read-only" => vec![
             "Cursor grants automatic approval with `/run-everything`, which is not bounded by the read-only mode. It is withheld so a read-only request is not widened; the session keeps asking.",

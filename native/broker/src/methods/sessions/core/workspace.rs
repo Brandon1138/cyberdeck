@@ -151,56 +151,103 @@ fn git(cwd: &str, args: &[&str]) -> std::result::Result<String, String> {
         })
 }
 
+// A repository grant does not authorize the parent of a worktree, the
+// operator's home, a shared directory or an arbitrary gitdir redirect.
+fn private_checkout(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(name) = path.to_str() else {
+        return false;
+    };
+    if !path.is_absolute()
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+        || path.components().count() < 3
+        || matches!(
+            name,
+            "/private/tmp" | "/private/var" | "/var/tmp" | "/Users/Shared"
+        )
+        || std::env::var_os("HOME").is_some_and(|home| Path::new(&home).starts_with(path))
+        || path.canonicalize().ok().as_deref().and_then(Path::to_str) != Some(name)
+        || !path.metadata().is_ok_and(|m| {
+            m.is_dir() && m.uid() == nix::unistd::getuid().as_raw() && m.mode() & 0o022 == 0
+        })
+    {
+        return false;
+    }
+    // Never opt into repository-supplied settings, MCP servers, tools or hooks
+    // through the folder grant. Symlinks and unreadable entries fail closed.
+    for dir in [".claude", ".codex"] {
+        match path.join(dir).symlink_metadata() {
+            Ok(m)
+                if m.is_dir()
+                    && m.uid() == nix::unistd::getuid().as_raw()
+                    && m.mode() & 0o022 == 0 =>
+            {
+                ()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return false,
+        }
+    }
+    [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/hooks",
+        ".claude/hooks.json",
+        ".mcp.json",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".codex/hooks",
+        ".codex/rules",
+    ]
+    .iter()
+    .all(|file| {
+        path.join(file)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+pub(crate) fn trust_root(cwd: &str) -> Option<String> {
+    let path = Path::new(cwd);
+    if !private_checkout(path) || git(cwd, &["rev-parse", "--show-toplevel"]).ok()? != cwd {
+        return None;
+    }
+    let list = git(cwd, &["worktree", "list", "--porcelain", "-z"]).ok()?;
+    let mut roots = list
+        .split('\0')
+        .filter_map(|line| line.strip_prefix("worktree "));
+    let primary = roots.next()?;
+    if primary != cwd && (!roots.any(|root| root == cwd) || !private_checkout(Path::new(primary))) {
+        return None;
+    }
+    // A forged .git file can name someone else's common directory. Check
+    // membership from the primary as well, never from request metadata.
+    let common = |dir| {
+        git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok()
+    };
+    if common(cwd)? != common(primary)? {
+        return None;
+    }
+    Some(primary.into())
+}
+
 pub(super) fn granted(root: &Path, cwd: &str) -> bool {
-    let grants = root.join("orchestration/modal-answer-grants.jsonl");
-    if !grants.is_file() {
+    if !root
+        .join("orchestration/modal-answer-grants.jsonl")
+        .is_file()
+    {
         return false;
     }
-    let Ok(common) = git(cwd, &["rev-parse", "--git-common-dir"]) else {
-        return false;
-    };
-    if common.is_empty() {
-        return false;
-    }
-    let common = Path::new(cwd).join(common);
-    let primary = if common.ends_with(".git") {
-        common.parent().map(PathBuf::from)
-    } else {
-        git(cwd, &["worktree", "list", "--porcelain"])
-            .ok()
-            .and_then(|v| {
-                v.lines()
-                    .next()?
-                    .strip_prefix("worktree ")
-                    .map(PathBuf::from)
-            })
-    };
-    let Some(primary) = primary.and_then(|p| p.canonicalize().ok()) else {
-        return false;
-    };
-    let mut allowed = false;
-    let valid = store::complete_jsonl_lines(&grants, |line, _| {
-        if line.trim().is_empty() {
-            return Ok(());
-        }
-        let row = jsjson::document(line)?;
-        if row["authority"] != "operator"
-            || !crate::projection::sessions::valid_uuid(text(&row["eventId"]))
-            || jsjson::date_parse_ms(text(&row["occurredAt"])).is_none()
-            || text(&row["root"]).is_empty()
-            || !matches!(
-                text(&row["recordType"]),
-                "modal-answer.granted" | "modal-answer.revoked"
-            )
-        {
-            return Err(StoreError::Invalid("Invalid modal answer grant"));
-        }
-        if Path::new(text(&row["root"])) == primary {
-            allowed = row["recordType"] == "modal-answer.granted"
-        }
-        Ok(())
-    });
-    valid.is_ok() && allowed
+    trust_root(cwd).is_some_and(|primary| {
+        crate::methods::session_io::modal::Grants::new(root)
+            .allows_root(&primary)
+            .unwrap_or(false)
+    })
 }
 
 fn provision_error(message: impl Into<String>) -> Error {

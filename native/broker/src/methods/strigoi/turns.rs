@@ -23,7 +23,7 @@ impl Control {
             Ok(Next::By(start + 120000))
         }
     }
-    fn turn_event(
+    pub(super) fn turn_event(
         &self,
         who: &Value,
         id: &str,

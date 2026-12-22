@@ -281,6 +281,11 @@ export function projectWorkerTruth(input: WorkerTruthInput): WorkerTruth {
         ? "Blocked on a provider prompt with unsent text in the composer"
         : "Blocked on a provider prompt; no turn will run until it is answered",
     );
+    if (input.modal?.kind === "workspace-trust" && ["claude", "codex"].includes(input.modal.provider)) {
+      return { ...settled, modal: input.modal, detail: input.modal.answers.length === 0
+        ? "Folder trust needs operator inspection. No verified answer is available for this screen."
+        : "Folder trust requires an operator modal-answers grant on the primary repository. Inspect the path and use worker_ctl answer_modal or cyberdeck_orchestrator_answer_modal with this fingerprint and an offered answer." };
+    }
     return input.modal === undefined ? settled : { ...settled, modal: input.modal };
   }
   if (input.composer.occupied && input.activity !== "working") {

@@ -31,5 +31,5 @@ export const CLAUDE_ORCHESTRATOR_TOOL_DENIALS: readonly string[] = ["Skill(updat
  * to it, so every denial has to be composed into this single comma-separated list.
  */
 export function addClaudeNoSubagentArgs(args: string[], extraDenials: readonly string[] = []): void {
-  args.push("--disallowedTools", ["Agent", "Task", ...extraDenials].join(","));
+  args.push("--disallowedTools", ["Agent", "Task", "EnterPlanMode", ...extraDenials].join(","));
 }

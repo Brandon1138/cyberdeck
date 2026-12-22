@@ -177,9 +177,20 @@ pub fn write_hooks(
             }]
         }
     });
-    if session["kind"] == "worker" {
+    if orchestrator || session["kind"] == "worker" {
+        // Stop is evidence only. Keep notice delivery on PreInvocation.
+        let mut stop = command("Stop", true);
+        if orchestrator {
+            let generation = session["generation"].as_u64().unwrap_or(1);
+            stop.push_str(&format!(" --generation {generation}"));
+            if generation == 1
+                && let Some(instruction) = session["initialInstructionId"].as_str()
+            {
+                stop.push_str(&format!(" --initial-instruction-id {}", quote(instruction)));
+            }
+        }
         hooks["cyberdeck"]["Stop"] = json!([{
-            "type":"command", "timeout":10, "command":command("Stop", true)
+            "type":"command", "timeout":10, "command":stop
         }]);
     }
     if session["kind"].as_str().is_none() {

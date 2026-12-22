@@ -2,6 +2,7 @@ import { terminalOutput } from "./terminal-output.js";
 import { antigravityReview } from "./antigravity-review.js";
 import { CURSOR_BUILD_PROMPT, cursorComposerActivity, cursorFooterStart, isCursorWorkingLine } from "./cursor-composer.js";
 import { startupDialogPosition } from "./startup-dialog-activity.js";
+import { folderDialog } from "./folder-dialog.js";
 import type { ProviderId } from "./session.js";
 import { InputScreen, type RenderedTerminalScreen } from "./terminal-screen.js";
 
@@ -328,6 +329,8 @@ export function lastTerminalTitle(replay: string): string | undefined {
  * printed.
  */
 export function blockedPromptIndexInTail(provider: ProviderId, tail: string): number {
+  const folder = folderDialog(provider, tail);
+  if (folder) return folder.end - 1;
   if (provider === "antigravity") {
     const review = antigravityReview(tail);
     if (review) return review.index;

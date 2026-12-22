@@ -2,7 +2,7 @@ use super::*;
 use crate::store::strigoi::{recovery_checkpoint, references};
 use sha2::{Digest, Sha256};
 
-fn digest(v: &Value) -> Result<String> {
+pub(super) fn digest(v: &Value) -> Result<String> {
     Ok(hex::encode(Sha256::digest(
         jsjson::stringify(v).map_err(internal)?,
     )))
@@ -47,11 +47,22 @@ impl Control {
         p: &Value,
         id: &str,
     ) -> MethodResult {
+        if blank(id) {
+            return Err(internal("STRIGOI_INVALID_MUTATION"));
+        }
         let refs = &p["sources"];
         let hash = digest(&json!({"identity":who,"prose":p["prose"],"refs":refs}))?;
-        let prior = self
-            .store
-            .with_authority(|| self.replay(&self.authorized(who, false)?, id, &hash))?;
+        let gate = self.store.checkpoint_gate(id);
+        let _capture = gate.lock();
+        let lookup = || {
+            self.store
+                .checkpoint_receipt(id, &hash)
+                .map_err(store_error)
+        };
+        let prior = self.store.with_authority(|| {
+            self.authorized(who, false)?;
+            lookup()
+        })?;
         if let Some(packet) = prior {
             return Ok(packet);
         }
@@ -75,7 +86,7 @@ impl Control {
             .map_err(store_error)?;
         self.store.with_authority(|| {
             let mut state = self.authorized(who, false)?;
-            if let Some(prior) = self.replay(&state, id, &hash)? {
+            if let Some(prior) = lookup()? {
                 return Ok(prior);
             }
             state["latestPacket"] = packet.clone();
@@ -84,7 +95,17 @@ impl Control {
                 "continuityReceipts",
                 json!({"mutationId":id,"requestHash":hash,"packet":packet}),
             );
-            self.save(state, id)?;
+            if let Err(error) = self.save(state, id) {
+                // A failed sync/close is ambiguous. Re-read and confirm once,
+                // never replay capture or append speculatively.
+                if error.code == "STRIGOI_IO_ERROR" {
+                    self.authorized(who, false)?;
+                    if let Some(confirmed) = lookup()? {
+                        return Ok(confirmed);
+                    }
+                }
+                return Err(error);
+            }
             Ok(packet)
         })
     }
@@ -135,7 +156,7 @@ impl Control {
             if packet != initial {
                 return Err(internal("STRIGOI_UNKNOWN_COVERAGE"));
             }
-            if let Some(proof) = foreground
+            if let Some(mut proof) = foreground
                 && state["desired"] == "enabled"
                 && state["transition"]["phase"] == "adopting"
                 && state["transition"]["reason"] == "runtime-recovery"
@@ -143,6 +164,16 @@ impl Control {
                 && state["transition"]["packet"] == packet
                 && state["transition"].get("adoptionTurn").is_none()
             {
+                let prior = &state["transition"]["foregroundAdoption"];
+                // A second receipt can refine review in the same foreground
+                // turn. Never carry demand across native turns.
+                if prior["nativeSessionId"] == proof["nativeSessionId"]
+                    && prior["providerTurnId"] == proof["providerTurnId"]
+                    && prior["startedAt"] == proof["startedAt"]
+                    && let Some(request) = prior.get("continuation")
+                {
+                    proof["continuation"] = request.clone();
+                }
                 state["transition"]["foregroundAdoption"] = proof;
             }
             append(
@@ -153,5 +184,61 @@ impl Control {
             self.save(state, id)?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::strigoi::RESIDENT_SYNC_FAILURES;
+    use std::fs;
+
+    const METHOD: &str = "agent.strigoi.checkpoint";
+    fn setup(root: &Path) -> Control {
+        let fixture =
+            jsjson::parse(include_str!("../../../tests/oracles/p2-strigoi/agent.json")).unwrap();
+        for (key, entry) in fixture["before"].as_object().unwrap() {
+            if let Some(body) = entry["body"].as_str() {
+                fs::write(root.join(key), body).unwrap();
+            } else {
+                fs::create_dir_all(root.join(key)).unwrap();
+            }
+        }
+        Control::new(root, Arc::new(System), Arc::new(Offline))
+    }
+
+    #[test]
+    fn ambiguous_checkpoint_sync_requires_confirmation_without_a_second_append() {
+        for failures in [1, 2] {
+            let tmp = tempfile::tempdir().unwrap();
+            let control = setup(tmp.path());
+            let who = identity(&control.read().unwrap());
+            let request =
+                json!({"actorSessionId":who["sessionId"],"mutationId":"lost","prose":"work"});
+            RESIDENT_SYNC_FAILURES.set(failures);
+            let first = control.execute(METHOD, &request);
+            let current = control.read().unwrap();
+            if failures == 1 {
+                assert_eq!(first.unwrap(), current["latestPacket"]);
+            } else {
+                assert_eq!(first.unwrap_err().code, "STRIGOI_IO_ERROR");
+            }
+            assert_eq!(RESIDENT_SYNC_FAILURES.get(), 0);
+            assert_eq!(current["revision"], 2);
+            drop(control);
+            let control = Control::new(tmp.path(), Arc::new(System), Arc::new(Offline));
+            let path = tmp.path().join("orchestration/strigoi/records.jsonl");
+            let before = fs::read(&path).unwrap();
+            assert_eq!(
+                control.execute(METHOD, &request).unwrap(),
+                current["latestPacket"]
+            );
+            assert_eq!(fs::read(path).unwrap(), before);
+            control.admission.freeze(&who);
+            assert_eq!(
+                control.execute(METHOD, &request).unwrap_err().code,
+                "STRIGOI_FROZEN"
+            );
+        }
     }
 }

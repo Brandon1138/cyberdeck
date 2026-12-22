@@ -26,21 +26,26 @@ export class CodexWorkspaceTrust {
     this.configPath = options.configPath ?? join(homedir(), ".codex", "config.toml");
   }
 
-  trust(cwd: string): Promise<string> {
-    const operation = this.tail.then(() => this.persist(cwd));
+  trust(cwd: string, authorize?: (path: string) => Promise<boolean>): Promise<string> {
+    const operation = this.tail.then(() => this.persist(cwd, authorize));
     this.tail = operation.then(() => undefined, () => undefined);
     return operation;
   }
 
-  private async persist(cwd: string): Promise<string> {
+  private async persist(cwd: string, authorize?: (path: string) => Promise<boolean>): Promise<string> {
     const canonical = await (this.options.canonicalize ?? realpath)(cwd);
-    const source = await readFile(this.configPath, "utf8").catch(
+    const read = () => readFile(this.configPath, "utf8").catch(
       (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return "";
         throw error;
       },
     );
+    const source = await read();
     if (hasProjectTable(source, canonical)) return canonical;
+    if (authorize) {
+      if (!await authorize(canonical)) return canonical;
+      if (await read() !== source) throw new Error("Codex settings changed during trust authorization");
+    }
 
     await mkdir(dirname(this.configPath), { recursive: true });
     const separator = source === "" || source.endsWith("\n") ? "" : "\n";

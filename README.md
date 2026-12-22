@@ -10,6 +10,10 @@ Cyberdeck is a neutral local broker for durable Codex, Claude, Cursor, and Antig
 
 > **Alpha software.** Persisted schemas and provider compatibility may change before the first stable release.
 
+Our design goal is that the operator can delegate work and walk away. Read the
+[autonomy manifesto](MANIFESTO.md), [ADR 0002](docs/adr/0002-unattended-operation.md)
+and [open reliability issues](docs/architecture/autonomy-issues.md).
+
 ## Requirements and installation
 
 Cyberdeck supports native macOS and glibc Linux (Ubuntu, Debian and Arch), including Linux distributions running in WSL2. It requires Node.js 24.18 or newer in the Node 24 release line. Install and authenticate each provider CLI inside the system running Cyberdeck. The cockpit requires the native system `tmux` binary, version 3.3 or newer; Cyberdeck does not bundle or silently install it. The plain Fleet remains usable without it. The optional nvim integration requires Neovim 0.10 or newer.
@@ -327,11 +331,13 @@ an earlier turn cannot answer a later instruction, and an unsent composer buffer
 terminal state, `provider-limit`, rather than a transcript line nobody reads. See
 [docs/architecture/worker-truth.md](docs/architecture/worker-truth.md).
 
-Worker starts may explicitly set provider-neutral `approvalMode` to `auto` for Codex, Claude, or
-Cursor. Cursor maps it to verified post-launch `/run-everything`: Cyberdeck waits for Composer input,
+Managed Claude workers and orchestrators require [native Auto](docs/claude-auto.md) at launch
+and resume. A new Claude worker defaults to `workspace-write`. An explicit `read-only` workspace
+requires an OrbStack worker with an inspected read-only mount. Host requests fail before spawn.
+
+Worker starts may explicitly set provider-neutral `approvalMode` to `auto` for Codex or Cursor. Cursor maps it to verified post-launch `/run-everything`: Cyberdeck waits for Composer input,
 commits the command, reads the enabled state back through the command menu, and always closes that
-menu before submitting the task. MCP-started workers inherit the persisted `/permissions` policy
-when `approvalMode` is omitted. Interactive Antigravity sessions use native `--mode auto --sandbox`.
+menu before submitting the task. For Claude, Auto takes precedence over old `/permissions` preferences. Interactive Antigravity sessions use native `--mode auto --sandbox`.
 The provider can still ask for approval, so Cyberdeck rejects `--approval-mode auto` for Antigravity.
 Use `--approval-mode auto` on the operator CLI only for providers supporting that override.
 
@@ -494,9 +500,9 @@ Their initial prompt paths are fixture-proven but still live-unverified. Provide
 not claimed for either provider: reopening a terminal Cursor or Antigravity thread fails explicitly
 instead of starting a different conversation.
 
-Cyberdeck does not recommend or automatically select a model. If `--model` is omitted, the provider's native default is used. Confirm that default yourself: an omitted Claude model may be Fable depending on local configuration.
+Cyberdeck requires an explicit `--model` for Claude. Other providers may use their native default when the model is omitted.
 
-The read-only mapping uses each provider's native restricted mode. Claude is always spawned with `DISABLE_UPDATES=1`.
+Claude is always spawned with `DISABLE_UPDATES=1`.
 
 ## Attach, watch, detach, and steer
 
@@ -629,7 +635,7 @@ That is the complete zero-call workflow. No test or probe resolves a real provid
 
 | Provider id | Executable | Interactive | Headless | Read-only mapping | Workspace-write mapping |
 | --- | --- | --- | --- | --- | --- |
-| `claude` | `claude` | broker-owned PTY | one-shot per job, not durable | `--permission-mode plan` | `--permission-mode manual` |
+| `claude` | `claude` | broker-owned PTY | one-shot per job, not durable | OrbStack worker only, inspected read-only workspace mount plus `--permission-mode auto` | `--permission-mode auto` |
 | `cursor` | `agent` | broker-owned PTY | one-shot per job, not durable | `--mode plan --sandbox enabled` | unsupported — no `--mode` emitted |
 | `antigravity` | `agy` | broker-owned PTY | one-shot per job, not durable | `--mode auto --sandbox` interactive, `--mode plan --sandbox` headless | **refused** — `ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED` before argv is built |
 | `codex` | `codex` | broker-owned PTY | Phase 1 session only | `-s read-only -a on-request` | `-s workspace-write -a on-request` |
@@ -639,8 +645,8 @@ Headless is **one-shot per job for every provider**: each bounded job is a fresh
 Explicit-model examples — always name the model:
 
 ```bash
-cyberdeck start --provider claude --cwd /absolute/project/path --sandbox read-only --model claude-opus-4-8
-cyberdeck start --provider claude --cwd /absolute/project/path --sandbox read-only --model fable
+cyberdeck start --provider claude --cwd /absolute/project/path --sandbox workspace-write --model opus
+cyberdeck start --provider claude --cwd /absolute/project/path --executor orbstack-container --sandbox read-only --model sonnet
 cyberdeck start --provider codex  --cwd /absolute/project/path --sandbox read-only --model MODEL_NAME
 ```
 

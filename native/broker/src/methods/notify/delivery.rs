@@ -283,6 +283,17 @@ impl Feed {
                 let id = text(&row["targetSessionId"]).to_owned();
                 if native {
                     let ledger = self.ledger(&id)?;
+                    let sources = self.sources();
+                    if let Ok(target) = sources.model.feed_session(&id)
+                        && crate::runtime::assembly::managed_peer(target)
+                        && (target["initialInstructionId"] != row["id"]
+                            || row["expectedTurn"] != 1
+                            || crate::runtime::assembly::initial_receipt(target, &ledger).is_none())
+                    {
+                        row["holdReason"] = json!("native-recovery-unavailable");
+                        self.persist(row, "queued")?;
+                        continue;
+                    }
                     let cancelled = rows(&ledger["turns"]).iter().any(|r| {
                         r["data"]["turnNumber"] == 1 && r["data"]["outcome"] == "cancelled"
                     });

@@ -354,3 +354,6 @@ pub async fn run_shadow(paths: AppPaths) -> Result<(), BrokerError> {
 
 #[cfg(test)]
 mod startup_tests;
+
+#[cfg(test)]
+mod resident_tests;

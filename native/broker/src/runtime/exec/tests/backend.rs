@@ -185,6 +185,35 @@ async fn orbstack_full_command_sequences_launch_and_evidence_match_ts() {
     }
 }
 #[tokio::test]
+async fn claude_auto_guest_refuses_a_writable_mount_for_read_only() {
+    for writable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, docker, backend) = setup(dir.path(), false);
+        let mut req = input(&f, false);
+        req.record["provider"] = "claude".into();
+        req.launch.executable = "claude".into();
+        req.launch.args = vec!["--permission-mode".into(), "auto".into()];
+        let mut inspection = docker.inspection.lock();
+        let mount = inspection["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["Destination"] == "/workspace")
+            .unwrap();
+        mount["RW"] = writable.into();
+        drop(inspection);
+        let result = backend.prepare(req).await;
+        if writable {
+            assert_eq!(result.err().unwrap().code, "CONTAINER_BOUNDARY_MISMATCH");
+        } else {
+            assert!(result.is_ok());
+        }
+        let calls = serde_json::to_string(&*docker.seen.lock()).unwrap();
+        assert!(calls.contains("dst=/workspace,readonly"));
+    }
+}
+
+#[tokio::test]
 async fn refuses_foreign_resource_boundary_drift_and_unsupported_network() {
     let dir = tempfile::tempdir().unwrap();
     let (f, docker, mut b) = setup(dir.path(), false);

@@ -73,7 +73,7 @@ impl CodexProviderAdapter {
         } else {
             args.push("--no-daemon".into());
         }
-        permissions::add(&mut args, self.id(), session)?;
+        permissions::add(&mut args, self.id(), session, false)?;
         if let Some(model) = session["model"].as_str() {
             extend(&mut args, &["-m", model]);
         }

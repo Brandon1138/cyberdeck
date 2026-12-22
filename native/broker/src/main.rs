@@ -16,6 +16,8 @@ use std::path::PathBuf;
 struct Args {
     #[arg(short = 'V', long)]
     version: bool,
+    #[arg(long, hide = true)]
+    resident_supervisor: bool,
     /// Phase 1 shadow on an immutable copy. No lock, recovery writes, pins or events.
     #[arg(long)]
     shadow: bool,
@@ -30,6 +32,9 @@ struct Args {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.resident_supervisor {
+        return cyberdeck_broker::runtime::process::resident::run().await;
+    }
     if args.version {
         let package: serde_json::Value =
             cyberdeck_broker::jsjson::parse(include_str!("../../../package.json"))?;

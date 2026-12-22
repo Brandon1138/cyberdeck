@@ -20,6 +20,9 @@ type Master = AsyncFd<OwnedFd>;
 const DRAIN_MS: u64 = 200; // unixTerminal.js DESTROY_SOCKET_TIMEOUT_MS
 pub(super) struct Terminal(Weak<Master>);
 impl Terminal {
+    pub(super) fn open(&self) -> bool {
+        self.0.strong_count() > 0
+    }
     pub(super) fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         let master = self.0.upgrade().ok_or_else(closed)?;
         let size = window(cols, rows);
@@ -42,7 +45,7 @@ fn cloexec(fd: &OwnedFd) -> io::Result<()> {
     fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     Ok(())
 }
-pub(super) fn spawn(spec: &ProviderLaunchSpec, capacity: usize) -> Result<RuntimeHandle> {
+pub(super) fn spawn(spec: &ProviderLaunchSpec, capacity: usize) -> Result<Arc<Process>> {
     let pty = openpty(Some(&window(80, 24)), None).map_err(io::Error::from)?;
     cloexec(&pty.master)?;
     cloexec(&pty.slave)?;

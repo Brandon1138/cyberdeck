@@ -115,6 +115,68 @@ fn unchanged_durable_reads_share_one_replay_replacement_requires_another() {
 }
 
 #[test]
+fn coordination_growth_keeps_transaction_history_and_rejects_duplicate_suffix() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = seed(tmp.path());
+    let path = tmp.path().join(JOURNAL);
+    let mut row = jsjson::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    let capture = || store.capture_sources(Some(CONTROLLER));
+    let before = EVIDENCE_REPLAYS.get();
+    capture().unwrap();
+    let append = |row: &Value| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&wire::line(row).unwrap())
+            .unwrap()
+    };
+    let initial = row.clone();
+    row["transactionId"] = Uuid::new_v4().to_string().into();
+    row["events"] = json!([]);
+    append(&row);
+    capture().unwrap();
+    assert_eq!(EVIDENCE_REPLAYS.get(), before + 1);
+    append(&initial);
+    for _ in 0..2 {
+        let err = capture().unwrap_err();
+        assert_eq!(err.code(), "DUPLICATE_TRANSACTION_ID");
+        assert_eq!(err.line(), Some(3));
+    }
+}
+
+#[test]
+fn repeated_capture_confirms_once_but_rechecks_durable_head_and_missing_prefix() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StrigoiStore::new(tmp.path());
+    let dir = tmp.path().join("orchestration/strigoi");
+    let head = dir.join("sources.jsonl.head");
+    let log = dir.join("sources.jsonl");
+    let capture = |id| store.capture("turn", id, &json!("test"), &[TARGET.into()]);
+    capture("A").unwrap();
+    let old = fs::read(&head).unwrap();
+    let prefix = fs::read(&log).unwrap();
+    capture("B").unwrap();
+    capture("B").unwrap();
+    let new = fs::read(&head).unwrap();
+    let open = fs::File::open(&head).unwrap();
+    for _ in 0..8 {
+        capture("B").unwrap();
+    }
+    assert_eq!(
+        open.metadata().unwrap().ino(),
+        head.metadata().unwrap().ino()
+    );
+    fs::write(&head, old).unwrap();
+    capture("B").unwrap();
+    assert_eq!(fs::read(&head).unwrap(), new);
+    fs::write(&log, prefix).unwrap();
+    assert_eq!(capture("A").unwrap_err().code(), "STRIGOI_CORRUPT_PINS");
+}
+
+#[test]
 fn append_during_evidence_read_retries_only_the_read_and_rebuilds_projection() {
     let tmp = tempfile::tempdir().unwrap();
     let store = StrigoiStore::new(tmp.path());

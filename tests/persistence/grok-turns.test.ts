@@ -75,9 +75,10 @@ describe("Grok Build completed worker turns", () => {
     expect(await f.read()).toMatchObject(empty);
   });
 
-  it("fails closed on a changed binding and ignores non-worker sessions", async () => {
+  it("fails closed on changed bindings and requires an explicit orchestrator generation", async () => {
     const f = await setup();
     expect(await grokTurnWriter({ ...f.config, kind: "orchestrator" }, f.native, false)).toBeUndefined();
+    await expect(grokTurnWriter({ ...f.config, kind: "orchestrator", generation: 1 }, f.native, false)).rejects.toThrow("binding mismatch");
     await expect(grokTurnWriter(f.config, "other", false)).rejects.toThrow("binding mismatch");
     const publish = await grokTurnWriter(f.config, f.native, false);
     await publish!(answer);

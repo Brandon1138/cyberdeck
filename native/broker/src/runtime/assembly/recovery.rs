@@ -1,7 +1,37 @@
 use super::*;
 use crate::projection::sessions::Sessions;
 
-fn initial_receipt(ledger: &Value) -> Option<&'static str> {
+pub(crate) fn managed_peer(record: &Value) -> bool {
+    record["kind"] == "orchestrator"
+        && matches!(record["provider"].as_str(), Some("antigravity" | "grok"))
+}
+
+pub(crate) fn initial_receipt(record: &Value, ledger: &Value) -> Option<&'static str> {
+    if managed_peer(record) {
+        // A later native answer cannot consume a missing or scraped launch.
+        let first = ledger["turns"]
+            .as_array()?
+            .iter()
+            .find(|t| t["data"]["turnNumber"] == 1)?;
+        let d = &first["data"];
+        if first["sessionId"] != record["id"]
+            || d["provider"] != record["provider"]
+            || d["instructionId"] != record["initialInstructionId"]
+        {
+            return None;
+        }
+        if d["outcome"] == "cancelled" {
+            return Some("cancelled");
+        }
+        let native = d["nativeSessionId"].as_str()?;
+        let activity = d["nativeActivityId"].as_str()?;
+        return (d["transport"] == "provider-native"
+            && d["generation"] == 1
+            && !native.is_empty()
+            && activity.starts_with(&format!("{native}:"))
+            && d["semanticTurnId"] == format!("{}:{activity}", record["provider"].as_str()?))
+        .then_some("completed");
+    }
     if ledger["turns"]
         .as_array()
         .into_iter()
@@ -35,8 +65,27 @@ impl SessionRuntimeAssembly {
         let Some(instruction) = r["initialInstructionId"].as_str() else {
             return Ok(initial);
         };
-        initial.receipt = initial_receipt(&initial.ledger);
+        initial.receipt = initial_receipt(r, &initial.ledger);
         if initial.receipt.is_some() {
+            return Ok(initial);
+        }
+        let peer = managed_peer(r);
+        if peer
+            && initial.ledger["completedTurns"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+        {
+            // The ledger retains only the last 64 answers. Do not re-arm an
+            // evicted launch, or assign a different ordinal to the brief.
+            if initial.ledger["completedTurns"]
+                .as_u64()
+                .unwrap_or_default()
+                <= 64
+            {
+                initial.unavailable =
+                    Some("The first turn does not identify this launch instruction".into());
+            }
             return Ok(initial);
         }
         let input = CaptureWorkerTurns {
@@ -59,7 +108,20 @@ impl SessionRuntimeAssembly {
             );
             return Ok(initial);
         };
-        if r["provider"] == "codex" && observation.native_source_available == Some(false) {
+        if r["provider"] == "codex" && observation.native_source_available == Some(false)
+            || peer
+                && (observation.session_id != id
+                    || r["provider"] != observation.provider
+                    || observation.turn_number != 1
+                    || observation.native_source_available != Some(true)
+                    || observation.turns.len() != 1
+                    || !observation.turns.first().is_some_and(|t| {
+                        t.transport == "provider-native"
+                            && t.data.as_ref().is_some_and(|d| {
+                                d["generation"] == 1 && d["instructionId"] == instruction
+                            })
+                    }))
+        {
             initial.unavailable = Some(
                 "Exact native first-turn identity is unavailable; resume or restart to retry without resending the brief".into()
             );
@@ -71,11 +133,18 @@ impl SessionRuntimeAssembly {
         if !observation.turns.is_empty() {
             port.commit_provider_turns(observation).await?;
             initial.ledger = port.read_completion_ledger(id).await?;
-            initial.receipt = initial_receipt(&initial.ledger);
+            initial.receipt = initial_receipt(r, &initial.ledger);
         }
         Ok(initial)
     }
     pub async fn recover(&self, stored: impl IntoIterator<Item = SessionRecord>) -> Result<()> {
+        self.recover_preserving(stored, None).await
+    }
+    pub(crate) async fn recover_preserving(
+        &self,
+        stored: impl IntoIterator<Item = SessionRecord>,
+        resident: Option<&str>,
+    ) -> Result<()> {
         let mut scouts = vec![];
         for mut record in stored {
             let initial = self.initial(&record).await?;
@@ -88,8 +157,21 @@ impl SessionRuntimeAssembly {
                     .transcript(&id, "lifecycle", "broker", message, data)
                     .await?;
             }
-            let changed = Sessions::recover_retained(&mut record, &timestamp());
-            let session = self.registry.insert(record, initial.receipt.is_none())?;
+            let changed = if resident == Some(&id) {
+                // A missing broker handle is expected here. Preserve the exact
+                // catalog generation pending a fresh supervisor challenge.
+                record["attachmentState"] = "detached".into();
+                false
+            } else {
+                Sessions::recover_retained(&mut record, &timestamp())
+            };
+            let track = initial.receipt.is_none()
+                && (!managed_peer(&record)
+                    || initial.ledger["completedTurns"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        == 0);
+            let session = self.registry.insert(record, track)?;
             let updates = {
                 let mut r = session.lock();
                 r.recovery_failure = initial.unavailable;
@@ -128,12 +210,24 @@ impl SessionRuntimeAssembly {
         if let (Some(state), Some(instruction)) =
             (initial.receipt, record["initialInstructionId"].as_str())
         {
+            if managed_peer(&record) {
+                let mut r = session.lock();
+                r.completed_turns = initial.ledger["completedTurns"]
+                    .as_u64()
+                    .unwrap_or_default();
+                r.canonical_turns = initial.ledger["canonicalTurns"]
+                    .as_u64()
+                    .unwrap_or_default();
+                r.inputs
+                    .rendered
+                    .retain(|entry| entry.target.instruction_id != instruction);
+            }
             self.registry.transitions(vec![InstructionStateUpdate {
                 session_id: id.into(),
                 instruction_id: instruction.into(),
                 state: state.into(),
                 at: timestamp(),
-                turn: None,
+                turn: managed_peer(&record).then_some(1),
             }])
         }
         Ok(())

@@ -1,4 +1,7 @@
+mod claude_auto;
 mod delivery;
+mod managed;
+mod trust;
 mod waits;
 use super::*;
 

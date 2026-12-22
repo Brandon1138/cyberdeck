@@ -205,8 +205,10 @@ impl SessionCore {
                 return Ok(false);
             };
             let screen = fallback_text.is_some();
-            let managed =
-                r.record["kind"] == "worker" && matches!(r.provider(), "antigravity" | "grok");
+            // A launch brief deliberately suppresses screen capture until its
+            // native receipt arrives. Poll managed peers even without a frame.
+            let managed = matches!(r.record["kind"].as_str(), Some("worker" | "orchestrator"))
+                && matches!(r.provider(), "antigravity" | "grok");
             if !screen && !managed && !matches!(r.provider(), "claude" | "codex") {
                 return Ok(true);
             }

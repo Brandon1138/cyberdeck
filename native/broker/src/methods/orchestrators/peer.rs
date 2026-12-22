@@ -188,7 +188,7 @@ impl<R: Runtime> Orchestrators<R> {
         let actor = text(&p["actorSessionId"]);
         // A pre-replay admission check must not pin the resident during discovery.
         if let Some(feed) = observers::feed(&self.shared) {
-            drop(feed.mutation_permit(actor)?);
+            feed.dispatch_preflight(actor, "orchestrator.create")?;
         } else {
             self.resident_admission(actor)?;
         }

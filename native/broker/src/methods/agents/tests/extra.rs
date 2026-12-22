@@ -40,6 +40,133 @@ fn fixture(path: &Path, scope: Value, scout: Option<Value>) {
     );
 }
 
+mod thread_list {
+    use super::*;
+    use crate::projection::shared::{Cache, Shared};
+
+    fn id(n: usize) -> String {
+        format!("10000000-0000-4000-8000-{n:012}")
+    }
+
+    fn snapshot(n: usize, created: &str) -> Value {
+        json!({
+            "eventId":id(n), "recordType":"session.snapshot", "persistedAt":TIME,
+            "record":{
+                "id":id(n), "provider":"codex", "cwd":"/outside", "sandbox":"read-only",
+                "createdAt":created, "updatedAt":TIME, "executionState":"exited",
+                "detached":true, "attachmentState":"detached", "exitCode":0, "pid":0,
+                "childIds":[], "pinned":true
+            }
+        })
+    }
+
+    fn ids(page: &Value) -> Vec<&str> {
+        page["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn eight_arrivals_at_799_move_to_page_zero_after_catalog_publication() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        fixture(root, json!({"kind":"fleet"}), None);
+        let shared = Shared::new(Arc::new(ReadContext {
+            state_dir: root.to_owned(),
+        }));
+        let agents = Agents::new(shared.clone());
+        let records: Vec<_> = (0..807)
+            .map(|n| snapshot(n, &format!("2026-12-14T00:00:00.{n:03}Z")))
+            .collect();
+        rows(root, "sessions/catalog.jsonl", &records[..799]);
+        let first = json!({"actorSessionId":ACTOR,"cursor":0,"limit":16});
+        let before = threads(&agents, &first).unwrap();
+        assert_eq!(before["total"], 799);
+
+        rows(root, "sessions/catalog.jsonl", &records);
+        shared.invalidate(Cache::Catalog);
+        let page = threads(&agents, &first).unwrap();
+        let tail = threads(
+            &agents,
+            &json!({"actorSessionId":ACTOR,"cursor":799,"limit":16}),
+        )
+        .unwrap();
+        assert_eq!(page["total"], 807);
+        assert_eq!(page["nextCursor"], 16);
+        assert_eq!(ids(&page), (791..807).rev().map(id).collect::<Vec<_>>());
+        assert_eq!(ids(&tail), (0..8).rev().map(id).collect::<Vec<_>>());
+        assert_eq!(tail["returned"], 8);
+        assert!(tail.get("nextCursor").is_none());
+        // The old nextCursor is an offset in the new list, so eight IDs repeat.
+        let next = threads(
+            &agents,
+            &json!({"actorSessionId":ACTOR,"cursor":before["nextCursor"],"limit":16}),
+        )
+        .unwrap();
+        assert_eq!(ids(&next)[..8], ids(&before)[8..]);
+        assert_eq!(agents.retained_sessions().unwrap()[0]["id"], id(0));
+    }
+
+    #[test]
+    fn scoped_pages_break_creation_ties_by_id_in_both_views() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        fixture(root, json!({"kind":"workspace","cwd":"/outside"}), None);
+        let mut actor = snapshot(8, TIME);
+        actor["record"]["id"] = json!(ACTOR);
+        let mut hidden = snapshot(9, TIME);
+        hidden["record"]["cwd"] = json!("/elsewhere");
+        let records = [
+            snapshot(4, "2026-12-14T00:00:00Z"),
+            actor,
+            snapshot(3, "2026-12-14T00:00:00.1Z"),
+            snapshot(5, "2026-12-14T00:00:00.1001Z"),
+            hidden,
+            snapshot(1, "2026-12-14T00:00:00.100Z"),
+            snapshot(2, "2026-12-14T00:00:00.100Z"),
+        ];
+        rows(root, "sessions/catalog.jsonl", &records);
+        let agents = model(root);
+        for view in ["status", "full"] {
+            let page = |cursor: usize| {
+                threads(
+                    &agents,
+                    &json!({"actorSessionId":ACTOR,"view":view,"cursor":cursor,"limit":2}),
+                )
+                .unwrap()
+            };
+            for (cursor, expected) in [
+                (0, vec![5, 1]),
+                (2, vec![2, 3]),
+                (4, vec![4]),
+                (5, vec![]),
+                (99, vec![]),
+            ] {
+                let result = page(cursor);
+                assert_eq!(result, page(cursor));
+                assert_eq!(result["cursor"], cursor);
+                assert_eq!(result["total"], 5);
+                assert_eq!(result["returned"], expected.len());
+                assert_eq!(
+                    ids(&result),
+                    expected.into_iter().map(id).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    result.get("nextCursor").cloned(),
+                    (cursor < 4).then(|| json!(cursor + 2))
+                );
+            }
+            assert_eq!(
+                page(0)["threads"][0].get("createdAt").is_some(),
+                view == "full"
+            );
+        }
+    }
+}
+
 #[test]
 fn retry_fragments_then_advance_at_the_confirmed_cursor() {
     let temp = tempdir().unwrap();

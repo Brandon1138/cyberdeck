@@ -21,38 +21,47 @@ orchestrator capability boundary and require `worker.start.fable` before this ad
 Cyberdeck never selects, defaults, ranks, or substitutes a model, and never emits
 `--fallback-model`. `role` is an opaque label and is never forwarded.
 
+## Auto-only operation
+
+**Operator requirement, 2026-12-22.** Cyberdeck-managed Claude workers and Orcs must start and
+resume in native Auto mode. Offer Auto only. Never select Plan or Manual as a default, fallback
+or way to enforce a read-only task. Verify the effective mode before submitting the first
+instruction and again after resume. Treat an unexpected Plan prompt as a launch defect.
+
+The sandbox still determines what the agent may change. Enforce a requested read-only boundary
+independently of Auto. If that combination cannot be enforced, report the unsupported combination
+before dispatch. Never widen the workspace, bypass permissions or assume that a request for Auto
+grants folder trust. [Folder trust](provider-interactive-prompts.md#unattended-startup) is a
+separate startup decision.
+
+[Permission resolution](provider-parity.md#the-resolution-table) covers each supported sandbox.
+Acceptance requires a first turn and a resumed turn for each role, plus an independent denied
+write check where an executor provides a read-only mount.
+
 ## Commands
 
-Interactive:
+The interactive adapter launches Claude with the following arguments.
 
 ```
-claude --session-id <uuid> --name <name> --permission-mode <plan|manual|auto> [--model <explicit>] \
+claude --session-id <uuid> --name <name> --permission-mode auto --model <explicit> \
        --settings <per-session transcript-hook settings>
 ```
 
-Headless:
+Headless jobs supply the instruction through standard input.
 
 ```
 claude --print --input-format text --output-format stream-json \
-       --permission-mode <plan|manual> [--include-partial-messages] [--model <explicit>]
+       --permission-mode auto [--include-partial-messages] --model <explicit>
 ```
 
-Both run with `DISABLE_UPDATES=1` and the caller's `cwd`. The instruction travels on **stdin**
-(then closed) rather than as an argv operand, so a long or shell-sensitive instruction cannot be
-mangled.
+Both use `DISABLE_UPDATES=1` and the caller's `cwd`. Headless instructions travel on stdin.
+Interactive tasks wait for a ready composer with a stable Auto footer. The broker checks
+again before sending the first task. Resume uses `--resume <native-id>` with the same mode
+and requires fresh evidence from the replacement terminal.
 
-Sandbox mapping, confirmed against the installed CLI's `--permission-mode` choices
-(`acceptEdits | auto | bypassPermissions | manual | dontAsk | plan`):
-
-| Sandbox | Permission mode |
-| --- | --- |
-| `read-only` | `plan` |
-| `workspace-write` | `manual` |
-
-The table is the unchanged default. Interactive semantic worker starts may explicitly request the
-provider-neutral `approvalMode: "auto"`, which maps to Claude's documented `auto` permission mode
-for Opus and the other explicitly selected Claude models. `bypassPermissions` and `dontAsk` are
-never emitted.
+Host read-only requests fail before launch. The OrbStack worker executor can enforce a
+read-only workspace independently through its inspected mount. See [Managed Claude Auto](../claude-auto.md)
+for compatibility, verification failures and the limits of this boundary.
 
 ## Which file the conversation is in (MIK-46)
 

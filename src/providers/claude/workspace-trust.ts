@@ -37,18 +37,24 @@ export class ClaudeWorkspaceTrust {
     this.settingsPath = options.settingsPath ?? join(homedir(), ".claude.json");
   }
 
-  trust(cwd: string): Promise<string> {
-    const operation = this.tail.then(() => this.persist(cwd));
+  trust(cwd: string, authorize?: (path: string) => Promise<boolean>): Promise<string> {
+    const operation = this.tail.then(() => this.persist(cwd, authorize));
     this.tail = operation.then(() => undefined, () => undefined);
     return operation;
   }
 
-  private async persist(cwd: string): Promise<string> {
+  private async persist(cwd: string, authorize?: (path: string) => Promise<boolean>): Promise<string> {
     const canonical = await (this.options.canonicalize ?? realpath)(cwd);
     const settings = await this.readSettings();
     const projects = settings.projects ?? {};
     const existing = projects[canonical];
     if (existing?.hasTrustDialogAccepted === true) return canonical;
+    if (authorize) {
+      if (!await authorize(canonical)) return canonical;
+      if (JSON.stringify(await this.readSettings()) !== JSON.stringify(settings)) {
+        throw new Error("Claude settings changed during trust authorization");
+      }
+    }
 
     const next: ClaudeSettings = {
       ...settings,

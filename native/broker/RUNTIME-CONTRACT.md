@@ -17,6 +17,11 @@ The aliases, ports, launch types, typed observations and re-exports are in
   must be a dedicated private directory because the atomic writer enforces directory
   permissions. Run provider preflight in prepare_launch, cleanup idempotently
   in cleanup_launch. Use initialize_session and submit_input_to_terminal for paced setup.
+  The optional `validate_sandbox` check runs after executor selection and before workspace
+  provisioning or resume detachment. Keep it free of side effects. Assembly awaits the
+  optional `verify_launch` check on the new process after spawn and before returning a
+  handle for adoption. A refusal requests termination and runs failed-launch cleanup.
+  [Managed Claude Auto](../../docs/claude-auto.md) uses both checks and defers the prompt.
   Raw send bypasses prompt encoders. Override submit_input and submit_key together for
   provider-specific protocols. Codex default frames the paste exactly once before CSI 13 u.
 * **rt-exec** implements `Executor` (session execution) and `WorkerExecutionPort` (resource
@@ -69,7 +74,8 @@ The aliases, ports, launch types, typed observations and re-exports are in
    `registry.adopt(id, handle)`, and await `assembly.register_session(&session)`.
    Call provider initialization and any deferred submission outside the launch guard.
    Call `finish_initialization(id, prompt_in_flight)` after that setup.
-4. On resume, serialize with the lifecycle owner's resuming flag, call `detach_for_resume`,
+4. On resume, serialize with the lifecycle owner's resuming flag, validate the stored
+   sandbox through the provider, call `detach_for_resume`,
    retain its return value and freeze the old replay before any await. Begin turn settlement,
    call `stop_pending_instructions`, then drain turn settlement and `retire_inputs` before
    preparing a replacement. Restore the old handle on a barrier failure. Pass the old handle

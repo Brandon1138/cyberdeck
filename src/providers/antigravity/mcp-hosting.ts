@@ -152,6 +152,14 @@ export async function writeAntigravityHooks(
     event,
     bindOnly,
   });
+  // Only PreInvocation can inject a notice. Stop is a silent, generation-bound receipt.
+  const stop = [command("Stop", true)];
+  if (orchestrator) {
+    stop.push("--generation", String(session.generation ?? 1));
+    if ((session.generation ?? 1) === 1 && session.initialInstructionId) {
+      stop.push("--initial-instruction-id", shellQuote(session.initialInstructionId));
+    }
+  }
   await writeSessionLaunchFile(
     session.id,
     hooksRelPath,
@@ -166,9 +174,7 @@ export async function writeAntigravityHooks(
           command: command("SessionStart", true),
           timeout: SESSION_START_HOOK_TIMEOUT_SECONDS,
         }],
-        ...(session.kind === "worker" ? { Stop: [{
-          type: "command", timeout: 10, command: command("Stop", true),
-        }] } : {}),
+        Stop: [{ type: "command", timeout: 10, command: stop.join(" ") }],
         PreInvocation: [{
           type: "command",
           command: command("PreInvocation", !orchestrator),

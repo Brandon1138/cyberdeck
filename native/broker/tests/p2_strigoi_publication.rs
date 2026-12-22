@@ -146,6 +146,211 @@ fn seed_active(root: &std::path::Path) {
 }
 
 #[test]
+fn checkpoint_lost_reply_retries_once_across_drivers_and_restart() {
+    use cyberdeck_broker::methods::strigoi::{Control, Offline};
+    use std::sync::Barrier;
+    const METHOD: &str = "agent.strigoi.checkpoint";
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Environment for Count {
+        fn capture_native(
+            &self,
+            _: &StrigoiStore,
+            _: &serde_json::Value,
+        ) -> cyberdeck_broker::store::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            Ok(())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    seed_active(root);
+    let env = Arc::new(Count::default());
+    let open = || Control::new(root, env.clone(), Arc::new(Offline));
+    let request = json!({"actorSessionId":ACTOR, "prose":"first", "mutationId":"ambiguous"});
+    let start = Barrier::new(4);
+    let replies = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let control = open();
+                    start.wait();
+                    control.execute(METHOD, &request).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(replies.iter().all(|r| r == &replies[0]));
+    assert_eq!(env.0.load(Ordering::Relaxed), 1);
+    let mut later = request.clone();
+    later["mutationId"] = "later".into();
+    let latest = open().execute(METHOD, &later).unwrap();
+    // Drop every store. Make fresh evidence capture impossible, as a caller
+    // who lost the reply must be able to recover the original receipt alone.
+    fs::write(root.join("orchestration/instructions.jsonl"), b"{bad}\n").unwrap();
+    let control = open();
+    assert_eq!(control.execute(METHOD, &request).unwrap(), replies[0]);
+    let mut conflict = request.clone();
+    conflict["prose"] = "different".into();
+    assert_eq!(
+        control.execute(METHOD, &conflict).unwrap_err().code,
+        "STRIGOI_MUTATION_CONFLICT"
+    );
+    conflict["mutationId"] = "initial".into();
+    assert_eq!(
+        control.execute(METHOD, &conflict).unwrap_err().code,
+        "STRIGOI_MUTATION_CONFLICT"
+    );
+    assert_eq!(env.0.load(Ordering::Relaxed), 2);
+    let state = StrigoiStore::new(root).read().unwrap();
+    assert_eq!(state["revision"], 3);
+    assert_eq!(state["latestPacket"], latest);
+    assert_eq!(state["continuityReceipts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn checkpoint_cuts_busy_catalog_and_transcript_then_sees_the_next_suffix() {
+    use cyberdeck_broker::methods::strigoi::{Control, Offline};
+    use std::{
+        io::Write,
+        sync::{Barrier, atomic::AtomicBool},
+        time::Duration,
+    };
+    struct Capture(AtomicBool);
+    impl Environment for Capture {
+        fn capture_native(
+            &self,
+            _: &StrigoiStore,
+            _: &serde_json::Value,
+        ) -> cyberdeck_broker::store::Result<()> {
+            self.0.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    seed_active(root);
+    let env = Arc::new(Capture(AtomicBool::new(false)));
+    let control = Control::new(root, env.clone(), Arc::new(Offline));
+    // Prime the isolated registry's actor view. Production has in-memory
+    // runtime records, independent of the evidence readers being raced here.
+    let current = control.execute("strigoi.inspect", &json!({})).unwrap();
+    assert_eq!(current["runtime"]["id"], ACTOR);
+    let catalog = root.join("sessions/catalog.jsonl");
+    let row = fs::read(&catalog).unwrap();
+    fs::write(&catalog, row.repeat(256)).unwrap();
+    let transcript = root.join("threads/semantic-transcript.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let event = |id, cursor| {
+        format!(
+            "{}\n",
+            json!({
+                "id":id,"sessionId":ACTOR,"cursor":cursor,"kind":"prompt",
+                "source":"human","text":"retain","data":{},"occurredAt":"2026-12-15T00:00:00.123Z"
+            })
+        )
+    };
+    fs::write(&transcript, event(ACTOR, 1)).unwrap();
+    let start = Barrier::new(2);
+    let request = |id| json!({"actorSessionId":ACTOR,"prose":"busy","mutationId":id});
+    let checkpoint = |id| control.execute("agent.strigoi.checkpoint", &request(id));
+    let saved = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut catalog = fs::OpenOptions::new().append(true).open(&catalog).unwrap();
+            let mut threads = fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            start.wait();
+            let mut writes = 0;
+            while !env.0.load(Ordering::Acquire) && writes < 1000 {
+                catalog.write_all(&row).unwrap();
+                threads.write_all(b"\n").unwrap();
+                writes += 1;
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            writes
+        });
+        start.wait();
+        let saved = checkpoint("cut");
+        env.0.store(true, Ordering::Release);
+        assert!(writer.join().unwrap() >= 2);
+        saved.unwrap()
+    });
+    let store = StrigoiStore::new(root);
+    let mut count = 0;
+    store
+        .visit_packet(&saved, |_, rows| {
+            count += rows.as_array().unwrap().len();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 2);
+    let next = event("10000000-0000-4000-8000-000000000002", 2);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap()
+        .write_all(next.as_bytes())
+        .unwrap();
+    let latest = checkpoint("next").unwrap();
+    assert_ne!(saved, latest);
+    assert_eq!(store.archived_turn_events(ACTOR).unwrap().len(), 2);
+    assert_eq!(checkpoint("cut").unwrap(), saved);
+    let state = store.read().unwrap();
+    assert_eq!(state["latestPacket"], latest);
+    assert_eq!(state["revision"], 3);
+}
+
+#[test]
+fn malformed_committed_evidence_never_publishes_a_checkpoint() {
+    use cyberdeck_broker::methods::strigoi::{Control, Offline};
+    use std::io::Write;
+    for path in [
+        "sessions/catalog.jsonl",
+        "threads/semantic-transcript.jsonl",
+        "orchestration/instructions.jsonl",
+        "orchestration/worker-coordination-v1.jsonl",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        seed_active(root);
+        let control = Control::new(
+            root,
+            Arc::new(cyberdeck_broker::store::strigoi::System),
+            Arc::new(Offline),
+        );
+        let checkpoint = |id| {
+            control.execute(
+                "agent.strigoi.checkpoint",
+                &json!({"actorSessionId":ACTOR,"prose":"strict","mutationId":id}),
+            )
+        };
+        let original = checkpoint("accepted").unwrap();
+        let source = root.join(path);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(b"{malformed}\n")
+            .unwrap();
+        for _ in 0..2 {
+            let error = checkpoint("bad").unwrap_err();
+            assert_ne!(error.code, "STRIGOI_MUTATION_CONFLICT");
+            let state = StrigoiStore::new(root).read().unwrap();
+            assert_eq!(state["latestPacket"], original);
+            assert_eq!(state["revision"], 2);
+        }
+    }
+}
+
+#[test]
 fn revoked_grant_after_capture_cannot_publish_checkpoint_receipt() {
     use cyberdeck_broker::methods::strigoi::{Control, Offline};
     struct Revoke;

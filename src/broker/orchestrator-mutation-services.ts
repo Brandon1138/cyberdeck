@@ -26,7 +26,7 @@ export function composeOrchestratorMutationServices(options: {
     workerControl: new WorkerControlService({ registry, orchestrators: orchestratorStore, instructions,
       ...(options.residentLiveness ? { residentLiveness: options.residentLiveness } : {}),
       coordination: options.coordination, credentials: options.workerLeaseCredentials,
-      modalPolicy: options.modalAnswerPolicy, strigoi }),
+      modalPolicy: options.modalAnswerPolicy, audit: options.journal, strigoi }),
     workflows: new WorkflowService(registry, orchestratorStore,
       options.workflowStore, instructions, strigoi),
   };

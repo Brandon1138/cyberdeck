@@ -29,6 +29,12 @@ impl Control {
     fn unsettled(&self) -> Result<Vec<Value>> {
         self.mailbox().lock().list_unsettled().map_err(store_error)
     }
+    pub(super) fn resident_delivery_pending(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .unsettled()?
+            .iter()
+            .any(|r| live(r) && (r.get("logicalRecipient").is_some() || target(r) == id)))
+    }
     fn observe_pending(&self, pins: &IndexSet<String>) -> Result<()> {
         let feed = self.feed()?;
         let rows = self.unsettled()?;

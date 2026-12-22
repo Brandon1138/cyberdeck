@@ -50,12 +50,17 @@ export class RpcClient {
     });
   }
 
-  static async connect(socketPath: string): Promise<RpcClient> {
+  static async connect(socketPath: string, timeoutMs?: number): Promise<RpcClient> {
     const socket = connect(socketPath);
-    await new Promise<void>((resolve, reject) => {
-      socket.once("connect", resolve);
-      socket.once("error", reject);
-    });
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      socket.destroy(new RpcError("CONTROL_PLANE_TIMEOUT", "Broker connection timed out"));
+    }, timeoutMs);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+    } finally { clearTimeout(timer); }
     return new RpcClient(socket);
   }
 

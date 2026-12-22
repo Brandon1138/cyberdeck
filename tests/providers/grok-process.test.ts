@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +10,8 @@ import { InputScreen } from "../../src/domain/terminal-screen.js";
 import { describeBlockedModal } from "../../src/domain/modal-descriptor.js";
 import { providerTerminalActivity, terminalFallbackResult } from "../../src/domain/terminal-replay.js";
 import { GrokProviderAdapter } from "../../src/providers/grok/session-adapter.js";
+import { ThreadTranscriptStore } from "../../src/persistence/thread-transcript-store.js";
+import { recoverInitialInstruction } from "../../src/orchestration/session/recover-initial-instruction.js";
 import type { SessionRecord } from "../../src/domain/session.js";
 
 // Exercise the actual process boundary with a private executable. Neither user
@@ -66,6 +69,50 @@ input.on("line", raw => {
 });
 `;
 const loader = createRequire(import.meta.url).resolve("tsx");
+
+it("recovers only the orchestrator ACP end_turn for the launched brief, before UI escaping", async () => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "grok-orc-")));
+  const id = randomUUID(), instructionId = randomUUID();
+  const stateDirectory = join(cwd, "state");
+  const adapter = new GrokProviderAdapter({ mcp: { nodePath: process.execPath, cliPath: resolve("src/cli.js") },
+    stateDirectory, directory: join(cwd, "launch"),
+    sourceEnvironment: { PATH: cwd + delimiter + process.env["PATH"], HOME: cwd } });
+  const session = { id, provider: "grok", model: "fixture-model", cwd, sandbox: "read-only", generation: 1,
+    kind: "orchestrator", approvalMode: "prompt", providerInstructions: "bound rules",
+    initialInstructionId: instructionId, createdAt: new Date().toISOString() } as SessionRecord;
+  const message = "Return the readiness token";
+  const spec = adapter.buildLaunchSpec(session, message);
+  const fixture = executable.replace('"worker-id"', JSON.stringify(id)).replace('assert.ok(guarded);',
+    'assert.ok(guarded); require("node:fs").appendFileSync("prompts", "one\\n");')
+    .replace('finish(id,mode+" "+params.prompt[0].text);', 'finish(id,"Grok> READY");');
+  try {
+    await writeFile(join(cwd, "grok"), fixture, { mode: 0o700 });
+    await adapter.prepareLaunch(session);
+    const store = new ThreadTranscriptStore(stateDirectory);
+    await store.append({ sessionId: id, kind: "prompt", source: "orchestrator", text: message,
+      data: { initial: true, instructionId, expectedTurn: 1 } });
+    expect(await recoverInitialInstruction(session, store)).toMatchObject({ completed: false, unavailable: expect.any(String) });
+    const child = spawn(spec.executable, ["--import", loader, resolve("src/providers/grok/host.ts"), ...spec.args.slice(1)],
+      { cwd, env: spec.env, stdio: "pipe", timeout: 6000 });
+    let output = "";
+    child.stdout.on("data", chunk => {
+      output += chunk;
+      if (output.includes("quoted Grok> READY")) child.stdin.end();
+    });
+    const [exit, signal] = await once(child, "close");
+    expect([exit, signal], output).toEqual([0, null]);
+    expect(output).toContain("quoted Grok> READY");
+    const read = () => new ThreadTranscriptStore(stateDirectory);
+    for (const bad of [{ initialInstructionId: randomUUID() }, { generation: 2 }, { cwd: stateDirectory }, { provider: "antigravity" }]) {
+      expect(await recoverInitialInstruction({ ...session, ...bad }, read())).toMatchObject({ completed: false });
+    }
+    expect(await recoverInitialInstruction(session, read())).toEqual({ completed: true });
+    expect(await recoverInitialInstruction(session, read())).toEqual({ completed: true });
+    expect((await read().readCompletionLedger(id)).turns).toMatchObject([{ text: "Grok> READY",
+      data: { provider: "grok", nativeSessionId: "exact-id", instructionId, generation: 1, transport: "provider-native" } }]);
+    expect(await readFile(join(cwd, "prompts"), "utf8")).toEqual("one\n");
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+}, 12_000);
 
 it.each([
   ["Sandbox could not be applied", "sandbox unavailable"],

@@ -1566,7 +1566,7 @@ describe("fleet presentation", () => {
 
     const lines = rendered.split("\n");
     expect(lines.at(-4)).toBe("› Inspect the failure");
-    expect(lines.at(-2)).toContain("▶ Claude Opus · high · read-only");
+    expect(lines.at(-2)).toContain("▶ Claude Opus · high · workspace-write · Auto");
     expect(lines.at(-2)).toContain("cwd ~/code/personal/cyberdeck · ctrl+s change");
     expect(lines.at(-1)).toContain("enter open/start");
   });
@@ -2811,12 +2811,14 @@ describe("fleet controls", () => {
       width: 100,
       height: 24,
     })).toContain("automatic  auto mode · --permission-mode auto");
+    expect(renderFleet(snapshot, automatic.state, { color: false, width: 100, height: 24 }))
+      .not.toMatch(/permissioned|--permission-mode (plan|manual)/u);
     expect(applied.state.permissionPolicies.claude).toBe("automatic");
     expect(applied.action).toEqual({
       type: "permission-policy",
       provider: "claude",
       policy: "automatic",
-      previousPolicy: "permissioned",
+      previousPolicy: "automatic",
     });
     expect(applied.state.notice).toBe("Claude permissions: auto mode");
   });
@@ -2970,7 +2972,7 @@ describe("fleet controls", () => {
     };
 
     const action = transitionFleet(state, snapshot, "enter", NOW_MS).action;
-    expect(action).toMatchObject({ type: "start", request: { initialPrompt: "Look at /tmp/shot.png" } });
+    expect(action).toMatchObject({ type: "start", request: { initialPrompt: "Look at /tmp/shot.png", sandbox: "workspace-write", approvalMode: "auto" } });
     expect((action as { request: Record<string, unknown> }).request).not.toHaveProperty("imageAttachments");
   });
 

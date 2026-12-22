@@ -16,7 +16,6 @@ import {
 } from "../../domain/worker-profile.js";
 import { resolvedLaunchRecord } from "./launch-record.js";
 import type {
-  ProviderAdapter,
   ProviderLaunchSpec,
   ProviderSessionTerminal,
 } from "./provider-ports.js";
@@ -159,6 +158,8 @@ export class SessionLaunchCoordinator {
         imageInputRefusal(validated.provider, validated.imageAttachments.length),
       );
     }
+    const adapter = this.catalog.requireAdapter(validated.provider);
+    adapter.validateSandbox?.(validated);
     try {
       await this.workspace.verifyStartRequest(validated);
     } catch (error) {
@@ -233,7 +234,6 @@ export class SessionLaunchCoordinator {
           }
         : {}),
     };
-    let adapter: ProviderAdapter;
     let preparedInitialPrompt: string | undefined;
     let deferredInitialPrompt: boolean;
     let launchSpec: ProviderLaunchSpec | undefined;
@@ -247,7 +247,6 @@ export class SessionLaunchCoordinator {
         );
       }
       scoutLaunchPhase = "prepare";
-      adapter = this.catalog.requireAdapter(parsed.provider);
       preparedInitialPrompt = initialPrompt === undefined
         ? undefined
         : provisional.profile === "scout"

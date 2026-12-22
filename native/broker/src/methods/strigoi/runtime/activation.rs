@@ -55,9 +55,12 @@ pub(super) fn start(
     core: &SessionCore,
     request: Value,
     reservation: LaunchReservation,
+    resident: &Value,
     record: &dyn Fn(u64) -> Result<()>,
     activate: &Activation<'_>,
 ) -> Result<()> {
+    let session = uuid::Uuid::parse_str(&reservation.session_id).map_err(internal)?;
+    let mut assigned = None;
     let (send, mut steps) = mpsc::channel(1);
     let mut launch = core.start(
         request,
@@ -72,7 +75,9 @@ pub(super) fn start(
                 result = &mut launch => return result.map(drop).map_err(rpc),
                 Some(step) = steps.recv() => match step {
                     Step::Record(generation, reply) => {
-                        let _ = reply.send(record(generation).map_err(denied));
+                        let result=record(generation).map_err(denied);
+                        if result.is_ok() { assigned = Some(generation); }
+                        let _ = reply.send(result);
                     }
                     Step::Spawn(spec, limit, reply) => {
                         let mut spawned = None;
@@ -80,7 +85,13 @@ pub(super) fn start(
                             if spawned.is_some() {
                                 return Err(code("STRIGOI_RESERVATION_ALREADY_CLAIMED"));
                             }
-                            spawned = Some(crate::runtime::process::spawn_host(&spec, limit));
+                            use crate::runtime::process::resident::{self, Identity};
+                            let identity = Identity {
+                                session,
+                                incarnation: num(&resident["incarnation"]),
+                                generation: assigned.take().ok_or_else(||code("STRIGOI_RESERVATION_UNAUTHORIZED"))?,
+                            };
+                            spawned = Some(resident::launch(core.resident_root(), &core.resident_socket, identity, &spec, limit));
                             Ok(())
                         });
                         // Never let an acknowledgement failure erase proof of a launch.
@@ -101,6 +112,7 @@ pub(super) fn start(
 struct Attempt {
     subscription: Weak<()>,
     revision: u64,
+    epoch: u64,
     owner: Weak<Control>,
     who: Value,
     transition: String,
@@ -111,15 +123,29 @@ impl Attempt {
     fn valid(&self, c: &Control) -> Result<bool> {
         let state = c.read()?;
         let t = &state["transition"];
-        let attempt = &t[self.field];
+        let follow_up = self.field == "continuation";
+        let attempt = if follow_up {
+            &t["foregroundAdoption"]["continuation"]
+        } else {
+            &t[self.field]
+        };
+        // A continuation's only permitted revision change is the durable
+        // render receipt. Never press Enter on an uncertain submission.
+        let eligible = if follow_up {
+            c.permits(self.epoch)
+                && num(&state["revision"]) == self.revision + 1
+                && attempt["status"] == "rendered"
+                && c.continuation_authorized(&state)?
+        } else {
+            num(&state["revision"]) == self.revision && attempt["outcome"] == "unknown"
+        };
         Ok(self.subscription.upgrade().is_some()
-            && num(&state["revision"]) == self.revision
+            && eligible
             && state["desired"] == "enabled"
             && state.get("hold").is_none()
             && identity(&state) == self.who
             && t["id"] == self.transition
             && attempt["id"] == self.instruction
-            && attempt["outcome"] == "unknown"
             && c.now() < lifecycle::at(&attempt["startedAt"]).saturating_add(120_000)
             && c.successor_available(&self.who)?)
     }
@@ -163,6 +189,11 @@ pub(super) fn submit(
         ("checkpoint", "checkpointTurn")
     } else if transition["adoptionTurn"]["id"] == id {
         ("adoption", "adoptionTurn")
+    } else if transition["foregroundAdoption"]["continuation"]["id"] == id
+        && transition["foregroundAdoption"]["continuation"]["status"] == "unknown"
+        && transition["phase"] == "complete"
+    {
+        ("continuation", "continuation")
     } else {
         return Err(code("STRIGOI_SUBMISSION_FENCED"));
     };
@@ -174,6 +205,7 @@ pub(super) fn submit(
         admission: Some(Arc::new(Attempt {
             subscription: live.subscription.lock().clone(),
             revision: num(&state["revision"]),
+            epoch: owner.lifecycle.epoch(),
             owner: Arc::downgrade(&owner),
             who: who.clone(),
             transition: text(&transition["id"]).into(),

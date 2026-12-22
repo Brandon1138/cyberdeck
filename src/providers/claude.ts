@@ -1,6 +1,8 @@
 import type { SessionRecord } from "../domain/session.js";
 import { evaluateClaudeLaunchSafety } from "../domain/policy.js";
 import { ClaudeLaunchSafetyError } from "./claude/headless-command.js";
+import { verifyClaudeAuto } from "./claude/verify-auto.js";
+import type { ProviderSessionTerminal } from "../orchestration/session/provider-ports.js";
 import { claudePermissionArgs } from "./claude/permissions.js";
 import type { CyberdeckMcpLaunch, ProviderAdapter, ProviderLaunchSpec } from "./provider.js";
 import { sessionLaunchEnvironment } from "./launch-environment.js";
@@ -37,6 +39,8 @@ const LAUNCH_SETTINGS_FILE = "launch-settings.json";
 
 export interface ClaudeProviderAdapterOptions extends SessionLaunchFilesOptions {
   mcp?: CyberdeckMcpLaunch;
+  /** Only the guest adapter can rely on OrbStack inspecting the bind mount before spawn. */
+  guestWorkspaceMount?: boolean;
   sourceEnvironment?: Readonly<NodeJS.ProcessEnv>;
   /** Overrides the operator state `resolveAllowlistedMcpServers` reads; for tests. */
   mcpAllowlist?: McpAllowlistPaths;
@@ -66,6 +70,22 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
 
   constructor(private readonly options: ClaudeProviderAdapterOptions = {}) {}
 
+  validateSandbox(session: Pick<SessionRecord, "sandbox">): void {
+    claudePermissionArgs(session.sandbox);
+  }
+
+  readonly verifyLaunch = verifyClaudeAuto;
+
+  deferInitialPrompt(): boolean { return true; }
+
+  async submitInputToTerminal(message: string, terminal: ProviderSessionTerminal): Promise<void> {
+    if (message.includes("\u001b")) {
+      throw Object.assign(new Error("Claude initial prompt contains terminal escapes"), { code: "INVALID_REQUEST" });
+    }
+    await this.verifyLaunch(terminal);
+    terminal.write(this.submitInput('\u001b[200~' + message + '\u001b[201~'));
+  }
+
   submitInput(message: string): Buffer {
     // Claude enables Kitty keyboard disambiguation in its PTY (`CSI > 1 u`). A legacy carriage
     // return is then only text-editing input; synthesize the negotiated Enter key to submit.
@@ -94,6 +114,8 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
         session.sandbox,
         session.approvalMode,
         workspaceWritableRoots(session.workspace),
+        this.options.guestWorkspaceMount === true && session.executor === "orbstack-container"
+          && session.kind === "worker" && session.cwd === "/workspace",
       ),
     ];
     addClaudeNoSubagentArgs(
@@ -138,6 +160,8 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
         session.sandbox,
         session.approvalMode,
         workspaceWritableRoots(session.workspace),
+        this.options.guestWorkspaceMount === true && session.executor === "orbstack-container"
+          && session.kind === "worker" && session.cwd === "/workspace",
       ),
     ];
     addClaudeNoSubagentArgs(
@@ -204,6 +228,7 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
   }
 
   async prepareLaunch(session: SessionRecord, _spec: ProviderLaunchSpec): Promise<void> {
+    session.approvalMode = "auto";
     // Before any launch file: an untrusted cwd parks the session at the folder-trust dialog at
     // 0 turns, and a dialog that never appears beats any answering tool.
     await this.options.workspaceTrust?.(session.cwd);

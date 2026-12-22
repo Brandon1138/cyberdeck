@@ -611,7 +611,7 @@ describe("SessionRegistry", () => {
     expect(puts.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("resumes a durable read-only Claude session without widening it to automatic mode", async () => {
+  it("refuses a durable read-only Claude session before starting a replacement process", async () => {
     const persisted: SessionRecord = {
       id: "22222222-2222-4222-8222-222222222222",
       provider: "claude",
@@ -647,23 +647,9 @@ describe("SessionRegistry", () => {
     });
 
     await registry.ready();
-    await registry.resume(persisted.id);
-
-    expect(registry.get(persisted.id)).toMatchObject({
-      approvalMode: "auto",
-      executionState: "active",
-    });
-    expect(ptyFactory.mock.calls[0]?.[0]).toMatchObject({
-      // `approvalMode: "auto"` answers the approval question, not the write question. Resuming a
-      // read-only session into `--permission-mode auto` would grant on resume what the stored
-      // request refused at launch.
-      args: expect.arrayContaining(["--resume", persisted.id, "--permission-mode", "plan"]),
-    });
-    expect(ptyFactory.mock.calls[0]?.[0]?.args).not.toContain("auto");
-    expect(registry.launchRecord(persisted.id)).toMatchObject({
-      mode: "resume",
-      args: expect.arrayContaining(["--permission-mode", "plan"]),
-    });
+    await expect(registry.resume(persisted.id)).rejects.toMatchObject({ code: "PROVIDER_SANDBOX_UNSUPPORTED" });
+    expect(ptyFactory).not.toHaveBeenCalled();
+    expect(registry.get(persisted.id).sandbox).toBe("read-only");
   });
 
   it("runs provider preflight after command validation and before PTY spawn", async () => {
@@ -3391,7 +3377,7 @@ function claudeRequest(overrides: Partial<StartSessionRequest> = {}): StartSessi
     provider: "claude",
     cwd: "/tmp/repo",
     detached: true,
-    sandbox: "read-only",
+    sandbox: "workspace-write",
     model: "opus",
     providerInstructions: "Cyberdeck guidance",
     ...overrides,
@@ -3404,7 +3390,10 @@ interface SpawnObservation {
 }
 
 /** A registry wired to the real Claude adapter so launch artifacts are the actual private files. */
-function claudeHarness(options: { failSpawn?: boolean } = {}) {
+const CLAUDE_AUTO = "\u001b[2J\u001b[H❯ \r\n⏵⏵ auto mode on (shift+tab to cycle)\r\n";
+const CLAUDE_PLAN = CLAUDE_AUTO.replace("⏵⏵ auto", "⏸ plan");
+
+function claudeHarness(options: { failSpawn?: boolean; frames?: string[] } = {}) {
   const directory = launchFilesDirectory();
   const adapter = new ClaudeProviderAdapter({
     directory,
@@ -3420,6 +3409,7 @@ function claudeHarness(options: { failSpawn?: boolean } = {}) {
     });
     if (options.failSpawn === true) throw new Error("pty construction failed");
     const pty = new FakePty(3000 + ptys.length);
+    pty.emitOutput(options.frames?.[ptys.length] ?? CLAUDE_AUTO);
     ptys.push(pty);
     return pty;
   });
@@ -3445,6 +3435,49 @@ function payloadPaths(spec: ProviderLaunchSpec): string[] {
 }
 
 describe("SessionRegistry provider launch artifacts", () => {
+  it.each(["worker", "orchestrator"] as const)("verifies native Claude Auto before a %s prompt and on every resume", async (kind) => {
+    const { registry, ptys, spawns, directory } = claudeHarness({ frames: [CLAUDE_AUTO, CLAUDE_PLAN, CLAUDE_AUTO] });
+    const row = await registry.start(claudeRequest({ kind, approvalMode: "prompt" }), "first request");
+    expect(row.approvalMode).toBe("auto");
+    expect(spawns[0]!.spec.args).not.toContain("--");
+    expect(ptys[0]!.writes).toHaveLength(1);
+    expect(ptys[0]!.writes[0]!.toString()).toContain("\u001b[200~first request");
+    ptys[0]!.emitExit(0);
+    await until(() => !existsSync(join(directory, row.id)), "exit cleanup");
+    await expect(registry.resume(row.id)).rejects.toMatchObject({ code: "PROVIDER_PERMISSION_MODE_NOT_APPLIED" });
+    expect(ptys[1]!.killCount).toBe(1);
+    expect(ptys[1]!.writes).toEqual([]);
+    expect(registry.get(row.id)).toMatchObject({ generation: 1, executionState: "exited" });
+    expect(existsSync(join(directory, row.id))).toBe(false);
+    await expect(registry.resume(row.id)).resolves.toMatchObject({ generation: 2, approvalMode: "auto" });
+    expect(ptys[2]!.writes).toEqual([]);
+    expect(spawns[2]!.spec.args).toEqual(expect.arrayContaining(["--resume", row.id, "--permission-mode", "auto"]));
+    ptys[2]!.emitExit(0);
+  });
+
+  it("refuses Claude host read-only before launch files, trust, and spawn", async () => {
+    const { registry, adapter, ptyFactory } = claudeHarness();
+    const prepare = vi.spyOn(adapter, "prepareLaunch");
+    const build = vi.spyOn(adapter, "buildLaunchSpec");
+    await expect(registry.start(claudeRequest({ sandbox: "read-only" }), "inspect only"))
+      .rejects.toMatchObject({ code: "PROVIDER_SANDBOX_UNSUPPORTED" });
+    expect(build).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(ptyFactory).not.toHaveBeenCalled();
+    expect(registry.list()).toEqual([]);
+  });
+
+  it("kills a non-Auto Claude launch without sending the first prompt or publishing a session", async () => {
+    const { registry, ptys, spawns } = claudeHarness({ frames: [CLAUDE_PLAN] });
+    await expect(registry.start(claudeRequest(), "never deliver")).rejects.toMatchObject({
+      code: "PROVIDER_PERMISSION_MODE_NOT_APPLIED",
+    });
+    expect(ptys[0]!.writes).toEqual([]);
+    expect(ptys[0]!.killCount).toBe(1);
+    expect(spawns[0]!.spec.args.join(" ")).not.toContain("never deliver");
+    expect(registry.list()).toEqual([]);
+  });
+
   it("recreates the payload files a resume spec references before the PTY is constructed", async () => {
     const { registry, ptys, spawns, directory } = claudeHarness();
     const record = await registry.start(claudeRequest());

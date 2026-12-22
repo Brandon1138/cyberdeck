@@ -3,7 +3,7 @@ import { STRIGOI_TOOLS } from "./strigoi-tools.js";
 import { NOTIFICATION_TOOLS } from "./notification-tools.js";
 import { pendingNotice } from "./optional-notice.js";
 import { ATTENTION_TOOLS } from "./attention-tools.js";
-import { managedCursorPermissionsSchema, workerBudgetInputSchema, workerWorkspaceInputSchema, scoutBriefInputSchema } from "./worker-input-schemas.js";
+import { managedClaudePermissionsSchema, managedCursorPermissionsSchema, workerBudgetInputSchema, workerWorkspaceInputSchema, scoutBriefInputSchema } from "./worker-input-schemas.js";
 import { createInterface } from "node:readline";
 import {
   DEFAULT_THREAD_PAGE,
@@ -266,7 +266,7 @@ const TOOLS = [
   },
   {
     name: "cyberdeck_threads_list",
-    description: `List worker threads visible to this Cyberdeck orchestrator, newest page first. Defaults to the status view (id, name, provider, executionState, attentionState), which is the cheap duplicate-safe liveness check; pass view "full" only when you need the whole record. Returns {threads, total, cursor, returned, nextCursor?}; page with cursor/limit (default ${DEFAULT_THREAD_PAGE}, max ${MAX_THREAD_PAGE}). Stays answerable while a wait is in flight. Every thread carries truth: the same worker state machine cyberdeck_workers_wait and cyberdeck_worker_events project from, so these three surfaces cannot disagree about whether a worker is working, blocked on a modal, holding unsent composer text, stalled, or terminal. truth.state is the answer to "what is this worker doing"; executionState and attentionState are process and UI facts underneath it. A thread stopped by a provider usage cap or an over-long prompt reads truth.state "provider-limit" and carries termination.kind.`,
+    description: `List worker threads visible to this Cyberdeck orchestrator, newest page first (createdAt descending, then session ID ascending). Defaults to the status view (id, name, provider, executionState, attentionState), which is the cheap duplicate-safe liveness check; pass view "full" only when you need the whole record. Returns {threads, total, cursor, returned, nextCursor?}; page with cursor/limit (default ${DEFAULT_THREAD_PAGE}, max ${MAX_THREAD_PAGE}). Cursor is a zero-based offset into the current visible list. Follow nextCursor until absent. Arrivals or removals can shift offsets and cause repeats or omissions. To reconcile, restart at 0 and match exact session IDs across pages. A missing ID alone does not justify starting a replacement. Stays answerable while a wait is in flight. Every thread carries truth: the same worker state machine cyberdeck_workers_wait and cyberdeck_worker_events project from, so these three surfaces cannot disagree about whether a worker is working, blocked on a modal, holding unsent composer text, stalled, or terminal. truth.state is the answer to "what is this worker doing"; executionState and attentionState are process and UI facts underneath it. A thread stopped by a provider usage cap or an over-long prompt reads truth.state "provider-limit" and carries termination.kind.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -319,7 +319,7 @@ const TOOLS = [
   },
   {
     name: "cyberdeck_worker_start",
-    description: "Start one explicit worker and return sessionId/completionTarget. Set profile scout with cwd plus structured brief for enforced Tier 1 Cursor Composer read-only inspection; provider/model/sandbox/approval are then resolved by Cyberdeck. Otherwise use exact IDs: Codex gpt-5.6-luna|terra|sol; Claude haiku|sonnet|opus|fable; Cursor composer; Antigravity gemini-3.6-flash-low|medium|high with matching effort. Standard Cursor workers use workspace-write and Run Everything. Orchestrator spawns default to the operator's caveman-workers box preference; pass workerMode \"normal\" to opt this one spawn out (e.g. a research worker you want eloquent). Prefer cyberdeck_workers_start for fan-out, then cyberdeck_workers_wait.",
+    description: "Start one explicit worker and return sessionId/completionTarget. Set profile scout with cwd plus structured brief for enforced Tier 1 Cursor Composer read-only inspection; provider/model/sandbox/approval are then resolved by Cyberdeck. Otherwise use exact IDs: Codex gpt-5.6-luna|terra|sol; Claude haiku|sonnet|opus|fable; Cursor composer; Antigravity gemini-3.6-flash-low|medium|high with matching effort. Claude uses native Auto only. Default workspace-write. Read-only requires an OrbStack worker with a read-only workspace mount. Standard Cursor workers use workspace-write and Run Everything. Orchestrator spawns default to the operator's caveman-workers box preference; pass workerMode \"normal\" to opt this one spawn out (e.g. a research worker you want eloquent). Prefer cyberdeck_workers_start for fan-out, then cyberdeck_workers_wait.",
     inputSchema: {
       type: "object",
       properties: {
@@ -331,7 +331,7 @@ const TOOLS = [
         sandbox: { type: "string", enum: ["read-only", "workspace-write"] },
         executor: { type: "string", enum: ["host", "orbstack-container"] },
         executionProfile: { type: "string", maxLength: 64 },
-        approvalMode: { type: "string", enum: ["prompt", "auto"] },
+        approvalMode: { type: "string", enum: ["prompt", "auto"], description: "Claude uses native Auto only. Read-only requires OrbStack." },
         prompt: { type: "string" },
         workspace: workerWorkspaceInputSchema(),
         budget: workerBudgetInputSchema(),
@@ -347,7 +347,7 @@ const TOOLS = [
       oneOf: [
         {
           required: ["provider", "prompt"],
-          ...managedCursorPermissionsSchema,
+          allOf: [managedCursorPermissionsSchema, managedClaudePermissionsSchema],
           not: { anyOf: [{ required: ["profile"] }, { required: ["brief"] }, { required: ["leasePolicy"] }] },
         },
         {
@@ -364,7 +364,7 @@ const TOOLS = [
   },
   {
     name: "cyberdeck_workers_start",
-    description: `Start up to ${MAX_FANOUT_BATCH} explicitly selected workers in one compact call. Each result is independently ok/error and successful results include sessionId plus completionTarget for cyberdeck_workers_wait. Standard Cursor workers use workspace-write and Run Everything. Orchestrator spawns default to the operator's caveman-workers box preference; set workerMode "normal" on any worker to opt that one spawn out.`,
+    description: `Start up to ${MAX_FANOUT_BATCH} explicitly selected workers in one compact call. Each result is independently ok/error and successful results include sessionId plus completionTarget for cyberdeck_workers_wait. Claude uses native Auto only. Default workspace-write. Read-only requires an OrbStack worker with a read-only workspace mount. Standard Cursor workers use workspace-write and Run Everything. Orchestrator spawns default to the operator's caveman-workers box preference; set workerMode "normal" on any worker to opt that one spawn out.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -383,7 +383,7 @@ const TOOLS = [
               sandbox: { type: "string", enum: ["read-only", "workspace-write"] },
         executor: { type: "string", enum: ["host", "orbstack-container"] },
         executionProfile: { type: "string", maxLength: 64 },
-              approvalMode: { type: "string", enum: ["prompt", "auto"] },
+              approvalMode: { type: "string", enum: ["prompt", "auto"], description: "Claude uses native Auto only. Read-only requires OrbStack." },
               prompt: { type: "string" },
               workspace: workerWorkspaceInputSchema(),
               budget: workerBudgetInputSchema(),
@@ -399,7 +399,7 @@ const TOOLS = [
             oneOf: [
               {
                 required: ["provider", "prompt"],
-                ...managedCursorPermissionsSchema,
+                allOf: [managedCursorPermissionsSchema, managedClaudePermissionsSchema],
                 not: { anyOf: [{ required: ["profile"] }, { required: ["brief"] }, { required: ["leasePolicy"] }] },
               },
               {

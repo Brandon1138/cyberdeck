@@ -2,7 +2,7 @@
 // Exact selections only. The broker still validates availability at launch.
 import { readFileSync, realpathSync, lstatSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
-import { pairedKey } from "./pilot-dot.mjs";
+import { launchProtocol, pairedKey } from "./pilot-dot.mjs";
 
 const providers = ["codex","claude","antigravity","cursor","grok"];
 const id = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(value);
@@ -53,9 +53,11 @@ function enabled(p, model) {
   return efforts(p,model).length > 0;
 }
 
-const launchPolicy = (p,orc=false) => ({approvalMode:"prompt",
+const launchPolicy = (p,orc=false) => ({approvalMode:p.provider==="claude"?"auto":"prompt",
   sandbox:["grok","antigravity"].includes(p.provider) || (orc && p.provider==="cursor")?"read-only":"workspace-write"});
-const policies = p => ({...launchPolicy(p),orc:true,orcSandbox:launchPolicy(p,true).sandbox});
+const policies = p => ({...launchPolicy(p),worker:p.provider==="cursor" || p.approvalModes.includes(launchPolicy(p).approvalMode),
+  orc:p.provider==="cursor" || p.approvalModes.includes(launchPolicy(p,true).approvalMode),orcSandbox:launchPolicy(p,true).sandbox,
+  orcApprovalMode:launchPolicy(p,true).approvalMode});
 
 export function selection(settings,cmd) {
   const p = settings.catalog.find(x=>x.provider===cmd.provider);
@@ -65,7 +67,7 @@ export function selection(settings,cmd) {
     (p.provider==="antigravity" && !p.efforts.some(e=>cmd.model.endsWith("-"+e)));
   if (Object.hasOwn(cmd,"effort") ? !allowed.includes(cmd.effort) : !optional) return null;
   // The catalog's Cursor auto setting concerns orchestrator-delegated jobs.
-  // A top-level operator session uses the normal interactive approval mode.
+  // A top-level Cursor session uses the normal interactive approval mode.
   const policy=launchPolicy(p,cmd.action==="start-orc");
   if (p.provider!=="cursor" && !p.approvalModes.includes(policy.approvalMode)) return null;
   return {provider:p.provider,model:cmd.model,effort:cmd.effort,...policy};
@@ -77,7 +79,11 @@ export function describe(settings, cmd) {
     contact:{action:"message",target:"strigoi",intent:{relay:"acknowledge only",prompt:"request work"},
       receipt:"Wait for reply. A queued or forwarded request may still be waiting for the current resident."},
     dispatch:{worker:"start-worker",orc:"start-orc",steer:"message",fields:["target","workspace","provider","model","text"],
-      followUp:"Keep the same target. Use the original request ID as inReplyTo and a fresh id for the new message."},
+      followUp:"Keep the target and handle. Use the original request ID as inReplyTo and a fresh id for each message."},
+    ...(settings.dot?{pairedReview:{protocol:launchProtocol,approval:"paired",conversationId:"originating chat UUID v4",
+      actions:["start-worker","start-orc"],input:["command","approval","quote","channel","conversationId"],
+      channels:["text","voice-transcript"],helper:"pilot-dot.mjs decide",
+      confirmation:"Show this complete plan. Sign only the operator's exact yes/no in the same authenticated chat. A transcript alone cannot identify the operator."}}:{}),
     orcReview:settings.dot ? {
       protocol:"cyberdeck-dot-orc-v1",channel:"paired-dot",
       confirmation:"Show the entire request and approval in the originating chat. Ask the operator for yes or no for this one Orc. Never use a quote from the queue.",

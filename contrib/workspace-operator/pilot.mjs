@@ -78,6 +78,17 @@ async function input() {
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const report = (stage, number) => console.error(new Date().toISOString(), stage, number ?? "");
+
+export async function pilotDirect({root,settings,config,deck,api,ledger,warn=report,clock=Date.now}) {
+  if (!settings) return null;
+  const {review,operatorPorts}=await import("./pilot-orc.mjs");
+  const ports=operatorPorts(root,config,settings,deck);
+  const reviewDot=settings.dot ? ({decision,decisionIssue})=>review({
+    id:decision.requestId,decision,decisionIssue,api,ledger,deck,config,settings,clock,...ports,
+  }) : undefined;
+  return createDirect({api,ledger,deck,config,settings,warn,clock,reviewDot,current:ports.current});
+}
+
 export async function main([mode, root, ...args]) {
   process.umask(0o077);
   if (!["check","run","reply","reply-failed","pending"].includes(mode) ||
@@ -135,12 +146,7 @@ export async function main([mode, root, ...args]) {
       return;
     }
     const replyCommand = [process.execPath,fileURLToPath(import.meta.url),"reply",root].map(quote).join(" ");
-    const reviewDot = settings?.dot ? async ({decision,decisionIssue})=>{
-      const {review,operatorPorts}=await import("./pilot-orc.mjs");
-      return review({id:decision.requestId,decision,decisionIssue,api,ledger,deck,config,settings,
-        ...operatorPorts(root,config,settings)});
-    } : undefined;
-    direct = settings ? createDirect({api,ledger,deck,config,settings,warn:report,reviewDot}) : null;
+    direct = await pilotDirect({root,settings,config,deck,api,ledger});
     // Keep outstanding requests from earlier releases reachable.
     if (settings) answers = await listenForAnswers(root,{settings,ledger});
     const relay = createRelay({ api: activeQueue(api), ledger, deck, config, direct, replyCommand, warn:report });

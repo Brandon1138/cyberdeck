@@ -209,6 +209,7 @@ impl SessionCore {
         if self.closing.load(Ordering::Acquire) {
             return Err(internal("Broker is shutting down"));
         }
+        self.check_maintenance()?;
         let phase = Arc::new(AtomicU8::new(PREPARING));
         let id = if let Some(res) = &reservation {
             if request["kind"] != "orchestrator"
@@ -282,6 +283,8 @@ impl SessionCore {
         mut hooks: Hooks<'_>,
     ) -> Result<Value> {
         selection(&mut draft, &self.config["workerExecution"])?;
+        let adapter = self.registry().adapter(text(&draft["provider"]))?;
+        adapter.validate_sandbox(&draft)?;
         let mut draft = blocking(move || {
             workspace::verify(&draft)?;
             Ok(draft)
@@ -319,7 +322,6 @@ impl SessionCore {
                     self.workspaces.read(text(&draft["cwd"])).await?.into();
                 phase = "prepare";
             }
-            let adapter = self.registry().adapter(text(&draft["provider"]))?;
             hooks.deferred = hooks.prompt.is_some() && adapter.defer_initial_prompt(&draft);
             let (plan, prompt) = self
                 .plan(&adapter, &mut draft, hooks.prompt, hooks.deferred, false)

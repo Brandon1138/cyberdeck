@@ -45,6 +45,9 @@ impl RuntimeSession {
                 "A provider prompt requires review",
             ));
         }
+        if self.claude_follow_up() {
+            return Ok(self.delivery_hold().is_none() && self.inputs.rendered.is_empty());
+        }
         // Grok buffers framed instructions. AGY drops terminal input before
         // the composer opens, even though its process is already active.
         Ok(self.provider() != "antigravity"

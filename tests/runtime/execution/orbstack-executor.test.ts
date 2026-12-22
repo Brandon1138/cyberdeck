@@ -1,3 +1,5 @@
+import { ClaudeProviderAdapter } from "../../../src/providers/claude.js";
+import { ContainerProviderAdapter } from "../../../src/runtime/execution/container-provider-adapter.js";
 import { WorkerExecutionService } from "../../../src/orchestration/worker-execution-service.js";
 import type { ExecutionRecord } from "../../../src/domain/worker-execution.js";
 import type { SessionRuntime } from "../../../src/domain/session-runtime.js";
@@ -82,7 +84,7 @@ describe("OrbStack network profiles", () => {
   it.each([
     { NetworkMode: "host" }, { ReadonlyRootfs: false }, { MemorySwap: -1 },
     { PidsLimit: -1 }, { PidMode: "host" }, { IpcMode: "host" },
-    { CapAdd: ["SYS_ADMIN"] }, { Devices: [{}] },
+    { CapAdd: ["SYS_ADMIN"] }, { Devices: [{}] }, "claudeWorkspaceRW",
   ])("refuses an inspected boundary that differs from the requested isolation: %j", async (altered) => {
     const root = await mkdtemp(join(tmpdir(), "boundary-mismatch-")); roots.push(root);
     const id = randomUUID(), identity = { brokerId: randomUUID(), executionId: randomUUID(), workerId: id, sessionId: id, generation: 1 };
@@ -94,16 +96,24 @@ describe("OrbStack network profiles", () => {
       State: { Running: false, ExitCode: 0, OOMKilled: false },
       HostConfig: { Memory: 256 * 1024 ** 2, MemorySwap: 256 * 1024 ** 2, NanoCpus: 1e9, Privileged: false,
         ReadonlyRootfs: true, PidsLimit: 512, PidMode: "", IpcMode: "private", NetworkMode: "bridge", CapAdd: null, Devices: [],
-        CapDrop: ["ALL"], SecurityOpt: ["no-new-privileges"], ...altered },
+        CapDrop: ["ALL"], SecurityOpt: ["no-new-privileges"], ...(typeof altered === "string" ? {} : altered) },
       Mounts: [{ Source: context.workspace.hostPath, Destination: "/workspace", RW: false },
         { Source: context.hostState, Destination: "/home/worker", RW: true }, { Source: context.hostCredentials, Destination: "/run/credentials", RW: false }] };
-    const client = new OrbStackClient("unix:///tmp/fixture");
+    const claude = altered === "claudeWorkspaceRW";
+    if (claude) inspection.Mounts[0]!.RW = true;
+    const client = new OrbStackClient("unix:///tmp/fixture", async () => { throw new Error("NO_DOCKER"); });
     vi.spyOn(client, "capacity").mockResolvedValue({ cpus: 4, memory: 4 * 1024 ** 3 });
     vi.spyOn(client, "inspect").mockResolvedValue(inspection);
     const backend = new OrbStackExecutor({ client, profile: { image, cpus: 1, memoryBytes: 256 * 1024 ** 2, slots: 1, network: "egress" },
       contexts: { prepare: async () => context, get: async () => context }, attach: () => { throw new Error("NO_START"); }, evidenceDirectory: root, onFailure: () => {} });
-    await expect(backend.prepare({ identity, record: { id, sandbox: "read-only" } as SessionRecord,
-      request: { executor: "orbstack-container", profile: "ordinary" }, launch: { executable: "node", args: [], cwd: "/workspace", env: {} } })).rejects.toThrow("CONTAINER_BOUNDARY_MISMATCH");
+    const record = { id, sandbox: "read-only", ...(claude
+      ? { executor: "orbstack-container", kind: "worker", provider: "claude", model: "opus" } : {}) } as SessionRecord;
+    const launch = claude
+      ? new ContainerProviderAdapter(new ClaudeProviderAdapter({ sourceEnvironment: {} }), root).buildLaunchSpec(record)
+      : { executable: "node", args: [], cwd: "/workspace", env: {} };
+    if (claude) expect(launch.args).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
+    await expect(backend.prepare({ identity, record,
+      request: { executor: "orbstack-container", profile: "ordinary" }, launch })).rejects.toThrow("CONTAINER_BOUNDARY_MISMATCH");
     expect(backend.slots.snapshot().running).toEqual([]);
   });
   it("reports the none profile as unsupported with its reason, never as a silent egress launch", async () => {

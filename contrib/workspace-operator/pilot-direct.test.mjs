@@ -17,7 +17,7 @@ import { review } from "./pilot-orc.mjs";
 
 const catalog=["codex","claude","antigravity","cursor","grok"].map((provider,i)=>({
   provider,models:[["code-1"],["sonnet","fable"],["gemini-1-high","gemini-1-low","gemini-orchestrator"],["grok-1-high","claude-fable-high"],["sample-grok"]][i],
-  efforts:i>=3?[]:["low","high"],approvalModes:i===3?["auto"]:["prompt"],source:"provider-query",
+  efforts:i>=3?[]:["low","high"],approvalModes:i===3?["auto"]:i===1?["prompt","auto"]:["prompt"],source:"provider-query",
   modelEfforts:i===0?{"code-1":["low"]}:undefined,
 }));
 const settings={identity:"a".repeat(32),armedAt:10,workspaces:{pilot:"/scratch"},catalog};
@@ -38,10 +38,11 @@ function fixture(t,pair) {
   const settingsForTest=loadDirect(root,config.direct);
   const rows=[],sends=[],launches=[],published=[],issues=[],warnings=[];
   const deck={
+    async peerEnabled(){return pair?.enabled!==false},
     async launchWorker(p) {
       launches.push(p);
       const r={...p,id:randomUUID(),generation:1,executionState:"active"};
-      rows.push(r);return r.id;
+      rows.push(r);return {...r};
     },
     async promptSession(id,text) { sends.push([id,text]); },
     async rows(){return rows},
@@ -61,7 +62,7 @@ function fixture(t,pair) {
         const id=randomUUID();
         rows.push({...params,kind:"orchestrator",id,name:"Fleet Orc",generation:1,executionState:"active",
           orchestratorScope:"fleet",sandbox:["antigravity","grok"].includes(params.provider)?"read-only":"workspace-write"});
-        return {sessionId:id};
+        return {...rows.at(-1)};
       },
     }):undefined});
     relay=createRelay({api,ledger,config,deck,direct,warn:(...a)=>warnings.push(a)});
@@ -84,7 +85,10 @@ test("all five providers and exact effort rules, without Fable or fallback",()=>
   assert.equal(selection({...settings,catalog:[{...catalog[4],source:"fallback-catalog"}]},
     {provider:"grok",model:"sample-grok"}),null);
   assert.equal(selection(settings,start({provider:"codex",model:"code-1",effort:"low"})).approvalMode,"prompt");
-  assert.equal(selection(settings,start({provider:"claude",model:"sonnet"})).model,"sonnet");
+  assert.deepEqual(selection(settings,start({provider:"claude",model:"sonnet"})),
+    {provider:"claude",model:"sonnet",effort:"high",sandbox:"workspace-write",approvalMode:"auto"});
+  assert.equal(selection({...settings,catalog:[{...catalog[1],approvalModes:["prompt"]}]},
+    start({provider:"claude",model:"sonnet"})),null);
   assert.equal(selection(settings,start()).effort,"high");
   assert.equal(selection(settings,{provider:"cursor",model:"grok-1-high"}).approvalMode,"prompt");
   for (const bad of [{model:"default"},{effort:"low"},{provider:"cursor",model:"grok-1-high"},
@@ -180,7 +184,7 @@ test("uncertain launch never retries, even for the same alias after restart",asy
 });
 test("a lost response reconciles only the exact row, disallows recycled generations and untrusted output",async t=>{
   const x=fixture(t),native=x.deck.launchWorker,first=start();
-  x.deck.launchWorker=async p=>{await native(p);throw new Error()};
+  x.deck.launchWorker=async p=>{await native(p);throw Object.assign(new Error(),{stage:"response"})};
   await x.tick(first);assert.equal(x.sends.length,1);
   symlinkSync(join(x.root,"providers.json"),join(x.rows[0].cwd,"501-reply-"+first.id+".txt"));
   x.rows[0].generation++;
@@ -202,14 +206,16 @@ test("mismatched launch, duplicate rows and withdrawn issues never receive promp
     if(mode==="withdrawn")assert.equal(x.launches.length,0);
   }
 });
-test("CLI uses independent top-level launches and exact selections, no actor, parent or shell",async()=>{
-  const seen=[];
-  const deck=createDeck({cyberdeckPath:"/example/cyberdeck",targets:{},run:async(path,args,options)=>{
-    assert.equal(options.shell,false);seen.push(args);return {stdout:""};
-  }});
-  await deck.launchWorker({provider:"cursor",model:"grok-1-high",cwd:"/a b",name:"pilot",approvalMode:"prompt",sandbox:"workspace-write"});
-  assert.deepEqual(seen[0],["start","--provider","cursor","--model","grok-1-high","--cwd","/a b",
-    "--name","pilot","--sandbox","workspace-write","--approval-mode","prompt"]);
+test("direct methods cannot silently route around an unavailable broker through the CLI",async t=>{
+  const {root}=fixture(t), seen=[];
+  const deck=createDeck({direct:{brokerSocket:join(root,"absent.sock")},targets:{},
+    run:async(_,args)=>{seen.push(args);return {stdout:"[]"}}});
+  const plan={kind:"worker",provider:"cursor",model:"grok-1-high",cwd:root,name:"pilot",approvalMode:"prompt",sandbox:"workspace-write"};
+  assert.throws(()=>deck.launchWorker(plan),{stage:"socket"});
+  await assert.rejects(deck.rows(),{stage:"socket"});
+  await assert.rejects(deck.promptSession(randomUUID(),"test",1),{stage:"socket"});
+  await assert.rejects(deck.peerEnabled(root),{stage:"socket"});
+  assert.deepEqual(seen,[]);
 });
 
 test("a missing answer generates one reminder without scraping previews or polling the Fleet",async t=>{
@@ -557,7 +563,19 @@ test("paired Dot approval survives reload, launches once, and steers the same Or
 for (const mode of ["wrong-key","quote","request","challenge","revoked","declined","expired","withdrawn","disabled","altered-plan","altered-policy","altered-issue","altered-expiry","lost"]) {
   test("paired Dot refuses or fences "+mode+" without duplicate dispatch",async t=>{
     const {x,command,pair,approval,decide}=await paired(t);
-    if(mode==="altered-policy") approval.sandbox=approval.sandbox==="workspace-write"?"read-only":"workspace-write";
+    if(mode==="altered-policy") {
+      approval.sandbox="read-only";
+      assert.throws(()=>decide("yes"));
+      approval.sandbox="workspace-write";
+      approval.approvalMode="prompt";
+      assert.throws(()=>decide("yes"));
+      await x.tick();
+      x.reopen();
+      await x.tick();
+      assert.equal(x.launches.length,0);
+      assert.equal(x.sends.length,0);
+      return;
+    }
     if(mode==="altered-issue") approval.issue++;
     if(mode==="altered-expiry") approval.expiresAt-=60_000;
     const d=decide(mode==="declined"?"no":"yes");
@@ -600,7 +618,7 @@ async function operator(t,provider="claude") {
       const id=randomUUID();
       x.rows.push({...params,kind:"orchestrator",id,name:"Fleet Orc",generation:1,executionState:"active",
         orchestratorScope:"fleet",sandbox:provider==="claude"?"workspace-write":"read-only"});
-      return {sessionId:id};
+      return {...x.rows.at(-1)};
     }};
   return {x,context,calls,request};
 }
@@ -611,7 +629,7 @@ test("operator confirms the displayed brief once and the alias follows the verif
     assert.equal(shown.brief,request.text);assert.equal(shown.id,request.id);
     assert.equal(shown.provider,"claude");return "YES";
   }}),"ready");
-  assert.deepEqual(calls,[{scope:"fleet",projectRoot:null,cwd:join(x.root,request.id),provider:"claude",model:"sonnet",effort:"high",approvalMode:"prompt"}]);
+  assert.deepEqual(calls,[{scope:"fleet",projectRoot:null,cwd:join(x.root,request.id),provider:"claude",model:"sonnet",effort:"high",approvalMode:"auto"}]);
   assert.equal(x.sends.length,0);
   await x.tick();
   assert.equal(x.ledger.session("test").sessionId,x.rows[0].id);
@@ -647,10 +665,10 @@ test("a mismatched Orc permission at launch or before delivery never receives th
     const launch=context.create;
     await review({...context,create:async params=>{
       const r=await launch(params);
-      if (phase==="launch") x.rows[0].approvalMode="auto";
+      if (phase==="launch") x.rows[0].approvalMode="prompt";
       return r;
     }});
-    if (phase==="handoff") x.rows[0].approvalMode="auto";
+    if (phase==="handoff") x.rows[0].approvalMode="prompt";
     await x.tick();assert.equal(x.sends.length,0);
     assert.equal(x.published.at(-1).status,phase==="launch"?"unknown":"rejected");
   }

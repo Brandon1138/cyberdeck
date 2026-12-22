@@ -35,12 +35,30 @@ impl ClaudeWorkspaceTrust {
         cwd: &str,
         canonicalize: impl FnOnce(&str) -> Result<String>,
     ) -> Result<String> {
+        self.trust_guarded(cwd, canonicalize, |_| Ok(true))
+    }
+
+    pub(crate) fn trust_guarded(
+        &self,
+        cwd: &str,
+        canonicalize: impl FnOnce(&str) -> Result<String>,
+        authorize: impl FnOnce(&str) -> Result<bool>,
+    ) -> Result<String> {
         // Keep read -> plan -> rename indivisible across launches. Never
         // hand the runtime a stale snapshot to apply after releasing tail.
         let _guard = self.tail.lock();
         let canonical = canonicalize(cwd)?;
         let source = optional(read_text(&self.settings_path))?;
         if let Some(body) = trust_seed(&self.settings_path, source.as_deref(), &canonical)? {
+            if !authorize(&canonical)? {
+                return Ok(canonical);
+            }
+            if optional(read_text(&self.settings_path))? != source {
+                return Err(error(
+                    "CLAUDE_TRUST_CONFIG_CHANGED",
+                    "Claude settings changed during trust authorization",
+                ));
+            }
             replace_unsynced(&self.settings_path, &body, false)?;
         }
         Ok(canonical)

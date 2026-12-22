@@ -249,8 +249,19 @@ pub fn frame_composer_state(provider: &str, frame: &str, modal_open: bool) -> Co
         }
         return empty;
     }
-    if !modal_open && let Some(s) = bare(provider, &lines) {
-        return read(s);
+    let prompt = if modal_open {
+        None
+    } else {
+        bare(provider, &lines)
+    };
+    if let Some(s) = prompt {
+        let draft = read(s);
+        // A blank Claude prompt can coexist with queued text. Preserve
+        // actual draft content for verification, then check queue hints
+        // before declaring the field empty.
+        if provider != "claude" || draft.occupied {
+            return draft;
+        }
     }
     let scan = || lines.iter().rev().take(200).map(|s| s.trim());
     if matches!(provider, "codex" | "claude") {
@@ -284,6 +295,9 @@ pub fn frame_composer_state(provider: &str, frame: &str, modal_open: bool) -> Co
                 ..empty
             };
         }
+    }
+    if prompt.is_some() {
+        return empty;
     }
     if let Some(s) = scan().find_map(|s| boxed(s, false)) {
         return read(s);

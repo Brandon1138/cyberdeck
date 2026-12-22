@@ -1,4 +1,5 @@
 import { realpath } from "node:fs/promises";
+import { exactTrustRoot } from "./workspace-trust-policy.js";
 import { basename, dirname } from "node:path";
 import { ANSWERABLE_MODAL_KINDS, SCOPED_MODAL_ANSWERS, type ModalKind } from "../domain/modal-descriptor.js";
 
@@ -24,6 +25,7 @@ export interface ModalAnswerPolicyOptions {
   grants: ModalAnswerGrantReader;
   probe: ModalAnswerRepositoryProbe;
   canonicalize?: (path: string) => Promise<string>;
+  trustRoot?: (path: string) => Promise<string | undefined>;
   resolveSessionCwd?: (sessionId: string, cwd: string) => Promise<string | undefined>;
 }
 
@@ -47,6 +49,7 @@ export class ModalAnswerPolicy {
     cwd: string;
     kind: ModalKind;
     answer?: string | undefined;
+    provider?: string;
     sessionId?: string;
   }): Promise<ModalAnswerPolicyDecision> {
     if (!ANSWERABLE_MODAL_KINDS.has(input.kind)) {
@@ -74,6 +77,11 @@ export class ModalAnswerPolicy {
         reason: "Worker cwd does not resolve to a Git repository, so no grant can cover it",
       };
     }
+    if (input.kind === "workspace-trust" && input.answer === "trust"
+      && (input.provider === undefined || input.provider === "claude" || input.provider === "codex")
+      && (cwd === undefined || await (this.options.trustRoot ?? exactTrustRoot)(cwd) !== root)) {
+      return { allowed: false, root, reason: "Folder trust requires the exact private checkout with no local provider settings or hooks. Inspect this folder as the operator." };
+    }
     if (!(await this.options.grants.allowsRoot(root))) {
       return {
         allowed: false,
@@ -86,7 +94,7 @@ export class ModalAnswerPolicy {
 
   /** Whether provision-time workspace trust may be written for this cwd. */
   async allowsWorkspaceTrust(cwd: string): Promise<boolean> {
-    return (await this.evaluate({ cwd, kind: "workspace-trust" })).allowed;
+    return (await this.evaluate({ cwd, kind: "workspace-trust", answer: "trust" })).allowed;
   }
 
   /**
