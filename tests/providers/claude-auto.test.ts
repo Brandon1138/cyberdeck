@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Command } from "commander";
 import { describe, expect, it, vi } from "vitest";
 import { addSessionOptions, sessionRequest, type StartOptions } from "../../src/cli/runtime.js";
@@ -16,7 +17,36 @@ function fixture(...frames: string[]) {
   };
 }
 
+// Sanitized empty UI captures shared with the native verifier.
+const capture: Record<"trust" | "imports" | "ui", string> = JSON.parse(readFileSync(
+  new URL("../../native/broker/tests/fixtures/claude-startup-2.1.353.json", import.meta.url), "utf8",
+));
 describe("Claude native Auto", () => {
+  it.each([
+    ["CLAUDE_WORKSPACE_TRUST_REQUIRED", capture.trust],
+    ["CLAUDE_EXTERNAL_IMPORT_DECISION_REQUIRED", capture.imports],
+  ])("reports %s without answering a setup prompt", async (code, dialog) => {
+    const terminal = fixture(dialog);
+    const wait = vi.spyOn(terminal, "wait");
+    await expect(verifyClaudeAuto(terminal)).rejects.toMatchObject({code});
+    expect(terminal.write).not.toHaveBeenCalled();
+    expect(wait).toHaveBeenCalledTimes(1);
+    await verifyClaudeAuto(fixture(dialog, AUTO));
+  });
+
+  it("preserves the current Auto footer through Claude 2.1.353 terminal queries only", async () => {
+    await verifyClaudeAuto(fixture(capture.ui));
+    const frame = AUTO + "\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[H";
+    const ready = fixture(frame);
+    await verifyClaudeAuto(ready);
+    expect(ready.write).not.toHaveBeenCalled();
+    for (const suffix of ["\x1b[>1q", "\x1b[>0;q", "\x1b[>0$q", "\x1b[?2026h", "\x1b[2J"]) {
+      await expect(verifyClaudeAuto(fixture(frame + suffix))).rejects.toMatchObject({
+        code: "PROVIDER_PERMISSION_MODE_NOT_APPLIED",
+      });
+    }
+  });
+
   it.each([
     "", "⏵⏵ auto mode on (shift+tab to cycle)", "❯ \n? for shortcuts",
     AUTO + "\x1b[2;1Hesc to interrupt", AUTO + "   plan mode on (shift+tab to cycle)",

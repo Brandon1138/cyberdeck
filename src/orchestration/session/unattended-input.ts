@@ -24,7 +24,8 @@ export function guardUnattended(runtime: RuntimeSession, generation: number, cur
 // replay after a write. Only wait here, before transcript or PTY mutation.
 export async function waitForUnattended(runtime: RuntimeSession, ready: () => boolean): Promise<void> {
   const provider = runtime.record.provider;
-  const deadline = performance.now() + (provider === "codex" ? 30_000 : 10_000);
+  const cold = provider === "antigravity" && runtime.turns.completedTurns === 0;
+  const deadline = performance.now() + (provider === "codex" || cold ? 30_000 : 10_000);
   let stable: number | undefined;
   for (;;) {
     if (ready()) {

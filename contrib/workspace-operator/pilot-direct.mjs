@@ -177,9 +177,18 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       return reject(cmd,"No active session matching this pin. No prompt sent.");
     if (["attached","controlled"].includes(row.attachmentState) || ["needs-approval","needs-input"].includes(row.attentionState))
       return reject(cmd,"Session under human control or awaiting approval. No prompt sent.");
-    // A restart never repeats a send. Recheck the still-open original issue
-    // immediately before handing any text to the provider.
-    await api.check(issue);
+    if (cmd.action==="start-orc") {
+      let enabled;
+      try { enabled=await deck.peerEnabled(p.cwd); }
+      catch (error) {
+        return reject(cmd,"Session created but orchestrator.peerCreate status unavailable ("+safeCode(error)+"). No brief sent.");
+      }
+      if (!enabled) return reject(cmd,"Session created but Fleet peer creation is disabled or unverified. No brief sent.");
+    }
+    // A slow status read can outlive the request. Recheck the original issue
+    // after that wait, then check local consent before claiming the only send.
+    try { await api.check(issue); }
+    catch { return uncertain(cmd,"Request could not be revalidated. No prompt sent."); }
     if (Date.parse(issue.createdAt)+900000<=clock()) return reject(cmd,"Expired before prompt delivery.");
     if (lstatSync(join(p.cwd,replyName(cmd.id)),{throwIfNoEntry:false}))
       return reject(cmd,"Reply path already exists. No prompt sent.");
@@ -190,7 +199,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     }
     if (cmd.action==="start-orc" || cmd.approval==="paired") {
       try {
-        if ((cmd.action==="start-orc" && !await deck.peerEnabled(p.cwd)) || !stillApproved(p,cmd,issue))
+        if (!stillApproved(p,cmd,issue))
           return reject(cmd,"Session created but approval expired or revoked. No brief sent.");
       } catch { return reject(cmd,"Session created but approval could not be verified. No brief sent."); }
     }
@@ -210,7 +219,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       record(cmd,"forwarded","Prompt sent to "+p.target+". Waiting for its explicit answer.",
         {dispatchState:"sent",lastProvenStep:"queued",brokerId:p.sessionId});
   }
-  async function start(p,cmd,issue,invoke,beforeLaunch) {
+  async function start(p,cmd,issue,invoke,approval) {
     const dir=join(settings.workspaces[p.workspace],p.id);
     if (!current() || dir!==p.cwd || realpathSync(settings.workspaces[p.workspace])!==settings.workspaces[p.workspace])
       return reject(cmd,"Workspace mismatch.");
@@ -218,11 +227,17 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     if (problem) return reject(cmd,problem+". No launch attempted. Refresh models and review the exact provider.");
     mkdirSync(dir,{mode:0o700});
     if (p.replyTool) enableReplyTool(dir);
-    try { await api.check(issue); }
-    catch { return reject(cmd,"Launch request could not be revalidated. No launch attempted."); }
-    if (beforeLaunch) {
-      try { await beforeLaunch(); }
-      catch { return reject(cmd,"Approval or Fleet permission could not be revalidated. No launch attempted."); }
+    try {
+      // Check both open issues after any transport delay. Verify the signed
+      // decision again locally after the last asynchronous read.
+      if (approval?.checkGrant) await approval.checkGrant();
+      await Promise.all([api.check(issue),approval?.decisionIssue && api.check(approval.decisionIssue)]);
+      approval?.verify();
+    } catch (error) {
+      if (error?.code==="PEER_STATUS_UNAVAILABLE")
+        return reject(cmd,"orchestrator.peerCreate status unavailable before creation ("+safeCode(error)+"). No launch attempted.");
+      return reject(cmd,approval?"Approval or Fleet permission could not be revalidated. No launch attempted.":
+        "Launch request could not be revalidated. No launch attempted.");
     }
     if (!valid(p) || Date.parse(issue.createdAt)+900000<=clock()) return reject(cmd,"Launch expired or revoked.");
     const orc=p.kind==="orchestrator";
@@ -262,26 +277,41 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     if (r.executionState!=="active") return uncertain(cmd,"Session is not active. No prompt sent.");
     await deliver(bound,cmd,issue);
   }
-  async function dispatch(cmd,issue) {
+  async function deliverReady(entry) {
+    if (!entry || entry.events.at(-1)?.packet.status!=="ready") return;
+    const {command:cmd,issue}=entry;
+    if (!launch(cmd.action)) return;
+    const p=mine(cmd.target);
+    if (p?.id!==cmd.id || p.phase!=="bound") return;
+    try { await deliver(p,cmd,issue); }
+    catch { uncertain(cmd,"Could not verify the approved session before delivery."); }
+  }
+  async function dispatch(cmd,issue,discoveryBatch) {
     if (cmd.action==="dot-decision") {
       if (!settings.dot || !reviewDot) return reject(cmd,"No paired Dot approval channel.");
+      let status;
       try {
-        const status=await reviewDot({decision:cmd,decisionIssue:issue});
-        const request=ledger.get(cmd.requestId);
-        const p=request?.command.target && mine(request.command.target);
-        return completed(cmd,{requestId:cmd.requestId,status,handle:p?.id===cmd.requestId?handle(p):undefined});
+        status=await reviewDot({decision:cmd,decisionIssue:issue});
       } catch (error) {
         if (error?.code==="PEER_DISABLED")
           return reject(cmd,"orchestrator.peerCreate reports no enabled Fleet grant. No Orc created.");
         if (error?.code==="PEER_STATUS_UNAVAILABLE")
-          return reject(cmd,"orchestrator.peerCreate status unavailable on the configured broker. No Orc created.");
+          return reject(cmd,"orchestrator.peerCreate status unavailable on the configured broker ("+safeCode(error)+"). No Orc created.");
         const original=ledger.get(cmd.requestId);
         if (launch(original?.command.action) && ledger.session(original.command.target)?.phase==="starting")
           return uncertain(cmd,"Launch outcome unknown. Check the original request.");
         return reject(cmd,"Decision was not verified or the request is no longer pending.");
       }
+      const request=ledger.get(cmd.requestId);
+      const p=request?.command.target && mine(request.command.target);
+      completed(cmd,{requestId:cmd.requestId,status,handle:p?.id===cmd.requestId?handle(p):undefined});
+      // The relay owns the reply socket and can deliver before another slow
+      // admission or publication consumes the signed decision's remaining life.
+      // The ready receipt stays durable for recovery and sending is a single claim.
+      if (status==="ready") await deliverReady(request);
+      return;
     }
-    if (cmd.action==="models") return completed(cmd,await discovery(settings,deck,cmd));
+    if (cmd.action==="models") return completed(cmd,await discovery(settings,deck,cmd,discoveryBatch));
     if (cmd.action==="result") {
       const past=ledger.get(cmd.requestId);
       const p=past?.command.target && mine(past.command.target);
@@ -354,9 +384,8 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       const age=clock()-Date.parse(issue.createdAt);
       const last=events.at(-1)?.packet.status;
       try {
-        if (last==="ready" && launch(cmd.action) && p.id===cmd.id && p.phase==="bound") {
-          try { await deliver(p,cmd,issue); }
-          catch { uncertain(cmd,"Could not verify the approved session before delivery."); }
+        if (last==="ready") {
+          await deliverReady({command:cmd,issue,events});
           continue;
         }
         if (last==="approval" && p.phase==="approval" && cmd.id===p.id && age>=900000) {
@@ -393,6 +422,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
 }
 
 const refused=new Set(["PROVIDER_PERMISSION_MODE_NOT_APPLIED","ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED",
+  "CLAUDE_WORKSPACE_TRUST_REQUIRED","CLAUDE_EXTERNAL_IMPORT_DECISION_REQUIRED",
   "ORCHESTRATOR_SELECTION_UNSUPPORTED","MODEL_NOT_ADVERTISED","EFFORT_NOT_SUPPORTED",
   "PROVIDER_NOT_REGISTERED","PROVIDER_SANDBOX_UNSUPPORTED","MODEL_ID_NOT_CANONICAL",
   "SELECTION_UNSUPPORTED","UNSUPPORTED_MODEL","MODEL_UNSUPPORTED","METHOD_NOT_FOUND","INVALID_REQUEST",

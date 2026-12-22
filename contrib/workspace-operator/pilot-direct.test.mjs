@@ -76,6 +76,20 @@ function fixture(t,pair) {
     advance(ms){offset+=ms},settings:settingsForTest,get ledger(){return ledger}};
 }
 
+test("model pages share only the current poll's role-specific discovery, never launch checks",async t=>{
+  const x=fixture(t),calls=[];
+  x.deck.capabilities=async orc=>{calls.push(orc);return x.settings.catalog};
+  for(const provider of ["grok","cursor","grok","claude"])
+    x.issues.push(envelope(cmd({action:"models",provider}),x.issues.length+1));
+  await x.tick();
+  assert.deepEqual(calls,[false,true]);
+  assert.equal(x.published.filter(p=>p.status==="completed").length,4);
+  await x.tick(cmd({action:"models",provider:"grok"}));
+  assert.deepEqual(calls,[false,true,false,true]);
+  await x.tick(start({action:"start-orc",model:"sample-grok",provider:"grok",effort:undefined}));
+  assert.deepEqual(calls,[false,true,false,true,true]);
+});
+
 test("legacy broker discovery keeps Haiku workers but withholds unsupported Orc approvals",async t=>{
   const x=fixture(t);
   x.settings.catalog.find(p=>p.provider==="claude").models.push("haiku");

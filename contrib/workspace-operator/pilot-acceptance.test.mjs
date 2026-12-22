@@ -58,6 +58,54 @@ async function conversation(x, start, row, { useHandle = false } = {}) {
   assert.equal(x.sends().filter(p => p.sessionId === row.id).length, 2);
 }
 
+test("501 standby matrix keeps all eight role and provider pins through signed decisions, replies and restart", async t => {
+  const catalog = [
+    ["codex","gpt-6-luna"], ["claude","haiku"], ["antigravity","gemini-helium-low"], ["grok","grok-4.7"],
+  ].map(([provider,model]) => ({
+    provider, models:[model], efforts:["low"], modelEfforts:{[model]:["low"]},
+    approvalModes:[provider==="claude"?"auto":"prompt"],
+    source:provider==="claude"?"fallback-catalog":"provider-query",
+  }));
+  const x = await fixture(t,{catalog});
+  const requests = ["start-worker","start-orc"].flatMap(action => catalog.map(({provider,models}) =>
+    launch(action,provider+"-"+action,{provider,model:models[0],effort:"low",text:"Stand by. Return READY.",
+      ...(action==="start-orc"?{approval:"paired",conversationId:randomUUID()}:{})})));
+  for (const request of requests) x.queue.post(request);
+  await x.tick();
+  assert.equal(x.broker.rows.length,4);
+  for (const orc of requests.slice(4)) {
+    assert.equal(x.last(orc).status,"approval");
+    x.queue.post(x.decide(orc,"Yes","text"));
+  }
+  x.advance(65_000);
+  // Lose one status response, before the launch, without losing the request.
+  x.broker.disconnect="orchestrator.peerCreate";
+  await x.tick();
+  assert.equal(new Set(x.broker.rows.map(r=>r.id)).size,8);
+  for (const request of requests) {
+    const row=x.broker.rows.find(r=>r.cwd===join(x.work,request.id));
+    assert.equal(x.last(request).status,"forwarded");
+    assert.deepEqual([row.provider,row.model,row.effort,row.kind],
+      [request.provider,request.model,"low",request.action==="start-orc"?"orchestrator":"worker"]);
+    assert.equal(row.approvalMode,row.provider==="claude"?"auto":"prompt");
+    assert.equal(row.sandbox,["grok","antigravity"].includes(row.provider)?"read-only":"workspace-write");
+    assert.equal(x.sends().filter(p=>p.sessionId===row.id && p.expectedGeneration===1 && p.readyMessage.includes(request.id)).length,1);
+    await x.answer(row,request,"READY");
+  }
+  await x.tick();
+  await x.reopen();
+  await x.tick();
+  for (const request of requests) {
+    assert.equal(x.last(request).status,"reply");
+    assert.equal(x.last(request).text,"READY");
+    assert.equal(x.queue.packets(request).filter(p=>p.status==="reply").length,1);
+  }
+  assert.equal(x.broker.calls("session.start").length,4);
+  assert.equal(x.broker.calls("orchestrator.create").length,4);
+  assert.equal(x.sends().length,8);
+  assert.deepEqual(x.cli,[]);
+});
+
 test("owner worker and signed Orc keep distinct pins and answer follow-ups across restarts", async t => {
   const x = await fixture(t, { legacyCli: true });
   const worker = launch("start-worker", "research");

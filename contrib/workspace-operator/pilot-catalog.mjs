@@ -114,11 +114,16 @@ export async function selectionProblem(settings,deck,cmd) {
   if (!selection({catalog:[live]},cmd)) return "EFFORT_NOT_SUPPORTED";
 }
 
-export async function discovery(settings,deck,cmd) {
+export async function discovery(settings,deck,cmd,batch=new Map()) {
   if (!settings.catalog.some(p=>(dynamic(p.provider) || p.provider==="claude") && (!cmd.provider || cmd.provider===p.provider)))
     return describe(settings,cmd);
+  // Model pages in one queue poll can share a snapshot. Selection checks at
+  // review and launch deliberately use the live deck, never this map.
   const [workers,orcs]=await Promise.all([false,true].map(async orc=>{
-    try { return await deck.capabilities(orc); } catch { return []; }
+    if (!batch.has(orc)) {
+      try { batch.set(orc,await deck.capabilities(orc)); } catch { batch.set(orc,[]); }
+    }
+    return batch.get(orc);
   }));
   const pairs=new Map(settings.catalog.filter(p=>dynamic(p.provider)).map(pin=>
     [pin.provider,[intersect(pin,workers),intersect(pin,orcs)]]));

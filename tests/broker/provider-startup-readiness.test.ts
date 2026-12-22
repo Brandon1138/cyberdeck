@@ -155,6 +155,25 @@ describe("automated provider startup delivery", () => {
     expect(handle!.writes.map(b => b.toString())).toEqual(["one request\n"]);
   });
 
+  it("admits a late Helium composer on the original guarded call after ten seconds", async () => {
+    const { registry, record, handles: [handle] } = await harness("antigravity");
+    const start = performance.now.bind(performance);
+    let elapsed = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => start() + elapsed);
+    try {
+      handle!.emit(CLEAR + "Loading…");
+      const send = registry.submit(record.id, undefined, "one request", record.generation!);
+      const submitted = send.then(() => "sent", (error: unknown) => error);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      elapsed = 18_000;
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(handle!.writes).toHaveLength(0);
+      handle!.emit(agyPrompt.replace("Gemini Neon · high", "Gemini Helium · low"));
+      expect(await submitted).toBe("sent");
+      expect(handle!.writes.map(b => b.toString())).toEqual(["one request\n"]);
+    } finally { now.mockRestore(); }
+  });
+
   it("never sends guarded message bytes to a controlled or mismatched generation", async () => {
     const { registry, record, handles: [handle] } = await harness("antigravity");
     await expect(registry.submit(record.id, undefined, "different", record.generation! + 1))

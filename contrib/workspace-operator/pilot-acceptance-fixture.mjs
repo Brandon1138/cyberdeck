@@ -18,6 +18,7 @@ import { challengeFor, signDecision } from "./pilot-dot.mjs";
 import { createGitHub } from "./pilot-github.mjs";
 import { openLedger } from "./pilot-ledger.mjs";
 import { operatorPorts, review } from "./pilot-orc.mjs";
+import { postAnswer, replyKey } from "./pilot-answer.mjs";
 
 export const command = (action, fields) => ({ kind: "cyberdeck-pilot-v1", id: randomUUID(), action, ...fields });
 export const launch = (action, target, fields) => command(action, {
@@ -71,8 +72,9 @@ function queueFixture(config, clock) {
   return queue;
 }
 
-export async function fixture(t, { legacyCli = false, makeBroker = brokerFixture } = {}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "pilot-")));
+export async function fixture(t, { legacyCli = false, makeBroker = brokerFixture, catalog } = {}) {
+  // The read-only providers use a second socket under a UUID workspace.
+  const root = realpathSync(mkdtempSync(join(catalog ? "/tmp" : tmpdir(), "pilot-")));
   const work = join(root, "work");
   mkdirSync(work, { mode: 0o700 });
   let broker;
@@ -92,7 +94,8 @@ export async function fixture(t, { legacyCli = false, makeBroker = brokerFixture
   };
   const write = (name, value) => writeFileSync(join(root, name), JSON.stringify(value), { mode: 0o600, flag: "wx" });
   write("config.json", config);
-  write("providers.json", [{ provider: "codex", source: "provider-query", models: ["gpt-5.6-sol"],
+  if (catalog) broker.catalog = catalog;
+  write("providers.json", catalog ?? [{ provider: "codex", source: "provider-query", models: ["gpt-5.6-sol"],
     efforts: ["high"], approvalModes: ["prompt"] }]);
 
   const queue = queueFixture(config, clock);
@@ -178,6 +181,9 @@ export async function fixture(t, { legacyCli = false, makeBroker = brokerFixture
     },
     answer(row, cmd, text) {
       assert.equal(dirname(row.cwd), work);
+      if (row.sandbox === "read-only") {
+        return postAnswer(join(row.cwd,".r" + cmd.id.slice(0,8)),cmd.id,replyKey(config.direct.identity,cmd.id),text);
+      }
       const path = join(row.cwd, "501-reply-" + cmd.id + ".txt");
       writeFileSync(path, text, { flag: "wx", mode: 0o600 });
       const stable = new Date(Date.now() - 2_000);

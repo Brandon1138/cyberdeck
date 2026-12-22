@@ -79,15 +79,23 @@ impl LiveRegistry {
     ) -> Result<()> {
         self.effects.assert_may_consume(id)?;
         let session = self.session(id)?;
-        // Leave headroom inside the relay's 45s RPC window for persistence.
-        let deadline = Instant::now()
-            + if session.lock().provider() == "codex" {
-                Duration::from_secs(30)
-            } else {
-                LIMIT
-            };
+        // A cold AGY worker can still be connecting after ten seconds. Give
+        // the first turn the Codex startup budget within the relay's 45s RPC.
+        // Keep the generation, control and stable-composer checks on every poll.
+        let (epoch, limit) = {
+            let r = session.lock();
+            let cold = r.provider() == "antigravity" && r.completed_turns == 0;
+            (
+                r.epoch,
+                if cold || r.provider() == "codex" {
+                    Duration::from_secs(30)
+                } else {
+                    LIMIT
+                },
+            )
+        };
+        let deadline = Instant::now() + limit;
         let mut stable = None;
-        let epoch = session.lock().epoch;
         loop {
             let ready = {
                 let mut r = session.lock();

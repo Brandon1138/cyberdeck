@@ -50,6 +50,7 @@ export async function brokerFixture(t, root) {
   const rows = [], requests = [], errors = [];
   const broker = {
     path, rows, enabled: true,
+    catalog: [],
     calls: method => requests.filter(r => r.method === method).map(r => r.params),
     disconnect: null,
   };
@@ -59,6 +60,10 @@ export async function brokerFixture(t, root) {
   function handle({ type, id, method, params: p }) {
     assert.equal(type, "request");
     assert.ok(Number.isSafeInteger(id));
+    if (method === "worker.capabilities" || method === "orchestrator.capabilities") {
+      assert.deepEqual(p, {});
+      return broker.catalog;
+    }
     if (method === "orchestrator.peerCreate") {
       assert.deepEqual(p, { cwd: p.cwd, scope: "fleet" });
       assert.ok(p.cwd.startsWith("/"));
@@ -83,19 +88,20 @@ export async function brokerFixture(t, root) {
     const allowed = selection.concat(orc ? ["scope"] : ["name", "sandbox", "detached", "kind"]);
     assert.deepEqual(Object.keys(p).filter(k => !allowed.includes(k)), []);
     assert.equal(p.projectRoot ?? null, null);
+    const sandbox = ["antigravity","grok"].includes(p.provider) ? "read-only" : "workspace-write";
     if (orc) {
       assert.ok(broker.enabled);
       assert.equal(p.scope, "fleet");
     } else {
       assert.equal(p.kind ?? "worker", "worker");
       assert.equal(p.detached, true);
-      assert.equal(p.sandbox, "workspace-write");
+      assert.equal(p.sandbox, sandbox);
     }
     const row = {
       id: randomUUID(), generation: 1, executionState: "active", attachmentState: "detached",
       kind: orc ? "orchestrator" : "worker", name: orc ? "Cyberdeck orchestrator" : p.name,
       provider: p.provider, model: p.model, effort: p.effort, cwd: p.cwd,
-      approvalMode: p.approvalMode, sandbox: "workspace-write",
+      approvalMode: p.approvalMode, sandbox,
       ...(orc ? { orchestratorScope: p.scope } : {}),
     };
     rows.push(row);

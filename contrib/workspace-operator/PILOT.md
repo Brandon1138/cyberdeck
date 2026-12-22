@@ -243,6 +243,22 @@ lacks peer-binding evidence and remains `unknown`. Neither case retries a
 launch. The broker and relay can disagree after an interrupted submission.
 Never replace a guarded submit with an unguarded one.
 
+For paired decisions the relay can move from `ready` to `sending` in the
+same poll, before posting those receipts to GitHub. It records each step
+locally first. A restart can pick up a pending `ready` session. A `sending`
+record prevents a second submission. The original decision expiry still
+applies. A slow Fleet status read has 20 seconds to finish. Only a transport
+failure permits one further read with a 10-second limit. Disabled grants
+and invalid replies stop delivery. Model lists share one discovery snapshot
+per role within a poll. Launch checks always use fresh capabilities.
+
+An Antigravity first brief can wait up to 30 seconds for an empty, stable
+composer. A modal or a change of controller or generation blocks the send.
+Claude must display native Auto on the idle composer. If the broker reports
+`CLAUDE_WORKSPACE_TRUST_REQUIRED` or `CLAUDE_EXTERNAL_IMPORT_DECISION_REQUIRED`,
+review the folder or imports in Claude Code. The verifier never answers a
+setup question. Check the original request and handle before taking action.
+
 For an upgrade, retain the existing owner, identity, ledger, pair, workspace
 map and [delivery window](DELIVERY.md). Review outstanding requests before
 cutover and hold any older worker request that assumed a different policy.

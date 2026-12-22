@@ -213,6 +213,8 @@ impl InputScreen {
         }
         if p.starts_with(['?', '>']) || !mid.is_empty() {
             match (p, cmd) {
+                // XTVERSION asks about the terminal without touching the displayed cells.
+                (">0" | ">", b'q') if mid.is_empty() => {}
                 ("?5", b'W') if mid.is_empty() => {} // DECST8C matches our eight-column stops.
                 (_, b'p')
                     if mid == "$"
