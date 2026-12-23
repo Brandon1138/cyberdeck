@@ -148,6 +148,8 @@ export class InputScreen {
     // Kitty keyboard push/pop/set flags change input encoding, never rendered cells.
     if (intermediate === "" && command === "u" && /^[<=>][\d;]*$/u.test(parameters)) return;
     if (intermediate === "$" && command === "p" && /^\?\d+$/u.test(parameters)) return;
+    // XTVERSION asks about the terminal without touching the displayed cells.
+    if (intermediate === "" && command === "q" && (parameters === ">0" || parameters === ">")) return;
     // DECST8C restores the same eight-column tab stops used by print().
     if (parameters === "?5" && intermediate === "" && command === "W") return;
     if (parameters.startsWith("?") || parameters.startsWith(">") || intermediate !== "") {

@@ -1,7 +1,8 @@
 use crate::runtime::{
     contract::{ProviderSessionTerminal, RegistryError, Result},
     terminal::{
-        InputScreen, ProviderTerminalActivity, frame_input_ready, provider_terminal_activity,
+        InputScreen, ProviderTerminalActivity, folder_dialog, frame_input_ready,
+        provider_terminal_activity,
     },
 };
 use bytes::Bytes;
@@ -58,10 +59,40 @@ fn observed_mode(replay: &[u8]) -> Option<bool> {
     None
 }
 
+// A setup choice must never become evidence of Auto. These two dialogs
+// precede the full-screen clear, so ignore the initial save/reset/restore
+// sequence only when classifying a refusal. Never answer either prompt.
+fn startup_dialog(replay: &[u8]) -> Option<RegistryError> {
+    let mut screen = InputScreen::new();
+    let raw = String::from_utf8_lossy(replay);
+    screen.append(raw.strip_prefix("\x1b7\x1b[r\x1b8").unwrap_or(&raw));
+    let frame = &screen.snapshot()?.text;
+    if folder_dialog("claude", frame).is_some() {
+        return Some(RegistryError::new(
+            "CLAUDE_WORKSPACE_TRUST_REQUIRED",
+            "Claude is waiting for folder trust. Review this exact folder in Claude Code before launching. No prompt sent.",
+        ));
+    }
+    if frame.contains("Allow external CLAUDE.md file imports?")
+        && frame.contains("No, disable external imports")
+        && frame.contains("Yes, allow external imports")
+        && frame
+            .trim_end()
+            .ends_with("enter to confirm · esc to disable")
+    {
+        return Some(RegistryError::new(
+            "CLAUDE_EXTERNAL_IMPORT_DECISION_REQUIRED",
+            "Claude is waiting for an external CLAUDE.md import decision. Review the imports in Claude Code. No prompt sent.",
+        ));
+    }
+    None
+}
+
 pub(crate) async fn verify(terminal: &dyn ProviderSessionTerminal) -> Result<()> {
     let failure = |message| RegistryError::new("PROVIDER_PERMISSION_MODE_NOT_APPLIED", message);
     let mut replay = Bytes::new();
     let mut mode = None;
+    let mut dialog = None;
     let mut previous = None;
     for attempt in 0..=150 {
         if attempt > 0 {
@@ -70,7 +101,14 @@ pub(crate) async fn verify(terminal: &dyn ProviderSessionTerminal) -> Result<()>
         let current = terminal.snapshot();
         if current != replay {
             mode = observed_mode(&current);
+            dialog = if mode.is_none() {
+                startup_dialog(&current)
+            } else {
+                None
+            };
             replay = current;
+        } else if let Some(error) = dialog.take() {
+            return Err(error);
         }
         match (mode, previous) {
             (Some(true), Some(true)) => return Ok(()),
@@ -99,6 +137,39 @@ mod tests {
     const AUTO: &str = "\x1b[2J\x1b[HClaude Code\x1b[4;1H❯ \x1b[5;1H────────────────\x1b[6;1H⏵⏵ auto mode on (shift+tab to cycle) ◈ max · /effort";
     const PLAN: &str = "❯ \r\n⏸ plan mode on (shift+tab to cycle)";
 
+    // Sanitized empty UI captures. Keep the real cursor motion and redraws.
+    fn capture(name: &str) -> String {
+        let screens: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/claude-startup-2.1.353.json"
+        ))
+        .unwrap();
+        screens[name].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn claude_auto_survives_the_post_paint_version_query_only() {
+        // Claude Code 2.1.353 probes the terminal after it paints the footer.
+        assert_eq!(observed_mode(capture("ui").as_bytes()), Some(true));
+        let frame = format!("{AUTO}\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[H");
+        assert_eq!(observed_mode(frame.as_bytes()), Some(true));
+        for suffix in [
+            "\x1b[>1q",
+            "\x1b[>0;q",
+            "\x1b[>0$q",
+            "\x1b[?2026h",
+            "\x1b[2J",
+        ] {
+            assert_ne!(
+                observed_mode(format!("{frame}{suffix}").as_bytes()),
+                Some(true)
+            );
+        }
+        assert_ne!(
+            observed_mode(format!("{PLAN}\x1b[>0q").as_bytes()),
+            Some(true)
+        );
+    }
+
     struct Fake {
         frames: Vec<String>,
         index: AtomicUsize,
@@ -118,6 +189,29 @@ mod tests {
         fn wait(&self, _: u64) -> BoxFuture<'_, ()> {
             self.index.fetch_add(1, Ordering::Relaxed);
             Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_auto_reports_setup_decisions_without_typing_or_releasing_the_brief() {
+        for (name, code) in [
+            ("trust", "CLAUDE_WORKSPACE_TRUST_REQUIRED"),
+            ("imports", "CLAUDE_EXTERNAL_IMPORT_DECISION_REQUIRED"),
+        ] {
+            let dialog = capture(name);
+            let terminal = Fake {
+                frames: vec![dialog.clone()],
+                index: AtomicUsize::new(0),
+            };
+            let err = verify(&terminal).await.unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(!err.message.contains("fixture"));
+            assert_eq!(terminal.index.load(Ordering::Relaxed), 1);
+            let redraw = Fake {
+                frames: vec![dialog, AUTO.into()],
+                index: AtomicUsize::new(0),
+            };
+            verify(&redraw).await.unwrap();
         }
     }
 

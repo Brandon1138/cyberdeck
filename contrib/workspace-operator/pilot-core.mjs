@@ -373,7 +373,7 @@ export function createRelay({
     ledger.append(cmd.id, "held", reason);
   }
 
-  async function admit(issue) {
+  async function admit(issue,discoveryBatch) {
     if (!isPilotCandidate(issue, config)) return;
     const now = clock();
     const cmd = readCommand(issue, config, now);
@@ -446,7 +446,7 @@ export function createRelay({
         reason: null,
         dispatchState: "none",
       });
-      try { await direct.dispatch(cmd, issue); }
+      try { await direct.dispatch(cmd, issue, discoveryBatch); }
       catch {
         if (!ledger.get(cmd.id).events.at(-1)?.close) {
           const text = "Unconfirmed operation. Check this ID before any retry.";
@@ -654,8 +654,9 @@ export function createRelay({
     }
     await flush();
     if (direct) await direct.collect();
+    const discoveryBatch=new Map();
     for (const issue of issues) {
-      try { await admit(issue); } catch { warn("pickup",issue.number); }
+      try { await admit(issue,discoveryBatch); } catch { warn("pickup",issue.number); }
     }
     checkMissingAcks();
     await flush();

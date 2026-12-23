@@ -378,7 +378,7 @@ export class WorkerTurnEngine {
   unattendedInput(): "blocked" | "ready" | "pending" {
     const composer = this.observeComposer();
     if (composer.modalOpen || this.activity === "needs-input") return "blocked";
-    if (this.record.provider !== "antigravity") return "ready";
+    if (this.record.provider !== "antigravity" && this.record.provider !== "codex") return "ready";
     return composer.inputReady && !composer.occupied && this.activity !== "working" &&
       this.nativeActivity.activity(this.activity, this.activityRevision) !== "working" ? "ready" : "pending";
   }

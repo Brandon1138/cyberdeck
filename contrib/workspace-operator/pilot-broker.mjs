@@ -31,6 +31,11 @@ export function brokerDeck(path,{connect,stat=lstatSync}={}) {
     return rpc(method,params,timeout);
   }
   return {
+    async capabilities(orc) {
+      const rows=await call(orc?"orchestrator.capabilities":"worker.capabilities",{});
+      if (!Array.isArray(rows)) throw new Error("Invalid capability list");
+      return rows;
+    },
     async rows() {
       const rows=await call("session.list",{});
       if (!Array.isArray(rows)) throw new Error("Invalid session list");
@@ -39,9 +44,21 @@ export function brokerDeck(path,{connect,stat=lstatSync}={}) {
     launchWorker:plan=>call("session.start",workerRequest(plan),45_000),
     async peerEnabled(cwd) {
       // Omitting enabled is a status read. Never change the primary grant.
-      const result=await call("orchestrator.peerCreate",{cwd,scope:"fleet"},10_000);
-      return result?.key==="fleet" && result.configured===true && result.enabled===true &&
-        typeof result.sessionId==="string" && uuid.test(result.sessionId);
+      // Only a dropped status read is safe to repeat. Check the socket again,
+      // never supply enabled, and never retry a refusal or a malformed reply.
+      const read=timeout=>call("orchestrator.peerCreate",{cwd,scope:"fleet"},timeout);
+      let result;
+      try { result=await read(20_000); }
+      catch (error) {
+        if (error?.stage!=="connect" && error?.stage!=="response") throw error;
+        result=await read(10_000);
+      }
+      if (result?.key==="fleet") {
+        if (result.configured===false && result.enabled===false) return false;
+        if (result.configured===true && typeof result.enabled==="boolean" &&
+            typeof result.sessionId==="string" && uuid.test(result.sessionId)) return result.enabled;
+      }
+      throw Object.assign(new Error("Invalid Fleet status"),{stage:"protocol"});
     },
     async createOrc(request) {
       const {created,binding,session}=await call("orchestrator.create",request,45_000);

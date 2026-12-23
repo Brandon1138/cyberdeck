@@ -69,6 +69,15 @@ in this example would be `501 pilot 1de08666-aafa-4527-8b10-a81a0274ee14`.
 | `request-orc` | `target` set to `strigoi`, `text`, optional `inReplyTo` | Legacy request for Strigoi’s judgment. This deliberately involves the resident. |
 
 Use `grok` for Grok Build with an exact model from a live provider query.
+The relay intersects the reviewed Cursor and Grok catalogs with the configured
+broker's worker and Orc listings. It checks the selected role again before
+launch. A missing listing disables that route. Existing pins stay unchanged.
+Provider pages include per-model `worker` and `orc` availability for these
+providers. When present, `orcEfforts` replaces `efforts` for that Orc.
+On older brokers the Claude summary lists Haiku in `orcUnavailable`. Its
+worker remains available. Each new peer needs its own approval.
+Explicit selection refusals carry a bounded error code. Lost or ambiguous
+receipts stay unknown and must never trigger automatic relaunch.
 For Grok Build, omit `effort` or use a choice listed for that exact model.
 Omit `effort` for Cursor. Keep existing Cursor pins with Cursor.
 Use one listed effort for Codex and Claude. For Antigravity, match an effort
@@ -233,6 +242,22 @@ fresh name, directory, generation and exact policy. Look for
 lacks peer-binding evidence and remains `unknown`. Neither case retries a
 launch. The broker and relay can disagree after an interrupted submission.
 Never replace a guarded submit with an unguarded one.
+
+For paired decisions the relay can move from `ready` to `sending` in the
+same poll, before posting those receipts to GitHub. It records each step
+locally first. A restart can pick up a pending `ready` session. A `sending`
+record prevents a second submission. The original decision expiry still
+applies. A slow Fleet status read has 20 seconds to finish. Only a transport
+failure permits one further read with a 10-second limit. Disabled grants
+and invalid replies stop delivery. Model lists share one discovery snapshot
+per role within a poll. Launch checks always use fresh capabilities.
+
+An Antigravity first brief can wait up to 30 seconds for an empty, stable
+composer. A modal or a change of controller or generation blocks the send.
+Claude must display native Auto on the idle composer. If the broker reports
+`CLAUDE_WORKSPACE_TRUST_REQUIRED` or `CLAUDE_EXTERNAL_IMPORT_DECISION_REQUIRED`,
+review the folder or imports in Claude Code. The verifier never answers a
+setup question. Check the original request and handle before taking action.
 
 For an upgrade, retain the existing owner, identity, ledger, pair, workspace
 map and [delivery window](DELIVERY.md). Review outstanding requests before

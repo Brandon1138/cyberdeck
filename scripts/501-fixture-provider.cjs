@@ -31,13 +31,20 @@ if (!process.stdin.isTTY && args.includes("app-server")) {
 }
 if (!process.stdin.isTTY || !process.cwd().startsWith(root + "/")) process.exit(125);
 process.stdin.setRawMode(true);
-const ready = "› Ask Codex to do anything\r\n";
-process.stdout.write(ready);
+// A connected app server precedes the interactive Codex input and footer.
+const ready = "› Ask Codex to do anything\r\nGPT-5.6-Sol high · /pilot\r\n← for agents · ? for shortcuts";
+let inputOpen = false;
+process.stdout.write("Connecting to app-server…");
+setTimeout(() => {
+  inputOpen = true;
+  process.stdout.write("\x1b[2J\x1b[H" + ready);
+}, 150);
 setInterval(() => { if (!fs.existsSync(alive)) process.exit(0); }, 100);
 setTimeout(() => process.exit(1), 120000);
 process.stdin.on("end", () => process.exit(0));
 let pending = "";
 process.stdin.on("data", data => {
+  if (!inputOpen) process.exit(125);
   pending += data.toString();
   if (pending.length > 65536) process.exit(125);
   // Echo the unpredictable request from the PTY, never from a queue or ledger file.

@@ -38,6 +38,7 @@ function fixture(t,pair) {
   const settingsForTest=loadDirect(root,config.direct);
   const rows=[],sends=[],launches=[],published=[],issues=[],warnings=[];
   const deck={
+    async capabilities(){return settingsForTest.catalog},
     async peerEnabled(){return pair?.enabled!==false},
     async launchWorker(p) {
       launches.push(p);
@@ -74,6 +75,97 @@ function fixture(t,pair) {
   return {root,config,rows,sends,launches,issues,api,deck,tick,published,reopen,warnings,
     advance(ms){offset+=ms},settings:settingsForTest,get ledger(){return ledger}};
 }
+
+test("model pages share only the current poll's role-specific discovery, never launch checks",async t=>{
+  const x=fixture(t),calls=[];
+  x.deck.capabilities=async orc=>{calls.push(orc);return x.settings.catalog};
+  for(const provider of ["grok","cursor","grok","claude"])
+    x.issues.push(envelope(cmd({action:"models",provider}),x.issues.length+1));
+  await x.tick();
+  assert.deepEqual(calls,[false,true]);
+  assert.equal(x.published.filter(p=>p.status==="completed").length,4);
+  await x.tick(cmd({action:"models",provider:"grok"}));
+  assert.deepEqual(calls,[false,true,false,true]);
+  await x.tick(start({action:"start-orc",model:"sample-grok",provider:"grok",effort:undefined}));
+  assert.deepEqual(calls,[false,true,false,true,true]);
+});
+
+test("legacy broker discovery keeps Haiku workers but withholds unsupported Orc approvals",async t=>{
+  const x=fixture(t);
+  x.settings.catalog.find(p=>p.provider==="claude").models.push("haiku");
+  x.deck.capabilities=async orc=>orc?[]:x.settings.catalog;
+  await x.tick(cmd({action:"models"}));
+  const summary=JSON.parse(x.published.at(-1).text).providers.find(p=>p.provider==="claude");
+  assert.equal(summary.models,2);assert.deepEqual(summary.orcUnavailable,["haiku"]);
+  await x.tick(cmd({action:"models",provider:"claude"}));
+  const page=JSON.parse(x.published.at(-1).text);
+  assert.deepEqual(page.orcUnavailable,["haiku"]);
+  const item=page.models.find(m=>m.model==="haiku");
+  assert.equal(item.worker,true);assert.equal(item.orc,false);
+  await x.tick(start({action:"start-orc",provider:"claude",model:"haiku",effort:"low"}));
+  assert.equal(x.published.at(-1).status,"rejected");
+  assert.match(x.published.at(-1).text,/ORCHESTRATOR_SELECTION_UNSUPPORTED/);
+  assert.equal(x.launches.length,0);
+});
+
+test("a stale Cursor export cannot authorize either role on Grok Build",async t=>{
+  const x=fixture(t);
+  const cursor=x.settings.catalog.find(p=>p.provider==="cursor");
+  cursor.models=["grok-4.7-low"];
+  const grok=x.settings.catalog.find(p=>p.provider==="grok");
+  grok.models=["grok-4.7"];grok.efforts=["low"];grok.modelEfforts={"grok-4.7":["low"]};
+  x.deck.capabilities=async()=>[{...cursor,source:"fallback-catalog",fallbackReason:"private details"},
+    {...grok,models:["grok-4.7","other"],modelEfforts:{"grok-4.7":["low","high"]}}];
+  await x.tick(cmd({action:"models"}));
+  const response=JSON.parse(x.published.at(-1).text);
+  const old=response.providers.find(p=>p.provider==="cursor");
+  assert.equal(old.models,0);assert.equal(old.worker,false);assert.equal(old.orc,false);
+  assert.equal(response.providers.find(p=>p.provider==="grok").models,1);
+  for (const action of ["start-orc","start-worker"]) {
+    const request=start({action,provider:"cursor",model:"grok-4.7-low"});
+    delete request.effort;
+    await x.tick(request);
+    assert.equal(x.published.at(-1).status,"rejected");
+    assert.match(x.published.at(-1).text,/CURSOR_LISTING_UNAVAILABLE/);
+  }
+  assert.equal(x.sends.length,0);assert.equal(x.launches.length,0);
+  assert.doesNotMatch(JSON.stringify(x.published),/private details/);
+  await x.tick(start({target:"fresh-grok",provider:"grok",model:"grok-4.7",effort:"low"}));
+  assert.equal(x.launches.length,1);
+  const {provider,model,effort,sandbox,approvalMode}=x.launches[0];
+  assert.deepEqual({provider,model,effort,sandbox,approvalMode},
+    {provider:"grok",model:"grok-4.7",effort:"low",sandbox:"read-only",approvalMode:"prompt"});
+  assert.equal(x.sends.length,1);
+});
+
+test("Grok approval is rechecked against the Orc listing before launch and never replayed",async t=>{
+  const {x,command,decide}=await paired(t,"grok");
+  const decision=decide();
+  x.deck.capabilities=async orc=>orc?[]:x.settings.catalog;
+  await x.tick(decision);
+  const final=x.ledger.get(command.id).events.at(-1).packet;
+  assert.equal(final.status,"rejected");assert.match(final.text,/GROK_LISTING_UNAVAILABLE/);
+  x.deck.capabilities=async()=>x.settings.catalog;
+  x.reopen();await x.tick(decision);
+  assert.equal(x.launches.length,0);assert.equal(x.sends.length,0);
+});
+
+test("model and effort drift fail closed, including failed and duplicate probes",async t=>{
+  for (const mode of ["effort","model","duplicate","unavailable"]) {
+    const x=fixture(t);
+    const p=x.settings.catalog.find(p=>p.provider==="grok");
+    p.efforts=["low"];p.modelEfforts={"sample-grok":["low"]};
+    x.deck.capabilities=async()=>{
+      if (mode==="unavailable") throw Error("private provider error");
+      if (mode==="duplicate") return [p,p];
+      return mode==="model"?[{...p,models:["other"]}]:[{...p,modelEfforts:{"sample-grok":[]}}];
+    };
+    await x.tick(start({provider:"grok",model:"sample-grok",effort:"low"}));
+    assert.equal(x.published.at(-1).status,"rejected");
+    assert.equal(x.launches.length,0);assert.equal(x.sends.length,0);
+    assert.doesNotMatch(JSON.stringify(x.published),/private provider error/);
+  }
+});
 
 test("all five providers and exact effort rules, without Fable or fallback",()=>{
   assert.equal(describe(settings,cmd()).providers.length,5);

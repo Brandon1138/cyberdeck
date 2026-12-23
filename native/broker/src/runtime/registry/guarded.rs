@@ -48,9 +48,9 @@ impl RuntimeSession {
         if self.claude_follow_up() {
             return Ok(self.delivery_hold().is_none() && self.inputs.rendered.is_empty());
         }
-        // Grok buffers framed instructions. AGY drops terminal input before
-        // the composer opens, even though its process is already active.
-        Ok(self.provider() != "antigravity"
+        // A live Codex remote client or AGY process can precede its composer.
+        // Grok buffers framed instructions independently.
+        Ok(!matches!(self.provider(), "antigravity" | "codex")
             || (self.composer.input_ready == Some(true)
                 && !self.composer.occupied
                 && self.activity != ProviderTerminalActivity::Working
@@ -79,9 +79,23 @@ impl LiveRegistry {
     ) -> Result<()> {
         self.effects.assert_may_consume(id)?;
         let session = self.session(id)?;
-        let deadline = Instant::now() + LIMIT;
+        // A cold AGY worker can still be connecting after ten seconds. Give
+        // the first turn the Codex startup budget within the relay's 45s RPC.
+        // Keep the generation, control and stable-composer checks on every poll.
+        let (epoch, limit) = {
+            let r = session.lock();
+            let cold = r.provider() == "antigravity" && r.completed_turns == 0;
+            (
+                r.epoch,
+                if cold || r.provider() == "codex" {
+                    Duration::from_secs(30)
+                } else {
+                    LIMIT
+                },
+            )
+        };
+        let deadline = Instant::now() + limit;
         let mut stable = None;
-        let epoch = session.lock().epoch;
         loop {
             let ready = {
                 let mut r = session.lock();
@@ -92,7 +106,7 @@ impl LiveRegistry {
                     ));
                 }
                 if r.unattended_ready(generation)? && r.human_submissions == 0 {
-                    r.provider() != "antigravity"
+                    !matches!(r.provider(), "antigravity" | "codex")
                         || stable.get_or_insert_with(Instant::now).elapsed() >= STABLE
                 } else {
                     stable = None;

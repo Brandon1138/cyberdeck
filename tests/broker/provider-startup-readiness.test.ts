@@ -126,6 +126,22 @@ describe("automated provider startup delivery", () => {
   const agyPrompt = "\x1b[2J\x1b[H> Auto mode: edits & runs commands automatically (shift+tab to cycle)\r\n" +
     "─────────────────────────────────\r\n? for shortcuts auto · Gemini Neon · high";
 
+  it("holds a guarded Luna brief until the empty Codex composer survives startup", async () => {
+    const { registry, record, handles: [handle] } = await harness("codex");
+    const send = registry.submit(record.id, undefined, "one request", record.generation!);
+    handle!.emit(CLEAR + "Connecting to app-server…");
+    await new Promise(resolve => setTimeout(resolve, 150));
+    handle!.emit(READY.codex);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    handle!.emit(CLEAR + "› operator draft\r\n? for shortcuts");
+    await new Promise(resolve => setTimeout(resolve, 550));
+    expect(handle!.writes).toHaveLength(0);
+    handle!.emit(CLEAR + "› Ask Codex to do anything\r\nGPT-6-Luna low · /pilot\r\n← for agents · ? for shortcuts");
+    await send;
+    expect(handle!.writes).toHaveLength(1);
+    expect(handle!.writes[0]!.toString()).toContain("one request");
+  });
+
   it("holds a guarded 501 send through a transient Antigravity input field and writes once", async () => {
     const { registry, record, handles: [handle] } = await harness("antigravity");
     const send = registry.submit(record.id, undefined, "one request", record.generation!);
@@ -137,6 +153,25 @@ describe("automated provider startup delivery", () => {
     handle!.emit(agyPrompt);
     await send;
     expect(handle!.writes.map(b => b.toString())).toEqual(["one request\n"]);
+  });
+
+  it("admits a late Helium composer on the original guarded call after ten seconds", async () => {
+    const { registry, record, handles: [handle] } = await harness("antigravity");
+    const start = performance.now.bind(performance);
+    let elapsed = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => start() + elapsed);
+    try {
+      handle!.emit(CLEAR + "Loading…");
+      const send = registry.submit(record.id, undefined, "one request", record.generation!);
+      const submitted = send.then(() => "sent", (error: unknown) => error);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      elapsed = 18_000;
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(handle!.writes).toHaveLength(0);
+      handle!.emit(agyPrompt.replace("Gemini Neon · high", "Gemini Helium · low"));
+      expect(await submitted).toBe("sent");
+      expect(handle!.writes.map(b => b.toString())).toEqual(["one request\n"]);
+    } finally { now.mockRestore(); }
   });
 
   it("never sends guarded message bytes to a controlled or mismatched generation", async () => {

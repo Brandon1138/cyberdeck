@@ -181,10 +181,7 @@ fn private_checkout(path: &Path) -> bool {
             Ok(m)
                 if m.is_dir()
                     && m.uid() == nix::unistd::getuid().as_raw()
-                    && m.mode() & 0o022 == 0 =>
-            {
-                ()
-            }
+                    && m.mode() & 0o022 == 0 => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             _ => return false,
         }

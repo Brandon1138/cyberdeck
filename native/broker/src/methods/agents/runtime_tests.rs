@@ -314,11 +314,45 @@ async fn shadow_and_catalog() {
         "INVALID_REQUEST"
     );
     let peers = rpc_call(reg, "orchestrator.capabilities", json!({})).await;
-    assert_eq!(array(&peers).len(), 4);
-    assert_eq!(peers[3]["provider"], "grok");
+    assert_eq!(array(&peers).len(), 5);
+    assert_eq!(peers[4]["provider"], "grok");
     assert_eq!(peers[0]["provider"], "codex");
-    assert_eq!(peers[1]["provider"], "cursor");
-    assert_eq!(peers[2]["provider"], "antigravity");
+    assert_eq!(peers[1]["provider"], "claude");
+    assert_eq!(peers[1]["source"], "fallback-catalog");
+    assert_eq!(peers[1]["approvalModes"], json!(["auto"]));
+    assert!(array(&peers[1]["models"]).contains(&json!("haiku")));
+    assert_eq!(peers[2]["provider"], "cursor");
+    assert_eq!(peers[3]["provider"], "antigravity");
+    shutdown(s).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn operator_haiku_low_receipt_matches_501_fleet_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let s = startup(root).await;
+    let reg = &s.methods;
+    let actor = primary(reg, root).await;
+    let request = json!({
+        "provider":"claude","model":"haiku","effort":"low","cwd":root,
+        "projectRoot":null,"scope":"fleet","approvalMode":"auto"
+    });
+    let receipt = rpc_call(reg, "orchestrator.create", request).await;
+    let row = &receipt["session"];
+    let binding = &receipt["binding"];
+    assert_eq!(receipt["created"], true);
+    assert_ne!(row["id"], actor);
+    assert_eq!(row["generation"], 1);
+    assert_eq!(row["approvalMode"], "auto");
+    assert_eq!(row["sandbox"], "workspace-write");
+    assert_eq!(row["model"], "haiku");
+    assert_eq!(row["effort"], "low");
+    assert_eq!(binding["kind"], "peer");
+    assert_eq!(binding["sessionId"], row["id"]);
+    assert_eq!(binding["grant"]["subjectSessionId"], row["id"]);
+    assert_eq!(binding["scope"]["kind"], "fleet");
+    assert!(binding.get("createdBy").is_none());
+    settled(reg, text(&row["id"])).await;
     shutdown(s).await;
 }
 

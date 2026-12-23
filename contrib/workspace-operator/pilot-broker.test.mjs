@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { duplexPair } from "node:stream";
+import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { register } from "tsx/esm/api";
@@ -17,6 +18,7 @@ import { pilotDirect, readConfig } from "./pilot.mjs";
 import { openLedger } from "./pilot-ledger.mjs";
 import { signDecision, launchProtocol, keyId } from "./pilot-dot.mjs";
 import { review } from "./pilot-orc.mjs";
+import { brokerDeck } from "./pilot-broker.mjs";
 
 const unregister=register();
 const {BrokerServer}=await import("../../src/broker/server.ts");
@@ -41,7 +43,7 @@ async function fixture(t) {
     ghPath:join(root,"no-gh"),cyberdeckPath:join(root,"no-cli"),
     direct:{armedAt:now-1000,brokerSocket:socketPath,identity:"a".repeat(32),workspaces:{scratch:root},
       dot:{armedAt:now-1000,publicKey:key.publicKey.export({format:"der",type:"spki"}).toString("base64url")}}};
-  const catalog=[{provider:"claude",models:["sonnet"],efforts:["high","low"],approvalModes:["auto"],
+  const catalog=[{provider:"claude",models:["sonnet","haiku"],efforts:["high","low"],approvalModes:["auto"],
     source:"fallback-catalog"}];
   const save=(file,data)=>writeFileSync(join(root,file),JSON.stringify(data),{mode:0o600});
   save("config.json",local);save("providers.json",catalog);
@@ -80,7 +82,7 @@ async function fixture(t) {
       const write=peer.write.bind(peer);
       peer.write=chunk=>{
         const reply=JSON.parse(chunk);
-        if (controls.drop===frame.method) {client.emit("end");return true}
+        if (controls.drop===frame.method || controls.dropOnce?.(frame)) {client.emit("end");return true}
         controls.onReply?.(frame,reply);
         const encoded=JSON.stringify(reply)+"\n";
         write(encoded.slice(0,5));return write(encoded.slice(5));
@@ -127,14 +129,23 @@ async function fixture(t) {
     await relay.tick();
     return c ? packet(c.id) : undefined;
   }
-  async function stage(action="start-worker") {
-    const request=launch(action,{approval:"paired",conversationId:randomUUID()});
+  async function stage(action="start-worker",selection={}) {
+    const request=launch(action,{...selection,approval:"paired",conversationId:randomUUID()});
     const first=await tick(request);
     assert.equal(first.status,"approval");
     assert.deepEqual(launches,[]);
     const approval=JSON.parse(first.text);
     const input={command:request,approval,quote:"Yes!",conversationId:request.conversationId,channel:"text"};
     return {request,approval,input,decide:(overrides={})=>signDecision(key.privateKey,{...input,...overrides},now)};
+  }
+  // Simulate process loss after a signed decision commits the launch but
+  // before the relay gets its opportunity to deliver the approved brief.
+  async function approveOnly(decision) {
+    const decisionIssue=envelope(decision);
+    issues.push(decisionIssue);
+    await review({api,ledger,settings,config,deck,clock,id:decision.requestId,decision,decisionIssue,
+      enabled:deck.peerEnabled,create:deck.createOrc});
+    issues.pop();
   }
   function answer(id,text) {
     const path=join(launches[0].cwd,"501-reply-"+id+".txt");
@@ -145,10 +156,115 @@ async function fixture(t) {
     try {return JSON.parse(reader.prepare("SELECT approval FROM pilot_sessions WHERE request=?").get(id).approval)}
     finally {reader.close()}
   }
-  return {stage,primary,bindings,deck,config,settings,api,registry,clock,advance:ms=>{now+=ms},frames,launches,prompts,issues,
+  return {stage,approveOnly,primary,bindings,deck,config,settings,api,registry,clock,advance:ms=>{now+=ms},frames,launches,prompts,issues,
     published,warnings,tick,reopen,answer,packet,controls,consent,envelope,key,local,save,root,
     receipt:id=>ledger.receiptByRequest(id),get ledger(){return ledger},get relay(){return relay}};
 }
+
+test("a slow Fleet status read can finish after ten seconds without a second request",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  let probes=0;
+  const deck=brokerDeck("/fixture/broker.sock",{
+    stat:()=>({uid:process.getuid(),mode:0o600,isSocket:()=>true}),
+    connect:()=>{
+      const client=new EventEmitter();
+      client.destroy=()=>client.removeAllListeners();
+      client.write=raw=>{
+        probes++;
+        const {id,method,params}=JSON.parse(raw);
+        assert.equal(method,"orchestrator.peerCreate");
+        assert.deepEqual(params,{cwd:"/fixture/work",scope:"fleet"});
+        const result={key:"fleet",configured:true,enabled:true,sessionId:randomUUID()};
+        setTimeout(()=>client.emit("data",Buffer.from(JSON.stringify({type:"response",id,ok:true,result})+"\n")),16_000);
+      };
+      queueMicrotask(()=>client.emit("connect"));
+      return client;
+    },
+  });
+  const pending=deck.peerEnabled("/fixture/work");
+  await Promise.resolve();
+  t.mock.timers.tick(10_001);
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(probes,1);
+  t.mock.timers.tick(6_000);
+  assert.equal(await pending,true);
+});
+
+test("a paired approval reaches guarded submit before a slow queue publish can exhaust its lifetime",async t=>{
+  const x=await fixture(t),{request,decide}=await x.stage("start-orc"),decision=decide();
+  x.advance(108_000);
+  const publish=x.api.publish;
+  x.api.publish=async (issue,packet,close)=>{
+    if (packet.id===request.id && packet.status==="ready") x.advance(15_000);
+    return publish(issue,packet,close);
+  };
+  await x.tick(decision);
+  assert.ok(x.clock()>decision.expiresAt);
+  assert.equal(x.packet(request.id).status,"forwarded");
+  assert.equal(x.prompts.length,1);
+  await x.reopen();await x.tick();
+  assert.equal(x.prompts.length,1);
+});
+
+for (const boundary of [1,2,3]) {
+  test("a lost Fleet status reply at boundary "+boundary+" is read again without replaying the launch or brief",async t=>{
+    const x=await fixture(t),{request,decide}=await x.stage("start-orc");
+    let queries=0;
+    x.controls.dropOnce=frame=>frame.method==="orchestrator.peerCreate" && ++queries===boundary;
+    const decision=decide();
+    x.advance(65_000);
+    await x.tick(decision);
+    assert.equal(x.packet(request.id).status,"forwarded");
+    await x.reopen();await x.tick(decision);
+    assert.equal(queries,4);
+    assert.equal(x.launches.length,1);
+    assert.equal(x.prompts.length,1);
+    assert.ok(x.frames.filter(f=>f.method==="orchestrator.peerCreate").every(f=>!("enabled" in f.params)));
+  });
+}
+
+for (const failure of ["unavailable","expired","revoked","malformed","withdrawn"]) {
+  test("Fleet status at first submit fails closed on "+failure,async t=>{
+    const x=await fixture(t),{request,decide}=await x.stage("start-orc");
+    let queries=0;
+    x.controls.dropOnce=f=>{
+      if (f.method!=="orchestrator.peerCreate" || ++queries<3) return false;
+      if (failure==="expired") x.advance(120_000);
+      if (failure==="revoked") x.primary.grant.capabilities=[];
+      if (failure==="withdrawn") x.controls.withdraw=1;
+      return failure==="unavailable" || (failure!=="malformed" && queries===3);
+    };
+    x.controls.onReply=(frame,reply)=>{
+      if(failure==="malformed" && frame.method==="orchestrator.peerCreate" && queries===3) reply.result={enabled:true};
+    };
+    await x.tick(decide());await x.reopen();await x.tick();
+    // A withdrawn issue and a failed issue read both leave the verification unknown.
+    assert.equal(x.packet(request.id).status,failure==="withdrawn"?"unknown":"rejected");
+    assert.equal(queries,failure==="malformed"?3:4);
+    assert.equal(x.launches.length,1);
+    assert.ok(!x.frames.some(f=>f.method==="session.submit"));
+    assert.equal(x.prompts.length,0);
+    if (failure==="unavailable") assert.match(x.packet(request.id).text,/peerCreate.*response/);
+    if (failure==="malformed") assert.match(x.packet(request.id).text,/peerCreate.*protocol/);
+    if (failure==="withdrawn") assert.match(x.packet(request.id).text,/request.*revalidated/i);
+  });
+}
+
+test("Haiku Low signed peer keeps native Auto and one verified binding through reply",async t=>{
+  const x=await fixture(t);
+  const {request,decide}=await x.stage("start-orc",{model:"haiku",effort:"low"});
+  await x.tick(decide());
+  const confirmation=x.published.find(p=>p.id===request.id && p.status==="ready");
+  assert.equal(confirmation.status,"ready");
+  const {sessionId,generation,model,effort,approvalMode,sandbox}=JSON.parse(confirmation.text);
+  assert.equal(x.bindings.get("fleet:peer:"+sessionId).sessionId,sessionId);
+  assert.deepEqual({generation,model,effort,approvalMode,sandbox},
+    {generation:1,model:"haiku",effort:"low",approvalMode:"auto",sandbox:"workspace-write"});
+  await x.tick();
+  x.answer(request.id,"READY");await x.tick();
+  assert.equal(x.packet(request.id).text,"READY");
+  assert.equal(x.launches.length,1);assert.equal(x.prompts.length,1);
+});
 
 for (const action of ["start-worker","start-orc"]) for (const channel of ["text","voice-transcript"]) {
   test(action+" paired "+channel+" launches once, monitors, steers and collects through the broker",async t=>{
@@ -164,7 +280,7 @@ for (const action of ["start-worker","start-orc"]) for (const channel of ["text"
     await x.reopen();
     const accepted=await x.tick(decision);
     assert.equal(accepted.status,"completed",JSON.stringify([x.published,x.warnings]));
-    const confirmed=x.packet(request.id);
+    const confirmed=x.published.find(p=>p.id===request.id && p.status==="ready");
     assert.equal(confirmed.status,"ready",JSON.stringify([x.published,x.warnings]));
     const {handle,method}=JSON.parse(confirmed.text);
     assert.deepEqual(JSON.parse(accepted.text).handle,handle);
@@ -175,10 +291,12 @@ for (const action of ["start-worker","start-orc"]) for (const channel of ["text"
     assert.equal(proof.keyId,keyId(x.key.publicKey));assert.deepEqual(proof.summary,approval);
     assert.equal(proof.decisionId,decision.id);assert.equal(proof.expiresAt,x.clock()+120_000);
     assert.equal(x.receipt(request.id).brokerId,handle.sessionId);
-    assert.equal(x.receipt(request.id).lastProvenStep,"launched");
+    assert.equal(x.receipt(request.id).lastProvenStep,"queued");
     assert.equal(x.launches.length,1);
     assert.deepEqual(x.launches[0].args,["--permission-mode","auto"]);
-    assert.equal(x.prompts.length,0);
+    assert.equal(x.prompts.length,1);
+    assert.deepEqual(x.published.filter(p=>p.id===request.id).map(p=>p.status),
+      ["approval","ready","sending","forwarded"]);
     const args=x.frames.find(f=>f.method===method).params;
     assert.deepEqual(args,{provider:"claude",cwd:join(x.root,request.id),model:"sonnet",effort:"high",
       ...(orc?{projectRoot:null,scope:"fleet",approvalMode:"auto"}:
@@ -238,7 +356,7 @@ test("owner dispatch remains worker consent, never a peer approval, even with no
   assert.equal(x.launches.length,1);
   assert.equal((await x.tick(decide())).status,"completed");
   assert.equal(x.launches.length,2);
-  assert.equal(x.packet(orc.id).status,"ready");
+  assert.equal(x.packet(orc.id).status,"forwarded");
 });
 
 test("the paired CLI requires an exact current-chat answer and a valid signature",async t=>{
@@ -305,7 +423,8 @@ for (const action of ["start-worker","start-orc"]) {
 }
 
 for (const failure of ["expired","expired-original","key-revoked","catalog-changed","issue-changed",
-  "withdrawn","decision-withdrawn","grant-revoked","key-revoked-at-create","expired-at-create"]) {
+  "withdrawn","decision-withdrawn","grant-revoked","key-revoked-at-create","expired-at-create",
+  "withdrawn-at-create","decision-withdrawn-at-create"]) {
   test("paired Orc refuses "+failure+" before broker creation",async t=>{
     const x=await fixture(t),{decide}=await x.stage("start-orc"),d=decide();
     if (failure==="expired") x.advance(120_000);
@@ -323,6 +442,8 @@ for (const failure of ["expired","expired-original","key-revoked","catalog-chang
       if (failure==="grant-revoked" && queries===1) x.primary.grant.capabilities=[];
       if (failure==="key-revoked-at-create" && queries===2) revoke();
       if (failure==="expired-at-create" && queries===2) x.advance(120_000);
+      if (failure==="withdrawn-at-create" && queries===2) x.controls.withdraw=1;
+      if (failure==="decision-withdrawn-at-create" && queries===2) x.controls.withdraw=2;
     };
     await x.tick(d);await x.reopen();await x.tick();
     assert.ok(!x.frames.some(f=>f.method==="orchestrator.create"));
@@ -403,13 +524,27 @@ test("a relay crash immediately after consuming paired consent recovers as unkno
 
 test("two simultaneous collects cannot both submit the first approved brief",async t=>{
   const x=await fixture(t),{request,decide}=await x.stage();
-  await x.tick(decide());
+  await x.approveOnly(decide());
+  assert.equal(x.packet(request.id).status,"ready");
   await Promise.all([x.relay.tick(),x.relay.tick()]);
   assert.equal(x.prompts.length,1);
   assert.equal(x.packet(request.id).status,"forwarded");
   await x.reopen();await x.tick();
   assert.equal(x.prompts.length,1);
 });
+
+for (const code of ["ORCHESTRATOR_SELECTION_UNSUPPORTED","MODEL_NOT_ADVERTISED","EFFORT_NOT_SUPPORTED",
+  "CLAUDE_WORKSPACE_TRUST_REQUIRED","CLAUDE_EXTERNAL_IMPORT_DECISION_REQUIRED","INTERNAL_ERROR"]) {
+  test("broker receipt reports "+code+" at the correct certainty level",async t=>{
+    const x=await fixture(t);
+    x.controls.failStart=Object.assign(new Error("private diagnostics"),{code});
+    const packet=await x.tick(launch());
+    assert.equal(packet.status,code==="INTERNAL_ERROR"?"unknown":"rejected");
+    if(code!=="INTERNAL_ERROR") assert.ok(packet.text.includes(code));
+    assert.doesNotMatch(packet.text,/private diagnostics/);
+    assert.equal(x.launches.length,0);assert.equal(x.prompts.length,0);
+  });
+}
 
 test("a correlated broker refusal exposes only the safe code and never falls back to CLI",async t=>{
   const x=await fixture(t);
@@ -424,7 +559,7 @@ test("a correlated broker refusal exposes only the safe code and never falls bac
 for (const change of ["expired","revoked-key","replaced-key","grant-off"]) {
   test("a verified Orc awaiting the first brief is fenced across restart on "+change,async t=>{
     const x=await fixture(t),{request,decide}=await x.stage("start-orc");
-    await x.tick(decide());
+    await x.approveOnly(decide());
     assert.equal(x.packet(request.id).status,"ready");
     if (change==="expired") x.advance(120_000);
     if (change==="revoked-key") delete x.local.direct.dot;

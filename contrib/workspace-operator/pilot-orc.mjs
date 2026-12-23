@@ -43,7 +43,9 @@ export async function review({id,api,ledger,settings,config,deck,ask,enabled,cre
   async function requirePeerGrant() {
     let active;
     try { active=await enabled(p.cwd); }
-    catch { throw Object.assign(new Error("Fleet status unavailable"),{code:"PEER_STATUS_UNAVAILABLE"}); }
+    catch (error) {
+      throw Object.assign(new Error("Fleet status unavailable"),{code:"PEER_STATUS_UNAVAILABLE",stage:error?.stage});
+    }
     if (!active) throw Object.assign(new Error("Fleet peer creation disabled"),{code:"PEER_DISABLED"});
   }
   async function revalidate(requireGrant) {
@@ -76,11 +78,13 @@ export async function review({id,api,ledger,settings,config,deck,ask,enabled,cre
     ...proof,grantedAt:new Date(clock()).toISOString(),request});
   const direct=createDirect({api,ledger,deck,settings,config,clock,current});
   try {
-    await direct.start(p,cmd,issue,()=>orc?create(request):deck.launchWorker(p),async()=>{
-      if (decision) await api.check(decisionIssue);
-      if (orc) await requirePeerGrant();
-      check(current() && ledger.session(cmd.target)?.phase==="starting");
-      if (decision) verifyDot();
+    await direct.start(p,cmd,issue,()=>orc?create(request):deck.launchWorker(p),{
+      checkGrant:orc?requirePeerGrant:undefined,
+      decisionIssue:decision?decisionIssue:undefined,
+      verify() {
+        check(current() && ledger.session(cmd.target)?.phase==="starting");
+        if (decision) verifyDot();
+      },
     });
   } catch {
     if (!ledger.get(id).events.at(-1)?.close)
