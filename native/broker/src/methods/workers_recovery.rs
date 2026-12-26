@@ -124,7 +124,8 @@ impl Context<'_> {
             || row["kind"] != "worker"
             || row["generation"] != 1
             || row["executionState"] != "cancelled"
-            || row["attentionState"] != "done"
+            // Broker shutdown preserves "done". A direct stop of an idle worker records "stopped".
+            || !matches!(text(&row["attentionState"]), "done" | "stopped")
             || (row["exitCode"] != 0 && row["exitCode"] != 143)
             || !row["childIds"].as_array().is_some_and(Vec::is_empty)
             || !["worker.start", "thread.read", "thread.enqueue"]
