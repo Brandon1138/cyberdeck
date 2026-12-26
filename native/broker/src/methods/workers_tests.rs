@@ -224,12 +224,14 @@ fn stopped_worker_recovery_rejects_lost_or_ambiguous_evidence() {
 
 #[test]
 fn stopped_worker_recovery_requires_exact_retained_completion() {
-    for exit_code in [0, 143] {
-        assert_stopped_worker_recovery(exit_code);
+    for attention in ["done", "stopped"] {
+        for exit_code in [0, 143] {
+            assert_stopped_worker_recovery(exit_code, attention);
+        }
     }
 }
 
-fn assert_stopped_worker_recovery(exit_code: i32) {
+fn assert_stopped_worker_recovery(exit_code: i32, attention: &str) {
     let root = tempfile::tempdir().unwrap();
     let clock = Arc::new(Clock::default());
     let mut service = Service::startup(root.path());
@@ -248,7 +250,7 @@ fn assert_stopped_worker_recovery(exit_code: i32) {
     service.local.lock().credentials.clear();
     clock.seconds.store(31, Ordering::Relaxed);
     r["executionState"] = "cancelled".into();
-    r["attentionState"] = "done".into();
+    r["attentionState"] = attention.into();
     let journal = root
         .path()
         .join("orchestration/worker-coordination-v1.jsonl");
@@ -284,6 +286,8 @@ fn assert_stopped_worker_recovery(exit_code: i32) {
     for (field, value) in [
         ("executionState", json!("exited")),
         ("attentionState", json!("interrupted")),
+        ("attentionState", json!("stopping")),
+        ("attentionState", json!("needs-input")),
         ("generation", json!(2)),
         ("exitCode", json!(-1)),
         ("exitCode", json!(null)),
