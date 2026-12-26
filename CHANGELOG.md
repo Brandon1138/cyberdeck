@@ -8,6 +8,11 @@ and persisted schemas remain under active alpha development.
 
 ### Added
 
+- `cyberdeck strigoi maintain --stop-other-sessions` lets a confirmed rebuild and restart
+  proceed while other sessions are live. Strigoi is detached and reattached. Every other
+  worker and Orc ends with the old broker. The default still refuses, and the choice is bound
+  to the request ID.
+
 - Explicit orchestrator attention waits: `cyberdeck_attention_arm` and
   `cyberdeck_attention_cancel` persist an objective, worker completion targets,
   a broker epoch, and cancellation. Optional attention receipts on

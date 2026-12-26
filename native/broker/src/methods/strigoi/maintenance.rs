@@ -31,6 +31,9 @@ struct Request {
     action: Operation,
     request_id: String,
     approval: Option<Approval>,
+    /// The operator accepts that every other session ends with this broker.
+    #[serde(default)]
+    stop_other_sessions: bool,
 }
 impl Request {
     fn parse(raw: &RawValue) -> Result<(Self, Uuid)> {
@@ -39,6 +42,7 @@ impl Request {
         let id = Uuid::parse_str(&req.request_id).map_err(|_| invalid())?;
         if id.is_nil()
             || id.to_string() != req.request_id
+            || (req.stop_other_sessions && req.action != Operation::Prepare)
             || req.approval.as_ref().is_some_and(|a| {
                 req.action != Operation::Prepare
                     || a.kind != "operator-request"
@@ -82,7 +86,8 @@ pub(super) fn register(
                             .map_err(|_| code("STRIGOI_HANDOFF_UNVERIFIED"))?
                             .ok_or_else(|| code("STRIGOI_HANDOFF_UNVERIFIED"))?;
                         operator(owner.resident_root(), peer, pending.request)?;
-                        let proof = guard.maintain(&owner, Operation::Shutdown, pending.request)?;
+                        let proof =
+                            guard.maintain(&owner, Operation::Shutdown, pending.request, false)?;
                         if proof["phase"] != "detached" || proof["ready"] != true {
                             return Err(code("STRIGOI_HANDOFF_UNVERIFIED"));
                         }
@@ -104,7 +109,7 @@ pub(super) fn register(
                 writers::spawn(move || {
                     let (req, id) = Request::parse(&raw)?;
                     operator(core.resident_root(), conn.operator_peer, id)?;
-                    control.maintain(&core, req.action, id)
+                    control.maintain(&core, req.action, id, req.stop_other_sessions)
                 })
                 .await
                 .map_err(internal)?
@@ -123,6 +128,10 @@ struct Pending {
     identity: resident::Identity,
     provider: u32,
     supervisor: u32,
+    /// Bound at prepare. Shutdown rereads it rather than trusting a later caller.
+    /// Omitted when false, so a rollback build can still read an ordinary handoff.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stop_other_sessions: bool,
 }
 fn pending(core: &SessionCore) -> std::result::Result<Option<Pending>, &'static str> {
     match resident::private_file(&core.handoff_path(), 4096) {
@@ -146,6 +155,7 @@ impl Control {
         core: &SessionCore,
         action: Operation,
         request: Uuid,
+        stop_other_sessions: bool,
     ) -> MethodResult {
         let mut out = json!({"phase":"held","requestId":request,"ready":false,
             "sessionId":null,"incarnation":null,"generation":null,
@@ -193,18 +203,31 @@ impl Control {
                 {
                     return Err(STALE);
                 }
-                if !core.safe_blast_radius(id) {
-                    return Err(OTHER);
-                }
+                let prior = pending(core)?;
+                // Only a prepare can choose the scope. Every later step inherits
+                // what was recorded, and a replayed prepare must repeat it.
+                let stop_other_sessions = match &prior {
+                    Some(p) if action != Operation::Prepare => p.stop_other_sessions,
+                    _ => stop_other_sessions,
+                };
                 let intent = Pending {
                     request,
                     identity: manifest.identity.clone(),
                     provider: manifest.provider,
                     supervisor: manifest.supervisor,
+                    stop_other_sessions,
                 };
-                let prior = pending(core)?;
                 if prior.as_ref().is_some_and(|p| p != &intent) {
                     return Err(STALE);
+                }
+                // Detaching and stopping are the steps that can cost another
+                // session its broker. Reattaching or reading status cannot, and
+                // must still work after an abort leaves those sessions running.
+                if matches!(action, Operation::Prepare | Operation::Shutdown)
+                    && !stop_other_sessions
+                    && !core.safe_blast_radius(id)
+                {
+                    return Err(OTHER);
                 }
                 let pending = core.maintenance.lock().clone();
                 if pending.as_deref().is_some_and(|other| other != id) {

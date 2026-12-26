@@ -64,6 +64,15 @@ use the ordinary operator entry point. The operator CLI remains available direct
 same flags and no `--resident-session`. Both paths use the private local socket and request-scoped
 operator proof. This design assumes a trusted local user account.
 
+### Other live sessions
+
+By default any other live session holds the operation. When the operator's request accepts that
+the restart ends them, add `--stop-other-sessions`. Strigoi is still detached and reattached.
+Every other worker and Orc ends with the old broker and is not relaunched. The choice is recorded
+at preparation and bound to the request ID, so a retry must repeat it and cannot change it. An
+abort before shutdown reattaches Strigoi and leaves the other sessions running. Never add the flag
+on your own judgment. A request to rebuild and restart does not by itself accept losing work.
+
 ## Failure and recovery
 
 The coordinator builds the locked native broker offline in a private staging directory. A failed

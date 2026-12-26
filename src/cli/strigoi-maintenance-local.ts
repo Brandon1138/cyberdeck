@@ -110,14 +110,15 @@ export class LocalMaintenance extends BrokerArtifacts implements MaintenanceHost
     this.operator = join(installation.state, `maintenance-${requestId}.operator`);
   }
 
-  async run(action: MaintenanceRequest["action"]) {
+  async run(action: MaintenanceRequest["action"], stopOtherSessions = false) {
     privateDirectory(this.installation.state, false);
     const unlock = await acquire(dirname(this.journal));
     try {
       const unlockInstall = await acquire(dirname(this.directory));
       try {
         const removeProof = operatorProof(this.operator);
-        try { return await maintain({ action, requestId: this.requestId, ...(this.origin && { residentRequest: this.origin }) }, this); }
+        try { return await maintain({ action, requestId: this.requestId, ...(this.origin && { residentRequest: this.origin }),
+          ...(stopOtherSessions && { stopOtherSessions }) }, this); }
         finally { removeProof(); }
       } finally { unlockInstall(); }
     } finally { unlock(); }
@@ -236,6 +237,6 @@ export async function maintainStrigoi(request: MaintenanceRequest): Promise<Main
     const host = new LocalMaintenance({
       root: realpathSync(projectRoot()), state: appStateDirectory, socket: brokerSocketPath, home: homedir(),
     }, request.requestId, request.residentRequest);
-    return await host.run(request.action);
+    return await host.run(request.action, request.stopOtherSessions);
   } catch (error) { return held(request.requestId, error); }
 }
