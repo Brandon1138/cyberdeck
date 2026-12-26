@@ -237,7 +237,7 @@ function strictOrchestratorPaneIds(
   sessionIds: readonly string[],
 ): Set<string> {
   const output = panes
-    .map((pane) => `${pane.paneId}\t${pane.dead ? "1" : "0"}\t${pane.startCommand}`)
+    .map((pane) => `${pane.paneId} ${pane.dead ? "1" : "0"} ${pane.startCommand}`)
     .join("\n");
   return new Set(sessionIds.flatMap((sessionId) => {
     const paneId = findLiveOrchestratorPane(output, sessionId);

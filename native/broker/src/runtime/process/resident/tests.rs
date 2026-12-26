@@ -25,6 +25,44 @@ fn until(mut f: impl FnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_releases_supervisor_registration_before_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("broker.sock");
+    let identity = Identity {
+        session: Uuid::new_v4(),
+        incarnation: 1,
+        generation: 1,
+    };
+    let spec = ProviderLaunchSpec {
+        executable: "/bin/sh".into(),
+        args: vec!["-c".into(), "read line".into()],
+        cwd: root.into(),
+        ..Default::default()
+    };
+    let link = launch(root, &socket, identity, &spec, 65536).unwrap();
+    let _fixture = Cleanup(Manifest::load(root, &socket).unwrap());
+    let path = Manifest::path(root);
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(LOCK))
+        .unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    // Sample at delivery, before the next registry could discover a stale fence.
+    let (_, _subscription) = link.subscribe(Arc::new(move |event| {
+        if let RuntimeEvent::Exit(exit) = event {
+            let _ = send.send((exit.exit_code, path.try_exists(), lock.try_lock()));
+        }
+    }));
+    link.write(Bytes::from_static(b"done\n")).unwrap();
+    let (code, manifest, acquired) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(code, 0);
+    assert!(!manifest.unwrap(), "manifest still present at exit");
+    acquired.expect("supervisor lock still held at exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_pty_replay_and_exclusive_interrupted_claim() {
     exercise(false);
 }

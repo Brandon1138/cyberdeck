@@ -23,6 +23,7 @@ pub(super) struct Supervisor {
     manifest: Manifest,
     process: Arc<Process>,
     state: Mutex<Ownership>,
+    registration: Mutex<Option<fs::File>>,
 }
 /// Only one lease can exist. Even a failed welcome or interrupted replay
 /// releases it. The original operation stays claimable after a broken stream.
@@ -50,10 +51,16 @@ impl Supervisor {
     pub(super) fn kill_fixture(&self) {
         let _ = self.process.kill(Some(Signal::SIGKILL));
     }
-    pub(super) fn new(manifest: Manifest, process: Arc<Process>, initial: u32) -> Arc<Self> {
+    pub(super) fn new(
+        manifest: Manifest,
+        process: Arc<Process>,
+        initial: u32,
+        registration: Option<fs::File>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             manifest,
             process,
+            registration: Mutex::new(registration),
             state: Mutex::new(Ownership {
                 initial: Some(initial),
                 owner: None,
@@ -62,6 +69,17 @@ impl Supervisor {
                 used: Default::default(),
             }),
         })
+    }
+    // A replacement registry treats any manifest as a maintenance fence.
+    // Unlink under the launch lock before publishing exit. The final cleanup
+    // must never remove a successor's manifest after releasing that lock.
+    fn unregister(&self) -> io::Result<()> {
+        let mut lock = self.registration.lock();
+        if lock.is_some() {
+            fs::remove_file(Manifest::path(&self.manifest.domain.root))?;
+            lock.take();
+        }
+        Ok(())
     }
     fn authorize(self: &Arc<Self>, pid: u32, hello: Hello) -> io::Result<(Reply, Option<Lease>)> {
         let mut expected = self.manifest.clone();
@@ -217,6 +235,7 @@ pub(super) async fn serve(supervisor: Arc<Supervisor>, mut io: Socket) -> io::Re
                             Ok(false)
                         }
                         RuntimeEvent::Exit(exit)=>{
+                            supervisor.unregister()?;
                             writer.write_u8(EXIT).await?;
                             writer.write_i32(exit.exit_code).await?;
                             writer.write_i32(exit.signal.unwrap_or(-1)).await?;
@@ -282,14 +301,18 @@ pub async fn run() -> anyhow::Result<()> {
         provider: process.pid(),
     };
     let path = Manifest::path(&manifest.domain.root);
+    let supervisor = Supervisor::new(
+        manifest,
+        process.clone(),
+        nix::unistd::getppid().as_raw() as u32,
+        Some(lock),
+    );
     let launched = async {
-        crate::store::files::write_atomic_private_file(&path, serde_json::to_vec(&manifest)?)?;
+        crate::store::files::write_atomic_private_file(
+            &path,
+            serde_json::to_vec(&supervisor.manifest)?,
+        )?;
         send(&mut pipe, b"ready")?;
-        let supervisor = Supervisor::new(
-            manifest,
-            process.clone(),
-            nix::unistd::getppid().as_raw() as u32,
-        );
         let start = std::time::Instant::now();
         let mut exited = None;
         loop {
@@ -321,6 +344,5 @@ pub async fn run() -> anyhow::Result<()> {
     if launched.is_err() {
         let _ = process.kill(Some(Signal::SIGKILL));
     }
-    let _ = fs::remove_file(&path);
-    launched
+    launched.and(supervisor.unregister().map_err(Into::into))
 }

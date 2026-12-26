@@ -27,6 +27,9 @@ and persisted schemas remain under active alpha development.
 
 ### Fixed
 
+- Opening an orchestrator that is already shown beside Fleet focuses its pane when the shell has
+  no UTF-8 locale, instead of adding a second one.
+
 - A new Codex Strigoi or Orc no longer waits for someone to type before it accepts automated
   instructions. Codex spins its title while it loads tools, and the broker held a turn open for
   that. It now releases the turn once Codex confirms that the conversation is unused.
