@@ -173,11 +173,12 @@ describe("operator maintenance transaction", () => {
     expect(f.events).not.toContain("build");
   });
 
-  it.each(["held", "unsupported"])("archives a definite %s preparation refusal after proving original availability", async mode => {
+  it.each(["held", "unsupported", "unknown flag"])("archives a definite %s preparation refusal after proving original availability", async mode => {
     const f = fixture();
     f.faults.override = (action, value) => {
       if (action !== "prepare") return value;
       if (mode === "unsupported") throw new RpcError("METHOD_NOT_FOUND", "no maintenance");
+      if (mode === "unknown flag") throw new RpcError("INVALID_REQUEST", "private details");
       return { requestId, phase: "held", brokerPid: oldPid, ready: false, reason: "private details" };
     };
     const report = await f.request();

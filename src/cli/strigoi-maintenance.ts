@@ -411,7 +411,9 @@ export async function maintain(request: MaintenanceRequest, host: MaintenanceHos
     // Archive a definite refusal only after proving the old resident is still
     // available. Keep unknown outcomes pending, including a lost prepare reply.
     if (request.action !== "status" && record?.step === "preparing" && client &&
-      (error instanceof PreparationRefused || (error instanceof RpcError && error.code === "METHOD_NOT_FOUND"))) {
+      (error instanceof PreparationRefused || (error instanceof RpcError
+        // The broker validates the whole request before it reserves anything. An older one rejects the unknown flag here.
+        && ["METHOD_NOT_FOUND", "INVALID_REQUEST"].includes(error.code)))) {
       try {
         await confirmAvailability(client, record, record.previousBrokerPid);
         checkOriginal(host, record);

@@ -70,7 +70,9 @@ By default any other live session holds the operation. When the operator's reque
 the restart ends them, add `--stop-other-sessions`. Strigoi is still detached and reattached.
 Every other worker and Orc ends with the old broker and is not relaunched. The choice is recorded
 at preparation and bound to the request ID, so a retry must repeat it and cannot change it. An
-abort before shutdown reattaches Strigoi and leaves the other sessions running. Never add the flag
+abort before shutdown reattaches Strigoi and leaves the other sessions running. A running broker
+that predates the flag refuses it and stays in place; end the other sessions another way for that
+one upgrade, then use a new request ID without the flag. Never add the flag
 on your own judgment. A request to rebuild and restart does not by itself accept losing work.
 
 ## Failure and recovery
