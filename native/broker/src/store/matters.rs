@@ -255,7 +255,12 @@ impl MatterStore {
         let next = thread.matter.log().iter().chain(&events).cloned();
         Matter::replay(next).map_err(|e| E::from(corrupt(e.to_string())))?;
         let from = thread.matter.log().len();
-        self.write(id, |tx| append(tx, id, from, &events))?;
+        self.write(id, |tx| {
+            append(tx, id, from, &events)?;
+            // A split can be settled after it was retired. That is news again.
+            tx.execute("UPDATE matters SET live = 1 WHERE id = ?1", [id])?;
+            Ok(())
+        })?;
         Ok(Some(self.reload(id)?))
     }
 

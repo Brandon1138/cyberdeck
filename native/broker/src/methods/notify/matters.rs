@@ -73,6 +73,12 @@ impl Feed {
         Ok(self.instruction(instruction)?.as_ref().map(receipt))
     }
 
+    /// What the queue holds for a message ID, without sending anything.
+    pub(in crate::methods) fn matter_find(&self, message: &str) -> Result<Option<Receipt>> {
+        let rows = self.instruction_list(None)?;
+        Ok(rows.iter().find(|r| r["messageId"] == message).map(receipt))
+    }
+
     /// Withdraws a message that no longer applies, unless it was already typed.
     pub(in crate::methods) fn matter_cancel(&self, instruction: &str) -> Result<()> {
         self.serialized(|| match self.instruction(instruction)? {

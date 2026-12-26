@@ -37,6 +37,7 @@ const RULES = [
     "self.hand_over(id, &delivery, address)?; self.store.lock().plan(id, &delivery).map_err(store_error)?;"],
   ["a replacement is not told what it owes", PUMP, "=> {\n                    ", "same || !matches!(signal, Signal::Owed(_) | Signal::Reminder(_))", "true"],
   ["a question nobody needs answered stays queued", PUMP, "if ", "!current || stranded", "stranded"],
+  ["a crash revives a question nobody needs answered", PUMP, "None if ", "!current", "false"],
   ["a brief absence costs the seat", PUMP, "if ", "now.0.saturating_sub(since.0) >= GRACE_MS", "true"],
   ["a dead session is never noticed", PUMP, "if ", "now.0.saturating_sub(since.0) >= GRACE_MS", "false"],
   ["one damaged matter stops the rest", PUMP, "if ", "e.code == \"TEST_CRASH\"", "true"],
@@ -45,6 +46,7 @@ const RULES = [
   ["a reused request ID passes for a retry", SERVICE, "if ", "prior != request", "false"],
   ["one agent can open matters without limit", SERVICE, "if ", "store.opened_by(me.as_str()).map_err(store_error)? >= MAX_OPEN", "false"],
   ["a switched-off Strigoi accepts messages", SERVICE, "Ok(if ", "state[\"desired\"] != \"enabled\"", "false"],
+  ["a late decision reaches nobody", STORE, "", "tx.execute(\"UPDATE matters SET live = 1 WHERE id = ?1\", [id])?;", ""],
   ["other users can read the file", STORE, "Permissions::from_mode(", "0o600", "0o644"],
 ];
 

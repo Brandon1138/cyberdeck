@@ -467,6 +467,69 @@ fn a_question_that_stopped_mattering_is_withdrawn_from_the_queue() {
 }
 
 #[test]
+fn a_question_that_stopped_mattering_during_a_crash_is_never_typed() {
+    // Died after planning the message, then after queueing it unrecorded.
+    for (boundary, busy) in [(1, false), (2, true)] {
+        let mut w = World::new();
+        let id = w.open(A, &[B], "answered");
+        if busy {
+            w.terminals.busy.lock().insert(B.into());
+        }
+        w.service.store.lock().crash_in = Some(boundary);
+        w.pass();
+        assert_eq!(w.service.store.lock().crash_in, Some(0));
+        assert_eq!(w.service.feed.mailbox(B).unwrap().len(), usize::from(busy));
+        w.restart();
+        w.post(A, &id, "1", json!({"act":"withdraw","text":"Found it"}))
+            .unwrap();
+        w.pass();
+        w.free(B);
+        w.settle();
+        let got = w.typed(B);
+        assert_eq!(got.len(), 1, "boundary {boundary}: {got:?}");
+        assert!(got[0].contains("Withdrawn by Alpha: Found it"));
+        assert!(w.service.store.lock().live().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_decision_made_long_after_a_split_still_reaches_everyone() {
+    let mut w = World::new();
+    let id = w.open(A, &[B, C], "agreed");
+    w.settle();
+    w.post(B, &id, "1", json!({"act":"propose","text":"Rewrite"}))
+        .unwrap();
+    w.post(
+        C,
+        &id,
+        "1",
+        json!({"act":"object","revision":1,"text":"Too risky"}),
+    )
+    .unwrap();
+    w.later(4 * 3_600_000);
+    w.settle();
+    w.later(4 * 3_600_000);
+    w.settle();
+    assert!(
+        w.service.store.lock().live().unwrap().is_empty(),
+        "the reminder was the last thing time could add"
+    );
+    w.post(A, &id, "9", json!({"act":"settle","text":"Keep it"}))
+        .unwrap();
+    w.restart();
+    w.settle();
+    for seat in [B, C] {
+        assert!(
+            w.typed(seat)
+                .pop()
+                .unwrap()
+                .contains("Alpha settled the split:\nKeep it")
+        );
+    }
+    assert!(w.service.store.lock().live().unwrap().is_empty());
+}
+
+#[test]
 fn a_split_goes_back_to_whoever_opened_it() {
     let w = World::new();
     let id = w.open(A, &[B, C], "agreed");

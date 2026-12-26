@@ -222,13 +222,28 @@ impl Matters {
                 .ended(id, &d.message, how, session)
                 .map_err(store_error)
         };
-        let Some(instruction) = &d.instruction else {
-            return match here {
-                // Planned but maybe never sent. A repeat is the same message.
-                Some(address) if !moved || address.resident => self.hand_over(id, d, address),
-                Some(_) => end(Ended::Superseded, &d.session),
-                None => Ok(()),
-            };
+        let instruction = &match &d.instruction {
+            Some(instruction) => instruction.clone(),
+            // Planned but maybe never sent, and no longer true. Sending could
+            // type it at once, so only withdraw what the queue already holds.
+            None if !current => {
+                let Some(sent) = self.feed.matter_find(&d.message)? else {
+                    return end(Ended::Cancelled, &d.session);
+                };
+                self.store
+                    .lock()
+                    .handed_over(id, &d.message, &sent.instruction)
+                    .map_err(store_error)?;
+                sent.instruction
+            }
+            None => {
+                return match here {
+                    // Planned but maybe never sent. A repeat is the same message.
+                    Some(address) if !moved || address.resident => self.hand_over(id, d, address),
+                    Some(_) => end(Ended::Superseded, &d.session),
+                    None => Ok(()),
+                };
+            }
         };
         let Some(mut receipt) = self.feed.matter_receipt(instruction)? else {
             return end(Ended::Undelivered, &d.session);
