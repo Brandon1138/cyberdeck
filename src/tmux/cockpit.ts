@@ -103,7 +103,7 @@ export function launchCockpit(options: CockpitOptions): void {
     } else {
       const panes = spawnSync(
         "tmux",
-        ["list-panes", "-t", sessionName, "-F", "#{pane_id}\t#{pane_start_command}"],
+        ["list-panes", "-t", sessionName, "-F", "#{pane_id} #{pane_start_command}"],
         { encoding: "utf8" },
       );
       requireSuccess(panes, "inspect cyberdeck tmux panes");
@@ -170,7 +170,7 @@ function presentInHostWindow(options: {
   const windowId = hostWindowId(options.spawnSync, options.hostPaneId);
   const panes = options.spawnSync(
     "tmux",
-    ["list-panes", "-t", windowId, "-F", "#{pane_id}\t#{pane_dead}\t#{pane_start_command}"],
+    ["list-panes", "-t", windowId, "-F", "#{pane_id} #{pane_dead} #{pane_start_command}"],
     { encoding: "utf8" },
   );
   requireSuccess(panes, "inspect the tmux window Fleet is running in");
@@ -278,13 +278,16 @@ export function hostWindowId(spawnSync: SpawnSyncLike, hostPaneId: string): stri
  * A pane tmux is holding open after its process exited still advertises the start command that
  * named the orchestrator, so a dead pane is rejected rather than focused. Only the window Fleet
  * is in was listed, so a pane matching in some other window is out of scope by construction.
+ *
+ * Fields are separated by spaces, never tabs: outside a UTF-8 locale tmux prints a tab as `_`,
+ * which hid every pane from this lookup and stacked a second attachment beside the first.
  */
 export function findLiveOrchestratorPane(output: string, sessionId: string): string | undefined {
   for (const line of output.split("\n")) {
-    const [paneId, dead, ...rest] = line.split("\t");
+    const [paneId, dead, ...rest] = line.split(" ");
     if (paneId === undefined || dead === undefined) continue;
     if (dead.trim() !== "0") continue;
-    if (rest.join("\t").includes(sessionId)) return paneId;
+    if (rest.join(" ").includes(sessionId)) return paneId;
   }
   return undefined;
 }
@@ -340,7 +343,7 @@ function requireSuccess(result: { status: number | null }, action: string): void
 
 function findOrchestratorPane(output: string, sessionId: string): string | undefined {
   for (const line of output.split("\n")) {
-    const separator = line.indexOf("\t");
+    const separator = line.indexOf(" ");
     if (separator === -1) continue;
     const paneId = line.slice(0, separator);
     const command = line.slice(separator + 1);

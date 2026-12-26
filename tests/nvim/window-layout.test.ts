@@ -235,7 +235,7 @@ describe("out-of-process Orc predicate", () => {
     const command = "/opt/cyberdeck attach 11111111-1111-4111-8111-111111111111";
     expect(startsThisCliAttach(command, "/opt/cyberdeck")).toBe(true);
     expect(findLiveOrchestratorPane(
-      `%2\t0\t${command}`,
+      `%2 0 ${command}`,
       "11111111-1111-4111-8111-111111111111",
     )).toBe("%2");
   });

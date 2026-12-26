@@ -86,9 +86,10 @@ pub fn cockpit_session_name(cwd: &str) -> Result<String> {
     let hash = Sha256::digest(crate::jsjson::node_utf8(&full).as_bytes());
     Ok(format!("cyberdeck-{}", hex::encode(&hash[..5])))
 }
+/// Fields are separated by spaces: tmux prints a tab as `_` outside a UTF-8 locale.
 pub fn find_live_orchestrator_pane<'a>(output: &'a str, session_id: &str) -> Option<&'a str> {
     output.split('\n').find_map(|line| {
-        let mut parts = line.splitn(3, '\t');
+        let mut parts = line.splitn(3, ' ');
         let id = parts.next()?;
         (parts.next()?.trim_matches(crate::tmux::js_space) == "0"
             && parts.next().unwrap_or_default().contains(session_id))
@@ -129,7 +130,7 @@ pub async fn launch_cockpit(
                 "-t",
                 &window,
                 "-F",
-                "#{pane_id}\t#{pane_dead}\t#{pane_start_command}",
+                "#{pane_id} #{pane_dead} #{pane_start_command}",
             ],
             Capture,
         )
@@ -172,7 +173,7 @@ pub async fn launch_cockpit(
                     "-t",
                     &name,
                     "-F",
-                    "#{pane_id}\t#{pane_start_command}",
+                    "#{pane_id} #{pane_start_command}",
                 ],
                 Capture,
             )
@@ -180,7 +181,7 @@ pub async fn launch_cockpit(
             .require("inspect cyberdeck tmux panes")?;
             panes
                 .split('\n')
-                .filter_map(|line| line.split_once('\t'))
+                .filter_map(|line| line.split_once(' '))
                 .find(|(_, cmd)| cmd.contains(id))
                 .map(|(pane, _)| pane.to_owned())
         };
