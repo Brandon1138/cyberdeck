@@ -17,7 +17,7 @@ function fixture(t,{enabled=true,real=false}={}) {
   const root=realpathSync(mkdtempSync("/tmp/501-maintain-"));
   const {publicKey,privateKey}=generateKeyPairSync("ed25519");
   const config={ownerId:17,repoId:1001,armedAt:1,targets:{},cyberdeckPath:join(root,"cyberdeck"),direct:{
-    identity:"a".repeat(32),armedAt:10,workspaces:{pilot:root},...(enabled?{maintenance:true}:{}),
+    identity:"a".repeat(32),armedAt:10,workspaces:{pilot:root},brokerSocket:join(root,"broker.sock"),...(enabled?{maintenance:true}:{}),
     dot:{publicKey:publicKey.export({type:"spki",format:"der"}).toString("base64url"),armedAt:10}}};
   writeFileSync(join(root,"providers.json"),JSON.stringify([{provider:"codex",models:["code-1"],efforts:["low"],
     approvalModes:["prompt"],source:"provider-query"}]),{mode:0o600});
@@ -39,7 +39,7 @@ function fixture(t,{enabled=true,real=false}={}) {
   };
   x.reopen=()=>{
     x.ledger?.close();x.ledger=openLedger(join(root,"state.sqlite"));
-    x.maintenance=enabled?createMaintenance({api,ledger:x.ledger,config,clock,read,...(real?{}:{run})}):undefined;
+    x.maintenance=enabled?createMaintenance({api,ledger:x.ledger,config,clock,...(real?{}:{read,run})}):undefined;
     const direct=createDirect({api,ledger:x.ledger,config,settings,deck,clock,maintenance:x.maintenance,
       reviewDot:async()=>{throw Error("launch review must not run")}});
     x.relay=createRelay({api,ledger:x.ledger,config,deck,direct,clock});
@@ -186,6 +186,8 @@ test("disabled relays and malformed requests never reach Cyberdeck",async t=>{
   assert.equal(x.calls.length,0);
   const {dot:_,...unpaired}=x.config.direct;
   assert.throws(()=>loadDirect(x.root,unpaired));
+  for (const brokerSocket of [undefined,"","broker.sock"])
+    assert.throws(()=>loadDirect(x.root,{...x.config.direct,brokerSocket}),/absolute broker socket/);
 });
 
 test("definite failures say which broker is running",async t=>{
@@ -227,6 +229,53 @@ test("a restart before maintenance began needs a live approval",async t=>{
   assert.deepEqual(x.calls.at(-1),status(c.id));
 });
 
+test("a restart before maintenance began rechecks the approved plan",async t=>{
+  for (const [change,why] of [
+    [x=>x.rows.push(worker({name:"late"})),/New since you were asked: worker late\. Nothing was restarted/],
+    [x=>{x.broker.pid++},/changed after this request/],
+    [x=>{x.status.runtime.generation=x.status.state.activeGeneration=3},/changed after this request/],
+    [x=>{x.status.state.hold={code:"reconciliation-outcome-unresolved"}},/unresolved hold/],
+    [x=>{x.broker={}},/status is unavailable/],
+  ]) {
+    const x=fixture(t),c=x.request(true);
+    x.rows=[worker()];
+    await x.tick(c);
+    x.reports.push(Error("relay killed"));
+    await x.tick(x.sign(c));
+    x.reopen();
+    change(x);
+    x.reports.push({outcome:"held",reason:[...notStarted][0]});
+    await x.tick();
+    assert.equal(x.last(c.id).status,"failed");
+    assert.match(x.last(c.id).text,why);
+    assert.deepEqual(x.calls.slice(1),[status(c.id)]);
+  }
+  // An unchanged plan still starts, once, under the same live approval.
+  const x=fixture(t),c=x.request(true);
+  x.rows=[worker(),worker()];
+  await x.tick(c);
+  x.reports.push(Error("relay killed"));
+  await x.tick(x.sign(c));
+  x.reopen();x.rows.pop();
+  x.reports.push({outcome:"held",reason:[...notStarted][0]},{outcome:"completed",brokerPid:5});
+  await x.tick();
+  assert.equal(x.last(c.id).status,"completed");
+  assert.deepEqual(x.calls.slice(1),[status(c.id),confirmed(c.id,"--stop-other-sessions")]);
+});
+
+test("a started restart is reconciled even when the broker and sessions have changed",async t=>{
+  const x=fixture(t),c=x.request();
+  await x.tick(c);
+  x.reports.push(Error("relay killed"));
+  await x.tick(x.sign(c));
+  x.reopen();
+  x.broker.pid++;x.rows.push(worker({name:"late"}));
+  x.reports.push({outcome:"held",reason:"Unexpected serving broker"},{outcome:"completed",brokerPid:5});
+  await x.tick();
+  assert.equal(x.last(c.id).status,"completed");
+  assert.deepEqual(x.calls.slice(1),[status(c.id),confirmed(c.id)]);
+});
+
 test("an unresolved outcome stays open, stops retrying and blocks new requests",async t=>{
   const x=fixture(t),c=x.request();
   await x.tick(c);
@@ -241,10 +290,18 @@ test("an unresolved outcome stays open, stops retrying and blocks new requests",
   assert.match(x.last(next.id).text,new RegExp(c.id));
 });
 
-test("the default runner passes fixed arguments and reads a held report despite its exit code",async t=>{
+test("the default commands use the configured broker, fixed arguments and a held report despite its exit code",async t=>{
+  // An inherited socket must not win over the configured one.
+  const inherited=process.env.CYBERDECK_BROKER_SOCKET;
+  process.env.CYBERDECK_BROKER_SOCKET="/tmp/501-other-broker.sock";
+  t.after(()=>{ if (inherited===undefined) delete process.env.CYBERDECK_BROKER_SOCKET;
+    else process.env.CYBERDECK_BROKER_SOCKET=inherited; });
   const x=fixture(t,{real:true}),c=x.request();
   writeFileSync(x.config.cyberdeckPath,`#!${process.execPath}
 const fs=require("node:fs"),a=process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(join(x.root,"sockets"))},a.slice(0,2).join(" ")+" "+process.env.CYBERDECK_BROKER_SOCKET+"\\n");
+const reads=${JSON.stringify({"strigoi status":x.status,"broker status":x.broker,"list --json":[]})}[a.join(" ")];
+if (reads) { console.log(JSON.stringify(reads)); return; }
 fs.writeFileSync(${JSON.stringify(join(x.root,"ran"))},JSON.stringify([a,process.pid]));
 console.log(JSON.stringify({requestId:a[3],outcome:"held",brokerPid:7,reason:"Preparation refused."}));
 process.exitCode=1;
@@ -255,6 +312,9 @@ process.exitCode=1;
   await x.tick(x.sign(c));
   assert.deepEqual(JSON.parse(readFileSync(join(x.root,"ran"),"utf8"))[0],confirmed(c.id));
   assert.equal(x.last(c.id).status,"failed");
+  const reads=["broker status","list --json","strigoi status"];
+  assert.deepEqual(readFileSync(join(x.root,"sockets"),"utf8").trim().split("\n").sort(),
+    [...reads,...reads,"strigoi maintain"].sort().map(name=>name+" "+x.config.direct.brokerSocket));
 });
 
 test("the coordinator still uses the reasons this relay recognises",()=>{

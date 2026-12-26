@@ -233,12 +233,14 @@ are fine. A session started during the build can still end with the old broker. 
 request can be open at a time.
 
 A relay restart does not interrupt a running restart. The relay picks up the same request ID
-and never uses a second approval. An unresolved Strigoi hold is refused, and 501 cannot clear
+and never uses a second approval. If the restart had not begun, the relay repeats those checks
+and needs the approval to be unexpired before it starts one. An unresolved Strigoi hold is refused, and 501 cannot clear
 one. The build uses the source in the Mac's Cyberdeck checkout as it is at that moment,
 including uncommitted changes.
 
 To enable it, install these relay modules, add `"maintenance": true` to `direct` in
-`config.json` next to an existing `direct.dot`, and restart the relay. Give the operator's Dot
+`config.json` next to an existing `direct.dot`, and restart the relay. `direct.brokerSocket`
+must be an absolute path. It selects the broker that is checked and restarted. Give the operator's Dot
 the matching `pilot-dot.mjs`, because an older copy cannot sign this request.
 
 ### Optional terminal approval

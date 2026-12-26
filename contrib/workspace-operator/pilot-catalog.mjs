@@ -16,6 +16,9 @@ export function loadDirect(root, settings) {
   if (Object.hasOwn(settings,"dot")) pairedKey(settings.dot);
   if (Object.hasOwn(settings,"maintenance") && (typeof settings.maintenance!=="boolean" ||
       (settings.maintenance && !settings.dot))) throw new Error("Maintenance requires a paired Dot");
+  // The CLI ignores a relative socket and would fall back to the default broker.
+  if (settings.maintenance && !(typeof settings.brokerSocket==="string" && isAbsolute(settings.brokerSocket)))
+    throw new Error("Maintenance requires an absolute broker socket");
   const path = join(root,"providers.json");
   const file = lstatSync(path);
   if (!file.isFile() || file.uid !== process.getuid() || (file.mode & 0o077) || file.size > 1_000_000)

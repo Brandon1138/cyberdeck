@@ -200,7 +200,7 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
     assert.ok(running(workerPid));
 
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-    const config = { ownerId: 17, repoId: 1001, armedAt: 1, targets: {}, cyberdeckPath, direct: { maintenance: true,
+    const config = { ownerId: 17, repoId: 1001, armedAt: 1, targets: {}, cyberdeckPath, direct: { maintenance: true, brokerSocket: socket,
       dot: { publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64url"), armedAt: 1 } } };
     const issues = [], published = [];
     const api = { list: async () => issues, check: async () => {}, publish: async (_, packet) => { published.push(packet); } };

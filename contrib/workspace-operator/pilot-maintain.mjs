@@ -17,9 +17,9 @@ const safe=(text,size)=>String(text).replace(/[^\x20-\x7e]/g,"?").slice(0,size);
 
 // Its own process group, so a relay restart cannot interrupt a broker handoff.
 // A report is printed for held outcomes too, with a nonzero exit.
-function coordinator(path) {
+function coordinator(path,env) {
   return args=>new Promise((resolve,reject)=>{
-    const child=spawn(path,args,{detached:true,shell:false,stdio:["ignore","pipe","ignore"]});
+    const child=spawn(path,args,{detached:true,shell:false,env,stdio:["ignore","pipe","ignore"]});
     let text="";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data",chunk=>{ if (text.length<65_536) text+=chunk; });
@@ -29,9 +29,11 @@ function coordinator(path) {
 }
 
 export function createMaintenance({config,ledger,api,clock=Date.now,warn=()=>{},current=()=>true,
+  // The CLI otherwise picks the per-user default broker, not the one this relay controls.
+  env={...process.env,CYBERDECK_BROKER_SOCKET:config.direct.brokerSocket},
   read=async args=>(await execute(config.cyberdeckPath,args,{timeout:20_000,maxBuffer:32*1024*1024,
-    encoding:"utf8",shell:false})).stdout,
-  run=coordinator(config.cyberdeckPath)}) {
+    encoding:"utf8",shell:false,env})).stdout,
+  run=coordinator(config.cyberdeckPath,env)}) {
   let active=null;
   const tries=new Map();
 
@@ -52,6 +54,18 @@ export function createMaintenance({config,ledger,api,clock=Date.now,warn=()=>{},
       (r.executionState==="errored" && r.exitCode===null)))
       .map(r=>({id:r.id,label:safe((r.kind==="orchestrator"?"Orc":"worker")+" "+(r.name||r.id),60)}));
     return {brokerPid:broker.pid,resident:{sessionId:id,generation:runtime.generation,incarnation:state.incarnation},others};
+  }
+
+  // Why the approved plan no longer holds, or null. Sessions may finish after the question. None may be added.
+  async function changed(plan) {
+    let now;
+    try { now=await inspect(); } catch { return "Cyberdeck status is unavailable."; }
+    if (now.refusal) return now.refusal;
+    if (now.brokerPid!==plan.brokerPid || JSON.stringify(now.resident)!==JSON.stringify(plan.resident))
+      return "Cyberdeck or Strigoi changed after this request.";
+    const known=new Set(plan.others.map(o=>o.id));
+    const added=now.others.filter(o=>!known.has(o.id));
+    return added.length ? "New since you were asked: "+added.slice(0,20).map(o=>o.label).join("; ")+"." : null;
   }
 
   const close=(id,status,text)=>ledger.append(id,status,text,true,undefined,
@@ -87,15 +101,7 @@ export function createMaintenance({config,ledger,api,clock=Date.now,warn=()=>{},
       close(id,"rejected","You declined. Nothing was restarted.");
       return "declined";
     }
-    let now;
-    try { now=await inspect(); } catch { now={refusal:"Cyberdeck status is unavailable."}; }
-    const known=new Set(entry.plan.others.map(o=>o.id));
-    // Sessions may finish while the operator decides. None may be added.
-    const added=now.others?.filter(o=>!known.has(o.id)) ?? [];
-    const why=now.refusal ??
-      (now.brokerPid!==entry.plan.brokerPid || JSON.stringify(now.resident)!==JSON.stringify(entry.plan.resident)
-        ? "Cyberdeck or Strigoi changed after this request." :
-        added.length ? "New since you were asked: "+added.slice(0,20).map(o=>o.label).join("; ")+"." : null);
+    const why=await changed(entry.plan);
     if (why) {
       close(id,"rejected",why+" Nothing was restarted. Send a new request to review it again.");
       return "rejected";
@@ -141,8 +147,14 @@ export function createMaintenance({config,ledger,api,clock=Date.now,warn=()=>{},
     if (resumed) {
       const found=await call(id,"--status");
       if (settle(id,found) || waiting(id,found)) return;
-      if (notStarted.has(found.reason) && !(clock()<ledger.maintenance(id).approval.expiresAt))
-        return close(id,"failed","The relay stopped before maintenance began and the approval expired. Nothing was restarted.");
+      // Nothing has begun, so this would be a first start. It needs the same checks as one straight after the yes.
+      if (notStarted.has(found.reason)) {
+        const {plan,approval}=ledger.maintenance(id);
+        const why=await changed(plan);
+        if (!(clock()<approval.expiresAt))
+          return close(id,"failed","The relay stopped before maintenance began and the approval expired. Nothing was restarted.");
+        if (why) return close(id,"failed",why+" Nothing was restarted. Send a new request to review it again.");
+      }
     }
     const report=await call(id,"--confirm-rebuild-and-restart");
     if (settle(id,report) || waiting(id,report)) return;
