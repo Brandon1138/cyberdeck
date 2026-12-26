@@ -397,7 +397,7 @@ pub(super) fn descriptor(provider: &str, tail: &str) -> Value {
                     && s.starts_with("entercontinue")
                     && ["escquit", "escback", "esccancel"]
                         .iter()
-                        .any(|v| s.ends_with(v)))
+                        .any(|v| s.contains(v)))
                     || (!folder
                         && (s.starts_with("entertoconfirm")
                             || s.ends_with("againtoexit")

@@ -233,7 +233,56 @@ pub(crate) fn trust_root(cwd: &str) -> Option<String> {
     Some(primary.into())
 }
 
+// A folder that Cyberdeck has just made holds nothing to trust yet. Its maker
+// leaves a receipt in the private broker state for the length of one launch.
+// The receipt names the exact directory, so neither a request nor a folder
+// swapped in at the same path can claim it.
+fn created_empty(root: &Path, cwd: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new(cwd);
+    let Some(leaf) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if uuid::Uuid::parse_str(leaf).is_err()
+        || !private_checkout(path)
+        || path.ancestors().any(|dir| {
+            !dir.join(".git")
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+    {
+        return false;
+    }
+    let uid = nix::unistd::getuid().as_raw();
+    let store = root.join("orchestration/created-workspaces");
+    let file = store.join(format!("{leaf}.json"));
+    let private = |m: &std::fs::Metadata| m.uid() == uid && m.mode() & 0o077 == 0;
+    if !store
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && private(&m))
+        || !file
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() <= 8192 && private(&m))
+    {
+        return false;
+    }
+    let Some(receipt) = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+    else {
+        return false;
+    };
+    path.symlink_metadata().is_ok_and(|m| {
+        receipt["cwd"] == cwd
+            && receipt["dev"].as_str() == Some(m.dev().to_string().as_str())
+            && receipt["ino"].as_str() == Some(m.ino().to_string().as_str())
+    }) && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 pub(super) fn granted(root: &Path, cwd: &str) -> bool {
+    if created_empty(root, cwd) {
+        return true;
+    }
     if !root
         .join("orchestration/modal-answer-grants.jsonl")
         .is_file()

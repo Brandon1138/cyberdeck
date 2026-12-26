@@ -274,3 +274,113 @@ async fn flush_and_shutdown_wait_for_unlocked_settlement_without_a_second_attemp
         golden
     );
 }
+
+#[derive(Default)]
+struct Occupied {
+    free: std::sync::atomic::AtomicBool,
+    lost: std::sync::atomic::AtomicBool,
+    written: Mutex<Vec<String>>,
+}
+impl Runtime for Occupied {
+    fn submit(&self, r: &Value, _: &str) -> Option<MethodResult> {
+        if self.lost.load(Ordering::Relaxed) {
+            return Some(Err(internal("uncertain")));
+        }
+        if !self.free.load(Ordering::Relaxed) {
+            // The exact shape that LiveFeed gives a composer hold.
+            let code = "wake-composer-occupied";
+            return Some(Err(RpcError::new(code, code)));
+        }
+        self.written.lock().push(text(&r["message"]).into());
+        Some(Ok(
+            json!({"state":"rendered","at":r["createdAt"],"expectedTurn":1}),
+        ))
+    }
+}
+
+fn notice(feed: &Feed) -> Value {
+    feed.enqueue_broker(
+        &json!({"actorSessionId":RESIDENT,"targetSessionId":RESIDENT,
+        "messageId":uuid::Uuid::new_v4(),"message":"notice","submissionKind":"wake",
+        "wake":{"controllerId":"orchestrator:resident:strigoi","cursor":1,"notificationIds":[]}}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_held_wake_was_never_written_and_does_not_strand_the_resident_queue() {
+    let dir = resident_fixture();
+    let runtime = Arc::new(Occupied::default());
+    let feed = Feed::with_ports(dir.path(), Arc::new(System), runtime.clone());
+    let id = notice(&feed)["id"].clone();
+    feed.flush_instructions(RESIDENT).unwrap();
+    let held = feed.instruction(text(&id)).unwrap().unwrap();
+    assert_eq!(held["status"], "queued", "{held}");
+    assert_eq!(held["holdReason"], "wake-composer-occupied", "{held}");
+    assert_eq!(held["submissionAttempt"]["outcome"], "refused", "{held}");
+    let next = feed
+        .enqueue_instruction(
+            &json!({"actorSessionId":RESIDENT,"targetSessionId":RESIDENT,"message":"next"}),
+        )
+        .unwrap();
+    assert_eq!(next["status"], "queued", "{next}");
+    assert!(runtime.written.lock().is_empty());
+
+    runtime.free.store(true, Ordering::Relaxed);
+    // A rendered head still owns the composer until its turn is acknowledged.
+    feed.flush_instructions(RESIDENT).unwrap();
+    assert_eq!(*runtime.written.lock(), ["notice"]);
+    feed.instruction_state(
+        &json!({"sessionId":RESIDENT,"instructionId":id,"state":"completed","at":System.now()}),
+    )
+    .unwrap();
+    feed.flush_instructions(RESIDENT).unwrap();
+    assert_eq!(*runtime.written.lock(), ["notice", "next"]);
+}
+
+#[test]
+fn only_the_operator_can_retire_a_notice_with_an_unknown_outcome() {
+    let dir = resident_fixture();
+    let runtime = Arc::new(Occupied::default());
+    runtime.lost.store(true, Ordering::Relaxed);
+    let feed = Feed::with_ports(dir.path(), Arc::new(System), runtime.clone());
+    let withdraw = |r: &Value| {
+        feed.serialized(|| {
+            feed.withdraw(
+                &json!({"instructionId":r["id"],"targetSessionId":r["targetSessionId"],
+                "messageId":r["messageId"],"reason":"fixture","authority":{"path":"/fixture","sha256":"0".repeat(64)}}),
+            )
+        })
+        .unwrap()
+    };
+    let _ = feed.enqueue_broker(
+        &json!({"actorSessionId":RESIDENT,"targetSessionId":RESIDENT,
+        "messageId":uuid::Uuid::new_v4(),"message":"notice","submissionKind":"wake",
+        "wake":{"controllerId":"orchestrator:resident:strigoi","cursor":1,"notificationIds":[]}}),
+    );
+    let _ = feed.flush_instructions(RESIDENT);
+    let stuck = feed.instruction_list(Some(RESIDENT)).unwrap()[0].clone();
+    assert_eq!(stuck["submissionAttempt"]["outcome"], "unknown", "{stuck}");
+    // The broker's own cleanup must not call an uncertain write cancelled.
+    feed.withdraw_wake(stuck.clone()).unwrap();
+    assert_ne!(
+        feed.instruction(text(&stuck["id"])).unwrap().unwrap()["status"],
+        "cancelled"
+    );
+    let gone = withdraw(&stuck);
+    assert_eq!(gone["outcome"], "CANCELLED", "{gone}");
+    assert_eq!(
+        gone["instruction"]["submissionAttempt"]["outcome"],
+        "unknown"
+    );
+
+    // An ordinary message could hold work, so its uncertain write stays put.
+    let _ = feed.enqueue_instruction(
+        &json!({"actorSessionId":RESIDENT,"targetSessionId":RESIDENT,"message":"work"}),
+    );
+    let _ = feed.flush_instructions(RESIDENT);
+    let rows = feed.instruction_list(Some(RESIDENT)).unwrap();
+    let work = rows.iter().find(|r| r["message"] == "work").unwrap();
+    assert_eq!(work["submissionAttempt"]["outcome"], "unknown", "{work}");
+    assert_eq!(withdraw(work)["outcome"], "TOO_LATE");
+}

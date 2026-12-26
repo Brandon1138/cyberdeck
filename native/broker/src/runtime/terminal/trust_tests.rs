@@ -62,3 +62,39 @@ fn compact_trust_never_guesses_changed_choices_or_a_stale_screen() {
         );
     }
 }
+
+// Codex 0.180.0 at 80 columns: a third footer key, and a path that wraps.
+#[test]
+fn codex_wrapped_path_and_quit_footer_are_one_trust_decision() {
+    let screen = |path: &str| {
+        format!(
+            "\n  Folder access\n  {path}\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your\n  permission settings. Folder settings can run code automatically, even\n  without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back · ⌃c quit"
+        )
+    };
+    let short = screen("/work/smoke.7S23f8");
+    let dialog = folder_dialog("codex", &short).unwrap();
+    assert_eq!(dialog.path, "/work/smoke.7S23f8");
+    assert_eq!(dialog.selected_trust, Some(true));
+    assert_eq!(dialog.decline, "Back to Agent Command Center");
+
+    let wrapped = screen(
+        "/work/.local/share/cyberdeck-501/workspace/f710c89b-496e-4011-b444-\n  eb4d880833ae",
+    );
+    let dialog = folder_dialog("codex", &wrapped).unwrap();
+    assert_eq!(
+        dialog.path,
+        "/work/.local/share/cyberdeck-501/workspace/f710c89b-496e-4011-b444-eb4d880833ae"
+    );
+    assert_eq!(dialog.selected_trust, Some(true));
+    let mut digest = ReplayDigest::new(65536);
+    digest.append(&wrapped.replace('\n', "\r\n"));
+    assert_eq!(
+        digest.activity("codex"),
+        ProviderTerminalActivity::NeedsInput
+    );
+
+    let two = screen("/work/one\n  /work/two");
+    assert_eq!(folder_dialog("codex", &two).unwrap().selected_trust, None);
+    let other = short.replace("Continue only if you trust these files. ", "");
+    assert_eq!(folder_dialog("codex", &other).unwrap().selected_trust, None);
+}

@@ -1,6 +1,6 @@
 // The operator owns a separate namespace of top-level sessions. No active
 // conversation, actor ID, inherited lease or resident turn participates.
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -219,6 +219,22 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       record(cmd,"forwarded","Prompt sent to "+p.target+". Waiting for its explicit answer.",
         {dispatchState:"sent",lastProvenStep:"queued",brokerId:p.sessionId});
   }
+  // The broker trusts a new, still empty folder for Claude and Codex only when
+  // its maker vouches for that exact directory. The receipt lasts one launch.
+  // Without it the launch still runs and the provider asks as before.
+  function vouch(p) {
+    if (!settings.brokerState || !["codex","claude"].includes(p.provider)) return ()=>{};
+    let file;
+    try {
+      const store=join(settings.brokerState,"orchestration","created-workspaces");
+      mkdirSync(store,{mode:0o700,recursive:true});
+      const {dev,ino}=lstatSync(p.cwd,{bigint:true});
+      const path=join(store,p.id+".json");
+      writeFileSync(path,JSON.stringify({cwd:p.cwd,dev:String(dev),ino:String(ino)}),{mode:0o600,flag:"wx"});
+      file=path;
+    } catch (error) { warn("workspace-receipt-"+safeCode(error)); }
+    return ()=>{ if (file) try { unlinkSync(file); } catch { /* It names one directory, and only while empty. */ } };
+  }
   async function start(p,cmd,issue,invoke,approval) {
     const dir=join(settings.workspaces[p.workspace],p.id);
     if (!current() || dir!==p.cwd || realpathSync(settings.workspaces[p.workspace])!==settings.workspaces[p.workspace])
@@ -243,6 +259,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     const orc=p.kind==="orchestrator";
     const method=orc?"orchestrator.create":"session.start";
     let receipt,diagnostic;
+    const release=vouch(p);
     try {
       receipt=await invoke(p);
       if (!exactRow(receipt,p) || receipt.generation!==1)
@@ -256,7 +273,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
       // name + new private cwd. An Orc requires a verified peer binding.
       if (orc || error?.stage!=="response")
         return uncertain(cmd,method+" unconfirmed ("+diagnostic+"). No prompt sent.");
-    }
+    } finally { release(); }
     let rows;
     try { rows=await deck.rows(); }
     catch { return uncertain(cmd,method+" could not be verified with session.list. No prompt sent."); }

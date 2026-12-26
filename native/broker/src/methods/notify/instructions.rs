@@ -15,6 +15,17 @@ fn can_cancel(r: &Value) -> bool {
         && r["submissionAttempt"]["outcome"] != "unknown"
 }
 
+// A broker notice carries no work of its own. The operator can retire one
+// whose write is uncertain: cancelling never types it again, and the kept
+// submissionAttempt still says that the outcome is unknown.
+fn stranded_wake(r: &Value) -> bool {
+    matches!(text(&r["status"]), "accepted" | "queued")
+        && r["submissionKind"] == "wake"
+        && r["brokerOwned"] == true
+        && r.get("renderedAt").is_none()
+        && r["submissionAttempt"]["outcome"] == "unknown"
+}
+
 fn instruction_error(e: store::StoreError) -> RpcError {
     match e {
         store::StoreError::Diagnostic { .. } => store_error(e),
@@ -67,7 +78,7 @@ impl Feed {
             return Ok(json!({"outcome":"IDENTITY_MISMATCH"}));
         }
         if r["status"] != "cancelled" {
-            if !can_cancel(&r) {
+            if !can_cancel(&r) && (!stranded_wake(&r) || self.settling(text(&r["id"]))) {
                 return Ok(json!({"outcome":"TOO_LATE","instruction":r}));
             }
             remove(&mut r, &["holdReason"]);
