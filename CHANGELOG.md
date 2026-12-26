@@ -27,6 +27,14 @@ and persisted schemas remain under active alpha development.
 
 ### Fixed
 
+- A notice held because Strigoi's composer was busy no longer blocks every later message to it. The
+  hold was recorded as a possible write. The operator can also withdraw a broker notice whose
+  outcome is unknown. Ordinary messages with an unknown outcome still cannot be withdrawn.
+
+- Codex's current folder trust screen is recognized again, including a long path that wraps. Empty
+  folders that the 501 relay creates for Claude and Codex launches are trusted before the provider
+  starts, once `direct.brokerState` is set.
+
 - Opening an orchestrator that is already shown beside Fleet focuses its pane when the shell has
   no UTF-8 locale, instead of adding a second one.
 

@@ -19,6 +19,9 @@ export function loadDirect(root, settings) {
   // The CLI ignores a relative socket and would fall back to the default broker.
   if (settings.maintenance && !(typeof settings.brokerSocket==="string" && isAbsolute(settings.brokerSocket)))
     throw new Error("Maintenance requires an absolute broker socket");
+  if (Object.hasOwn(settings,"brokerState") &&
+      !(typeof settings.brokerState==="string" && isAbsolute(settings.brokerState)))
+    throw new Error("Use an absolute broker state directory");
   const path = join(root,"providers.json");
   const file = lstatSync(path);
   if (!file.isFile() || file.uid !== process.getuid() || (file.mode & 0o077) || file.size > 1_000_000)

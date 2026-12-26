@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID, generateKeyPairSync } from "node:crypto";
 import { signDecision } from "./pilot-dot.mjs";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -88,6 +88,39 @@ test("model pages share only the current poll's role-specific discovery, never l
   assert.deepEqual(calls,[false,true,false,true]);
   await x.tick(start({action:"start-orc",model:"sample-grok",provider:"grok",effort:undefined}));
   assert.deepEqual(calls,[false,true,false,true,true]);
+});
+
+test("a new Claude or Codex folder is vouched for only while its launch runs",async t=>{
+  const x=fixture(t),state=join(x.root,"broker-state");
+  const store=join(state,"orchestration","created-workspaces"),seen=[];
+  const launch=x.deck.launchWorker;
+  x.deck.launchWorker=async p=>{
+    const file=join(store,p.id+".json");
+    if (existsSync(file)) {
+      const {dev,ino}=lstatSync(p.cwd,{bigint:true});
+      assert.deepEqual(JSON.parse(readFileSync(file,"utf8")),{cwd:p.cwd,dev:String(dev),ino:String(ino)});
+      assert.equal(lstatSync(file).mode&0o777,0o600);
+      assert.equal(lstatSync(store).mode&0o777,0o700);
+      assert.deepEqual(readdirSync(p.cwd),[]);
+    }
+    seen.push([p.provider,existsSync(file)]);
+    if (seen.length===4) throw Object.assign(new Error("lost"),{stage:"connect"});
+    return launch(p);
+  };
+  const codex={provider:"codex",model:"code-1",effort:"low"};
+  await x.tick(start({target:"first",...codex}));
+  x.settings.brokerState=state;
+  await x.tick(start({target:"second",...codex}));
+  await x.tick(start({target:"third",provider:"grok",model:"sample-grok",effort:undefined}));
+  await x.tick(start({target:"fourth",provider:"claude",model:"sonnet"}));
+  assert.deepEqual(seen,[["codex",false],["codex",true],["grok",false],["claude",true]]);
+  assert.deepEqual(readdirSync(store),[]);
+  // A receipt that cannot be written costs a prompt, never the launch.
+  x.settings.brokerState=join(x.root,"providers.json");
+  await x.tick(start({target:"fifth",...codex}));
+  assert.deepEqual(seen.at(-1),["codex",false]);
+  assert.equal(x.launches.length,4);
+  assert.throws(()=>loadDirect(x.root,{...x.config.direct,brokerState:"relative"}),/absolute broker state/);
 });
 
 test("legacy broker discovery keeps Haiku workers but withholds unsupported Orc approvals",async t=>{

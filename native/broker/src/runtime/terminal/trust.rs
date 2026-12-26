@@ -1,10 +1,11 @@
 //! Read the visible menu, never the concatenation of terminal writes. Detection
 //! can name a changed dialog, but only a verified pair of rows has a key map.
 use super::{collapse, units};
+use std::borrow::Cow;
 
 pub(crate) struct FolderDialog<'a> {
     pub evidence: String,
-    pub path: &'a str,
+    pub path: Cow<'a, str>,
     pub selected_trust: Option<bool>,
     pub decline: &'static str,
     pub end: usize,
@@ -61,10 +62,24 @@ pub(crate) fn folder_dialog<'a>(provider: &str, screen: &'a str) -> Option<Folde
         }
     }
     body.reverse();
-    let path = *body.get(1)?;
-    if !path.starts_with('/') {
+    if !body.get(1)?.starts_with('/') {
         return None;
     }
+    // Codex wraps a long path over several rows, breaking after a hyphen or at
+    // the pane edge. Rejoin them; callers still compare the exact folder.
+    let text_at = if claude {
+        2
+    } else {
+        body.iter()
+            .position(|s| s.starts_with("Trust this folder?"))
+            .filter(|&i| i >= 2)?
+    };
+    let path = match &body[1..text_at] {
+        [path] => Cow::Borrowed(*path),
+        rows => Cow::Owned(rows.concat()),
+    };
+    // A second absolute path is another folder, not a continuation.
+    let one_path = !body[2..text_at].iter().any(|s| s.starts_with('/'));
     let evidence = body.join("\n");
     let last = *body.last()?;
     let footer = confirm(last)
@@ -74,6 +89,7 @@ pub(crate) fn folder_dialog<'a>(provider: &str, screen: &'a str) -> Option<Folde
                 "enter continue · esc back"
                     | "enter continue · esc quit"
                     | "enter continue · esc cancel"
+                    | "enter continue · esc back · ⌃c quit"
                     | "enter continue and create sandbox · esc quit"
                     | "enter continue"
                     | "press enter to continue"
@@ -81,12 +97,12 @@ pub(crate) fn folder_dialog<'a>(provider: &str, screen: &'a str) -> Option<Folde
     if footer {
         body.pop();
     }
-    if body.len() < 5 {
+    if body.len() < text_at + 3 {
         return None;
     }
     let (a, first) = row(body[body.len() - 2]);
     let (b, second) = row(body[body.len() - 1]);
-    let message = collapse(&body[2..body.len() - 2].join(" "));
+    let message = collapse(&body[text_at..body.len() - 2].join(" "));
     let (valid, decline) = if claude {
         if !footer
             || !(first == "No, exit"
@@ -122,11 +138,8 @@ pub(crate) fn folder_dialog<'a>(provider: &str, screen: &'a str) -> Option<Folde
         )
     };
     Some(FolderDialog {
-        selected_trust: (valid && a != b && units(&evidence) <= 1000).then_some(if claude {
-            b
-        } else {
-            a
-        }),
+        selected_trust: (valid && one_path && a != b && units(&evidence) <= 1000)
+            .then_some(if claude { b } else { a }),
         evidence,
         path,
         decline,

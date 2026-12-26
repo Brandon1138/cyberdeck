@@ -218,3 +218,67 @@ async fn compact_trust_scope_is_registered_private_checkout_only() {
     .await
     .unwrap();
 }
+
+#[test]
+fn only_a_receipted_private_and_empty_new_folder_is_trusted() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let state = base.join("state");
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = base.join(&id);
+    let private = |p: &Path| {
+        fs::create_dir_all(p).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    private(&path);
+    let store = state.join("orchestration/created-workspaces");
+    private(&store);
+    let cwd = path.to_str().unwrap();
+    let file = store.join(format!("{id}.json"));
+    let allowed = || workspace::granted(&state, cwd);
+    let vouch = |cwd: &str, ino: u64| {
+        let dev = path.metadata().unwrap().dev().to_string();
+        fs::write(
+            &file,
+            json!({"cwd":cwd,"dev":dev,"ino":ino.to_string()}).to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let ino = path.metadata().unwrap().ino();
+
+    assert!(!allowed(), "no receipt");
+    vouch(cwd, ino);
+    assert!(allowed());
+    // Something to trust, however harmless its name.
+    fs::write(path.join("notes.txt"), "").unwrap();
+    assert!(!allowed());
+    fs::remove_file(path.join("notes.txt")).unwrap();
+    // Another directory, or another path, under the same receipt.
+    vouch(cwd, ino + 1);
+    assert!(!allowed());
+    vouch("/somewhere/else", ino);
+    assert!(!allowed());
+    vouch(cwd, ino);
+    for (target, loose, tight) in [(&path, 0o770, 0o700), (&store, 0o755, 0o700)] {
+        fs::set_permissions(target, fs::Permissions::from_mode(loose)).unwrap();
+        assert!(!allowed(), "{}", target.display());
+        fs::set_permissions(target, fs::Permissions::from_mode(tight)).unwrap();
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!allowed());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(allowed());
+    // A repository keeps the operator's repository grant as its only route.
+    fs::create_dir(base.join(".git")).unwrap();
+    assert!(!allowed());
+    fs::remove_dir(base.join(".git")).unwrap();
+    // A link to a receipted folder is not that folder.
+    fs::remove_dir(&path).unwrap();
+    let real = base.join("real");
+    private(&real);
+    std::os::unix::fs::symlink(&real, &path).unwrap();
+    vouch(cwd, real.metadata().unwrap().ino());
+    assert!(!allowed());
+}

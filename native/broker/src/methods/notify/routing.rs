@@ -287,15 +287,20 @@ impl Feed {
             let binding = sources.model.feed_binding(actor,false)?.unwrap_or_default();
             if r["brokerOwned"] != true {grant(&binding,worker)?;}
             let write = || {
-                if resident {self.fence(r,next,worker,&binding)?;}
+                // This hold never reaches the composer. Decide it before the
+                // fence, which would otherwise record an uncertain write.
                 if next["submissionKind"] == "wake" && let Some((reason,obsolete)) = self.wake_hold(next)? {
                     return Ok(json!({"state":if obsolete {"cancelled"} else {"queued"},"wakeHold":reason}));
                 }
+                if resident {self.fence(r,next,worker,&binding)?;}
                 // Preflight ran outside this permit. Only the synchronous,
                 // epoch-checked composer operation can render here.
                 let result = submit().unwrap_or_else(||Ok(recovered(worker)));
                 if resident && (result.as_ref().is_ok_and(|v| matches!(text(&v["state"]), "queued"|"undelivered"))
-                    || result.as_ref().is_err_and(|e| e.code == "SESSION_BUSY" && e.message == "A human controller currently owns this thread")) {
+                    || result.as_ref().is_err_and(|e|
+                        // The runtime raises a wake hold only before it writes.
+                        e.code.starts_with("wake-")
+                        || e.code == "SESSION_BUSY" && e.message == "A human controller currently owns this thread")) {
                     r["submissionAttempt"]["outcome"] = json!("refused");
                     self.put(r)?;
                 }

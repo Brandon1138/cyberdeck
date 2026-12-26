@@ -196,6 +196,11 @@ async fn finish(mut owner: Owner, mut pass: Pass, mut request: Request) -> Resul
 type Progress = ControlFlow<Vec<Value>, (Owner, Pass, Request)>;
 
 impl Feed {
+    /// True while a completed terminal write still waits for its receipt.
+    pub(super) fn settling(&self, instruction: &str) -> bool {
+        self.flushes.lock().settling.contains_key(instruction)
+    }
+
     // This tracked blocking writer is the outermost binding scope. Native
     // preparation has already finished and no admission outlives advance().
     fn flush_prepared(&self, mut owner: Owner, mut pass: Pass, ready: Ready) -> Result<Progress> {

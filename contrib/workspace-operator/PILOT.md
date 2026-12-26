@@ -375,6 +375,12 @@ relay. A fallback catalog may lack a live observation time. The broker and
 provider still decide availability. Fable is excluded. A provider can require workspace trust or
 command approval, or refuse a launch.
 
+Each launch gets a new, empty folder that the relay makes itself. Set `direct.brokerState` to the
+broker's absolute state directory to let the broker trust that folder for Claude and Codex. During
+the launch, the relay keeps a private receipt under `orchestration/created-workspaces` that names
+the exact directory. The broker checks the receipt and that the folder is still empty, private and
+outside any repository. Without the setting, the provider asks for trust as before.
+
 ```sh
 node pilot.mjs check "$STATE"
 node pilot.mjs run "$STATE"
