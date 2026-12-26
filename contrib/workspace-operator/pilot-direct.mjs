@@ -91,7 +91,7 @@ export function promptFor(cmd,sandbox,answerCommand) {
 }
 
 
-export function createDirect({settings,config,ledger,deck,api,clock=Date.now,warn=()=>{},reviewDot,current=()=>true}) {
+export function createDirect({settings,config,ledger,deck,api,clock=Date.now,warn=()=>{},reviewDot,maintenance,current=()=>true}) {
   const identity=settings.identity;
   const answers=workspaceAnswers({settings,ledger,finished,confirm:async id=>{
     const entry=ledger.get(id);
@@ -105,7 +105,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     const p=ledger.session(target);
     return p?.owner===identity?p:null;
   };
-  const handles = cmd => launch(cmd.action) || ["models","result","dot-decision"].includes(cmd.action) ||
+  const handles = cmd => launch(cmd.action) || ["models","result","dot-decision","maintain-strigoi"].includes(cmd.action) ||
     (cmd.action==="status" && !!cmd.target) || (cmd.action==="message" && (!!cmd.handle || !!ledger.session(cmd.target)));
   const record = (cmd,status,text,receipt,close=false) =>
     ledger.append(cmd.id,status,text,close,undefined,{updatedAt:clock(),...receipt});
@@ -287,6 +287,19 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     catch { uncertain(cmd,"Could not verify the approved session before delivery."); }
   }
   async function dispatch(cmd,issue,discoveryBatch) {
+    if (cmd.action==="maintain-strigoi") return maintenance ? maintenance.dispatch(cmd,issue) :
+      reject(cmd,"Strigoi maintenance through 501 is not enabled on this relay.");
+    if (cmd.action==="dot-decision" && ledger.get(cmd.requestId)?.command.action==="maintain-strigoi") {
+      try {
+        if (!maintenance) throw new Error("Maintenance disabled");
+        const status=await maintenance.decide(cmd,issue);
+        return completed(cmd,{requestId:cmd.requestId,status});
+      } catch {
+        return ledger.maintenance(cmd.requestId)?.approval?.decisionId===cmd.id
+          ? uncertain(cmd,"Maintenance outcome unknown. Follow the original request.")
+          : reject(cmd,"Decision was not verified or the request is no longer pending.");
+      }
+    }
     if (cmd.action==="dot-decision") {
       if (!settings.dot || !reviewDot) return reject(cmd,"No paired Dot approval channel.");
       let status;
@@ -314,6 +327,10 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     if (cmd.action==="models") return completed(cmd,await discovery(settings,deck,cmd,discoveryBatch));
     if (cmd.action==="result") {
       const past=ledger.get(cmd.requestId);
+      if (past?.command.action==="maintain-strigoi") {
+        const last=past.events.at(-1)?.packet;
+        return completed(cmd,{requestId:cmd.requestId,status:last?.status??"unconfirmed",text:last?.text});
+      }
       const p=past?.command.target && mine(past.command.target);
       if (!belongs(past,p))
         return reject(cmd,"No direct request with that ID.");
@@ -374,6 +391,7 @@ export function createDirect({settings,config,ledger,deck,api,clock=Date.now,war
     await deliver(p,cmd,issue);
   }
   async function collect() {
+    try { await maintenance?.collect(); } catch { warn("maintenance"); }
     let rows;
     const pending=ledger.unfinished();
     answers.closeFinished(new Set(pending.map(e=>e.command.id)));

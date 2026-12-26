@@ -9,6 +9,8 @@ const check = ok => { if (!ok) throw new Error("Unverified 501 decision"); };
 const hash = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 const protocol = "cyberdeck-dot-orc-v1";
 export const launchProtocol = "cyberdeck-dot-launch-v2";
+export const maintenanceProtocol = "cyberdeck-dot-maintain-v1";
+const bound = p => p===launchProtocol || p===maintenanceProtocol;
 export const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const isId = v => typeof v==="string" && uuid.test(v);
 const channelOK = value => ["text","voice-transcript"].includes(value);
@@ -23,6 +25,12 @@ export function launchFields(cmd) {
   }
   return Object.keys(cmd).length===fields.length && fields.every(k=>Object.hasOwn(cmd,k));
 }
+// The operator chooses explicitly whether other sessions may end.
+export function maintainFields(cmd) {
+  return Object.keys(cmd).sort().join()==="action,approval,conversationId,id,kind,stopOtherSessions" &&
+    cmd.action==="maintain-strigoi" && cmd.approval==="paired" && isId(cmd.conversationId) &&
+    typeof cmd.stopOtherSessions==="boolean";
+}
 const digest = /^[a-f0-9]{64}$/;
 const millis = n => Number.isSafeInteger(n) && n > 0;
 const rawKey = key => key.export({type:"spki",format:"der"}).toString("base64url");
@@ -33,7 +41,7 @@ const briefHash = c => hash([c.kind,c.id,c.action,c.target,c.workspace,c.provide
 // workspace policy, issue number or expiry must never authorize the real plan.
 const decisionBytes = (d,summary) => Buffer.from(JSON.stringify(
   [summary.protocol,d.id,d.requestId,d.challenge,d.quote,d.issuedAt,
-    ...(summary.protocol===launchProtocol ? [d.channel,d.conversationId,d.keyId,d.expiresAt] : []),
+    ...(bound(summary.protocol) ? [d.channel,d.conversationId,d.keyId,d.expiresAt] : []),
     Object.keys(summary).sort().map(k=>[k,summary[k]])]),"utf8");
 
 export function pairedKey(pair) {
@@ -79,9 +87,25 @@ export function challengeFor(config, issue, command, plan) {
     ...(paired?[config.direct.brokerSocket,pair.armedAt,plan.name]:[])])};
 }
 
+// Name what will end. The hash also covers the full session list and the exact
+// broker and resident, which the relay compares again before it acts.
+export function maintenanceChallenge(config,issue,command,plan) {
+  const pair=config.direct.dot;
+  const key=pairedKey(pair);
+  const created=Date.parse(issue.createdAt);
+  check(millis(config.repoId) && millis(config.ownerId) && created>=pair.armedAt
+    && maintainFields(command) && command.id===plan.id
+    && (plan.others.length===0 || command.stopOtherSessions));
+  const summary={protocol:maintenanceProtocol,keyId:keyId(key),requestId:command.id,issue:issue.number,
+    operation:"rebuild-and-restart",keeps:"strigoi",stopOtherSessions:command.stopOtherSessions,
+    stoppingCount:plan.others.length,stopping:plan.others.slice(0,20).map(o=>o.label),
+    conversationId:command.conversationId,expiresAt:created+900_000};
+  return {...summary,challenge:hash([summary,config.repoId,config.ownerId,issue.issueId,pair.armedAt,plan])};
+}
+
 export function isDecision(d) {
   return d?.kind === "cyberdeck-pilot-v1" && d.action === "dot-decision"
-    && (d.protocol===launchProtocol
+    && (bound(d.protocol)
       ? Object.keys(d).sort().join()==="action,challenge,channel,conversationId,expiresAt,id,issuedAt,keyId,kind,protocol,quote,requestId,signature"
         && channelOK(d.channel) && isId(d.conversationId) && millis(d.expiresAt)
         && typeof d.keyId==="string" && digest.test(d.keyId)
@@ -97,11 +121,12 @@ export function verifyDecision({config,decision,issue,pending,plan,now}) {
     && JSON.stringify(JSON.parse(issue.body)) === JSON.stringify(decision));
   const approval = pending.events.at(-1);
   check(approval?.packet.status === "approval" && !approval.close && approval.sent);
-  const summary = challengeFor(config,pending.issue,pending.command,plan);
+  const summary = (pending.command.action==="maintain-strigoi" ? maintenanceChallenge : challengeFor)(
+    config,pending.issue,pending.command,plan);
   const issued = decision.issuedAt, posted = Date.parse(issue.createdAt);
   const expiresAt=Math.min(issued+120_000,summary.expiresAt);
-  const paired=summary.protocol===launchProtocol;
-  check(paired ? decision.protocol===launchProtocol && decision.conversationId===summary.conversationId &&
+  const paired=bound(summary.protocol);
+  check(paired ? decision.protocol===summary.protocol && decision.conversationId===summary.conversationId &&
     decision.keyId===summary.keyId && decision.expiresAt===expiresAt : !decision.protocol);
   check(approval.packet.text === JSON.stringify(summary) && decision.requestId === pending.command.id
     && decision.challenge === summary.challenge && issued >= Date.parse(pending.issue.createdAt)
@@ -116,7 +141,37 @@ export function verifyDecision({config,decision,issue,pending,plan,now}) {
 
 // The signing key identifies the paired Dot, which must check the actual user
 // response in its own conversation. Never source the quote from queue content.
+function signMaintenance(privateKey,input,now) {
+  const {command,approval,quote,channel,conversationId}=input;
+  const key=createPublicKey(privateKey);
+  check(Object.keys(input).sort().join()==="approval,channel,command,conversationId,quote"
+    && maintainFields(command) && command.kind==="cyberdeck-pilot-v1" && isId(command.id)
+    && typeof quote==="string" && /^(yes|no)[.!]?$/i.test(quote) && channelOK(channel)
+    && conversationId===command.conversationId && key.asymmetricKeyType==="ed25519"
+    && Object.keys(approval).sort().join()===
+      "challenge,conversationId,expiresAt,issue,keeps,keyId,operation,protocol,requestId,stopOtherSessions,stopping,stoppingCount"
+    && approval.protocol===maintenanceProtocol && approval.keyId===keyId(key)
+    && approval.requestId===command.id && approval.conversationId===conversationId && millis(approval.issue)
+    && approval.operation==="rebuild-and-restart" && approval.keeps==="strigoi"
+    && approval.stopOtherSessions===command.stopOtherSessions
+    && Number.isSafeInteger(approval.stoppingCount) && approval.stoppingCount>=0
+    && (approval.stoppingCount===0 || command.stopOtherSessions)
+    && Array.isArray(approval.stopping) && approval.stopping.every(s=>typeof s==="string")
+    && approval.stopping.length===Math.min(20,approval.stoppingCount)
+    && millis(approval.expiresAt) && approval.expiresAt>now && approval.expiresAt<=now+930_000);
+  return seal(privateKey,approval,{kind:"cyberdeck-pilot-v1",action:"dot-decision",id:randomUUID(),
+    requestId:command.id,challenge:approval.challenge,quote,issuedAt:now,protocol:maintenanceProtocol,
+    channel,conversationId,keyId:approval.keyId,expiresAt:Math.min(now+120_000,approval.expiresAt)});
+}
+
+function seal(privateKey,approval,d) {
+  d.signature=sign(null,decisionBytes(d,approval),privateKey).toString("base64url");
+  check(isDecision(d));
+  return d;
+}
+
 export function signDecision(privateKey,input,now=Date.now()) {
+  if (input.command?.action==="maintain-strigoi") return signMaintenance(privateKey,input,now);
   const {command,approval,quote,channel,conversationId}=input;
   check(launchFields(command) && isId(command.id) && typeof command.text==="string" &&
     typeof quote==="string" && /^(yes|no)[.!]?$/i.test(quote));
@@ -140,13 +195,10 @@ export function signDecision(privateKey,input,now=Date.now()) {
     && approval.briefHash===briefHash(command) && approval.approvalMode===(auto?"auto":"prompt")
     && (!auto || approval.sandbox==="workspace-write")
     && ["target","workspace","provider","model","effort"].every(k=>(command[k]??null)===approval[k]));
-  const d={kind:"cyberdeck-pilot-v1",action:"dot-decision",id:randomUUID(),
+  return seal(privateKey,approval,{kind:"cyberdeck-pilot-v1",action:"dot-decision",id:randomUUID(),
     requestId:command.id,challenge:approval.challenge,quote,issuedAt:now,
     ...(paired?{protocol:launchProtocol,channel,conversationId,keyId:approval.keyId,
-      expiresAt:Math.min(now+120_000,approval.expiresAt)}:{})};
-  d.signature=sign(null,decisionBytes(d,approval),privateKey).toString("base64url");
-  check(isDecision(d));
-  return d;
+      expiresAt:Math.min(now+120_000,approval.expiresAt)}:{})});
 }
 
 function main([mode,file,...extra]) {

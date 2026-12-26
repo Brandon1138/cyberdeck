@@ -64,6 +64,11 @@ use the ordinary operator entry point. The operator CLI remains available direct
 same flags and no `--resident-session`. Both paths use the private local socket and request-scoped
 operator proof. This design assumes a trusted local user account.
 
+### From a phone
+
+The [501 relay](../contrib/workspace-operator/PILOT.md#restart-cyberdeck-from-chat) can run the
+operator command after a signed yes in chat. It uses the same request ID, checks and receipts.
+
 ### Other live sessions
 
 By default any other live session holds the operation. When the operator's request accepts that
