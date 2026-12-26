@@ -38,11 +38,23 @@ prebuilt broker. It verifies the original is usable after failure, rejects an un
 caller with the right session ID, initiates a replacement from the fixture provider, checks
 a repeated request and requires a fresh PTY reply from the original generation.
 
+To test an upgrade, set `CYBERDECK_TEST_PREVIOUS_BROKER` to an absolute path to a
+trusted, distinct, supervisor-capable binary when running `prove-strigoi-cli.mjs`.
+The harness copies that executable into its private launcher. It checks the original
+digest after a failed build and the candidate digest after the successful handoff.
+The default run uses the same binary for both stages.
+
+The same harness then starts a second live session and restarts the private broker through the
+501 relay, with a signed decision and an in-memory queue. It checks that the request is refused
+without `stopOtherSessions`, that the second session ends, and that the resident keeps its
+process, session and launch record.
+
 The second harness pairs synthetic keys and a simulated issue queue with the real local broker.
 It covers both roles with both text and voice-transcript approval, altered-channel refusal,
 reopened ledgers, direct follow-up, exact results and duplicate prevention. It never uses an
 installed relay, a real account or a microphone.
 
 These are isolated acceptance checks. A successful run does not certify a production installation,
-a live voice channel, an authenticated phone session, an upgrade between different versions or
-an operating system reboot. See the [operator procedure](strigoi-maintenance.md).
+a live voice channel, an authenticated phone session or an operating system reboot.
+An upgrade run covers only the two tested binaries with fixture data.
+See the [operator procedure](strigoi-maintenance.md).

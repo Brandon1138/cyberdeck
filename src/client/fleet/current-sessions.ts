@@ -10,7 +10,7 @@ import { sectionPath } from "./list-groups.js";
 import type { FleetThread } from "./state.js";
 
 /** One hierarchy across views; no provider I/O or inference of task success. */
-export function currentSessionRows(snapshot: FleetSnapshot, state: FleetState): FleetListRow[] {
+export function currentSessionRows(snapshot: FleetSnapshot, state: FleetState, stopId?: string): FleetListRow[] {
   const rows: FleetListRow[] = [{ kind: "views" }];
   const view = state.listView ?? "live";
   const filter = state.projectFilter?.replace(/\/$/u, "");
@@ -56,7 +56,7 @@ export function currentSessionRows(snapshot: FleetSnapshot, state: FleetState): 
       if (!collapsed) emitNodes(children, depth + 1, key, [...ancestors, key]);
     }
   };
-  for (const group of sessionTree(snapshot, view === "live")) {
+  for (const group of sessionTree(snapshot, view === "live", stopId)) {
     const nodes = group.nodes.flatMap(scopedNode).filter(matches);
     if (!nodes.length) continue;
     const members = nodes.flatMap(n => n.members).filter(inScope);

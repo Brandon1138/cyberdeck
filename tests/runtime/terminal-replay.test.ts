@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { frameInputReady, terminalComposerState } from "../../src/runtime/composer-state.js";
+import { plainTerminalText } from "../../src/domain/terminal-replay.js";
 import {
   compactTerminalResult,
   providerTerminalActivity,
@@ -76,6 +78,18 @@ describe("terminal replay semantics", () => {
     ]) {
       expect(providerTerminalActivity(provider, redraw([prose]))).toBe("unknown");
     }
+  });
+
+  it.each([
+    ["gpt-5.6-sol high · ~/work", true],
+    ["GPT-6.3 Astra persistent · /Users/x", true],
+    ["GPT-6.3 Astra persistent", false],
+    ["GPT-6.3 is the best model at high · /Users/x", false],
+  ] as const)("reads a Codex prompt above the footer %s", (footer, ready) => {
+    const replay = `\u001b]0;x\u0007\u001b[2J\u001b[H› Ask Codex to do anything\r\n────────\r\n  ${footer}\r\n  ← for agents · ? for shortcuts`;
+    expect(providerTerminalActivity("codex", replay) === "awaiting-input").toBe(ready);
+    expect(terminalComposerState("codex", replay).occupied).toBe(false);
+    expect(frameInputReady("codex", plainTerminalText(replay))).toBe(ready);
   });
 
   it.each(["codex", "claude"] as const)("does not borrow Cursor's idle wording for %s", (provider) => {

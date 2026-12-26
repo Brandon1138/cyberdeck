@@ -180,7 +180,8 @@ Fleet controls:
 - `Esc`: close an active picker/edit mode or clear a draft. It never exits Fleet.
 - The first `Ctrl+X` on any selected thread is always the stop step, including a thread already
   displayed as `Done`. On an orchestrator, it stops the orchestrator and every owned worker while
-  keeping all thread history available.
+  keeping all thread history available. Fleet stays on the current tab. In the Live tree, the
+  selected row shows its final status in place until you move away. You can find it again in History.
 - After that stop step, `Ctrl+X` on a terminal thread or fully stopped orchestrator tree shows the
   exact red deletion confirmation. Press `Ctrl+X` once more to delete the thread or tree leaf-first.
 - `Ctrl+C` twice consecutively: leave Fleet. The first press shows a red inline confirmation near the

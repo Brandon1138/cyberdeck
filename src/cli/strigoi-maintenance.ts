@@ -5,6 +5,8 @@ export interface MaintenanceRequest {
   residentRequest?: import("./strigoi-maintenance-resident.js").ResidentRequest;
   requestId: string;
   action: "rebuild-and-restart" | "abort" | "status";
+  /** The operator accepts that every session except the resident ends with the old broker. */
+  stopOtherSessions?: boolean;
 }
 
 export interface MaintenanceReport {
@@ -29,6 +31,7 @@ export const MaintenanceJournal = z.strictObject({
   requestId: z.uuid(),
   scope: z.hash("sha256"),
   residentRequestDigest: z.hash("sha256").optional(),
+  stopOtherSessions: z.literal(true).optional(),
   previousBrokerPid: pid,
   previousStamp: z.string().min(1).max(512),
   original: image,
@@ -125,25 +128,27 @@ function sameResident(a: Journal["resident"], b: z.infer<typeof identity>): bool
   return a.sessionId === b.sessionId && a.incarnation === b.incarnation && a.generation === b.generation;
 }
 
-async function checkImpact(client: BrokerChannel, record: Pick<Journal, "resident" | "previousBrokerPid">) {
+async function checkImpact(client: BrokerChannel, record: Pick<Journal, "resident" | "previousBrokerPid" | "stopOtherSessions">) {
   const rows = await rpc(client, "session.list", sessions);
   const own = rows.filter(row => row.id === record.resident.sessionId);
   requireProof(own.length === 1 && own[0]?.generation === record.resident.generation && own[0].pid === record.resident.providerPid
     && own[0].executionState === "active" && own[0].exitCode === null, "Resident session evidence missing or changed");
-  requireProof(rows.every(row => row.id === record.resident.sessionId ||
+  requireProof(record.stopOtherSessions || rows.every(row => row.id === record.resident.sessionId ||
     (row.executionState !== "active" && row.executionState !== "starting" &&
       (row.executionState !== "errored" || row.exitCode !== null))), "Another session may be live");
   const status = await rpc(client, "broker.status", broker);
-  requireProof(status.pid === record.previousBrokerPid && status.workers.activeWorkers === 0,
-    "Broker changed or has active workers");
+  requireProof(status.pid === record.previousBrokerPid
+    && (record.stopOtherSessions || status.workers.activeWorkers === 0), "Broker changed or has active workers");
 }
 
 async function maintenance(client: BrokerChannel, record: Journal, action: "prepare" | "status" | "abort" | "adopt"): Promise<Proof> {
   const raw = await rpc(client, "strigoi.maintenance", z.unknown(), {
     action, requestId: record.requestId,
-    ...(action === "prepare" ? { approval: { kind: "operator-request", quote: record.residentRequestDigest
-      ? "Strigoi operator request digest " + record.residentRequestDigest
-      : "cyberdeck strigoi maintain --confirm-rebuild-and-restart" } } : {}),
+    ...(action === "prepare" ? { ...(record.stopOtherSessions && { stopOtherSessions: true }),
+      approval: { kind: "operator-request", quote: record.residentRequestDigest
+        ? "Strigoi operator request digest " + record.residentRequestDigest
+        : "cyberdeck strigoi maintain --confirm-rebuild-and-restart"
+          + (record.stopOtherSessions ? " --stop-other-sessions" : "") } } : {}),
   });
   const denied = refusal.safeParse(raw);
   if (record.step === "preparing" && denied.success && denied.data.requestId === record.requestId
@@ -242,6 +247,10 @@ export async function maintain(request: MaintenanceRequest, host: MaintenanceHos
       requireProof(record.residentRequestDigest === origin.digest, "Operator request changed during maintenance");
       proveCaller(record.resident);
     }
+    // A retry can neither widen nor narrow what the recorded request may stop.
+    requireProof(!record || request.action !== "rebuild-and-restart"
+      || (record.stopOtherSessions ?? false) === (request.stopOtherSessions ?? false),
+    "This request was recorded with a different --stop-other-sessions choice");
     const previous = terminalStep.safeParse(record?.step);
     if (record && previous.success) return result(record, previous.data);
     if (!record) {
@@ -252,11 +261,13 @@ export async function maintain(request: MaintenanceRequest, host: MaintenanceHos
       const previousStamp = host.processStamp(previousBrokerPid, original);
       const before = await inspect(client);
       proveCaller(before);
-      await checkImpact(client, { previousBrokerPid, resident: before });
+      await checkImpact(client, { previousBrokerPid, resident: before,
+        ...(request.stopOtherSessions && { stopOtherSessions: true }) });
       const backup = host.preflight(original);
       requireProof(backup.digest === original.digest && backup.inode !== original.inode, "Known-good backup missing");
       record = { version: 1, requestId: request.requestId, scope: host.scope, original, backup,
         ...(origin && { residentRequestDigest: origin.digest }),
+        ...(request.stopOtherSessions && { stopOtherSessions: true }),
         previousBrokerPid, previousStamp, resident: before, step: "preparing", rollback: false };
       checkOriginal(host, record);
       host.save(record);
@@ -400,7 +411,9 @@ export async function maintain(request: MaintenanceRequest, host: MaintenanceHos
     // Archive a definite refusal only after proving the old resident is still
     // available. Keep unknown outcomes pending, including a lost prepare reply.
     if (request.action !== "status" && record?.step === "preparing" && client &&
-      (error instanceof PreparationRefused || (error instanceof RpcError && error.code === "METHOD_NOT_FOUND"))) {
+      (error instanceof PreparationRefused || (error instanceof RpcError
+        // The broker validates the whole request before it reserves anything. An older one rejects the unknown flag here.
+        && ["METHOD_NOT_FOUND", "INVALID_REQUEST"].includes(error.code)))) {
       try {
         await confirmAvailability(client, record, record.previousBrokerPid);
         checkOriginal(host, record);

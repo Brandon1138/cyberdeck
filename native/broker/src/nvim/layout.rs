@@ -159,7 +159,7 @@ pub async fn rebalance_nvim_window(
     }
     let commands = panes
         .iter()
-        .map(|p| format!("{}\t{}\t{}", p.pane_id, u8::from(p.dead), p.start_command))
+        .map(|p| format!("{} {} {}", p.pane_id, u8::from(p.dead), p.start_command))
         .collect::<Vec<_>>()
         .join("\n");
     let known = ids

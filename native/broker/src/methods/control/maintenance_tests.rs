@@ -93,6 +93,44 @@ async fn paired_broker_maintenance_restarts_without_replacement() {
         maintenance(&reg, &conn, req, "prepare").await["reason"],
         "other-live-sessions"
     );
+    // The operator can accept losing the others. Aborting must then hand the
+    // resident back even though those sessions are still running.
+    let accepted = Uuid::new_v4();
+    permit(root, accepted);
+    let scoped = json!({"action":"prepare","requestId":accepted,"stopOtherSessions":true,
+        "approval":{"kind":"operator-request","quote":"test"}});
+    let mut late = scoped.clone();
+    late["action"] = "status".into();
+    late.as_object_mut().unwrap().remove("approval");
+    assert_eq!(
+        rpc(&reg, &conn, "strigoi.maintenance", late)
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_REQUEST"
+    );
+    let detached = rpc(&reg, &conn, "strigoi.maintenance", scoped.clone())
+        .await
+        .unwrap();
+    assert_eq!(detached["phase"], "detached", "{detached}");
+    assert_eq!(
+        rpc(&reg, &conn, "strigoi.maintenance", scoped)
+            .await
+            .unwrap(),
+        detached
+    );
+    // A replay without the choice cannot narrow what was already recorded.
+    assert_eq!(
+        maintenance(&reg, &conn, accepted, "prepare").await["reason"],
+        "identity-mismatch"
+    );
+    assert_eq!(maintenance(&reg, &conn, accepted, "status").await, detached);
+    let returned = maintenance(&reg, &conn, accepted, "abort").await;
+    assert_eq!(returned["phase"], "aborted", "{returned}");
+    assert_eq!(
+        maintenance(&reg, &conn, accepted, "status").await["phase"],
+        "aborted"
+    );
     live.remove(&other);
     let target = json!({"sessionId":id});
     rpc(&reg, &conn, "session.attach", target.clone())
@@ -198,5 +236,77 @@ async fn paired_broker_maintenance_restarts_without_replacement() {
         call(&reg, "strigoi.inspect", json!({})).await.unwrap()["state"]["desired"],
         "suspended"
     );
+    close(reg).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepted_maintenance_shuts_down_past_other_sessions_and_keeps_the_resident() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    files::ensure_private_directory(root).unwrap();
+    let _fixture = resident::paired::enable(root);
+    let reg = open(root).await;
+    start(&reg).await;
+    call(
+        &reg,
+        "strigoi.configure",
+        json!({"provider":"codex","cwd":root,"model":"gpt-5.6-sol"}),
+    )
+    .await
+    .unwrap();
+    eventually("resident launch", async || {
+        call(&reg, "strigoi.inspect", json!({})).await.unwrap()["readiness"] == "passive"
+    })
+    .await;
+    let before = call(&reg, "strigoi.inspect", json!({})).await.unwrap();
+    let (mut conn, _rx) = Connection::new();
+    let (peer, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+    conn.operator_peer = resident::peer(&peer);
+    let live = reg.runtime().unwrap();
+    let other = Uuid::new_v4().to_string();
+    live.insert(
+        json!({"id":other,"executionState":"active","exitCode":null}),
+        false,
+    )
+    .unwrap();
+    let req = Uuid::new_v4();
+    permit(root, req);
+    // A resident still settling after launch refuses without reserving anything,
+    // so the same request can simply be repeated.
+    let mut proof = json!(null);
+    for _ in 0..200 {
+        proof = rpc(
+            &reg,
+            &conn,
+            "strigoi.maintenance",
+            json!({"action":"prepare","requestId":req,"stopOtherSessions":true,
+                "approval":{"kind":"operator-request","quote":"test"}}),
+        )
+        .await
+        .unwrap();
+        if proof["reason"] != "resident-busy" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(proof["phase"], "detached", "{proof}");
+    // Shutdown rereads the recorded choice while the other session still runs.
+    assert_eq!(
+        rpc(&reg, &conn, "broker.shutdown", json!({}))
+            .await
+            .unwrap()["shuttingDown"],
+        true
+    );
+    live.remove(&other);
+    drop(live);
+    close(reg).await;
+    let reg = open(root).await;
+    start(&reg).await;
+    let adopted = maintenance(&reg, &conn, req, "adopt").await;
+    assert_eq!(adopted["phase"], "attached", "{adopted}");
+    let after = call(&reg, "strigoi.inspect", json!({})).await.unwrap();
+    assert_eq!(after["ownership"], "owned");
+    assert_eq!(after["runtime"]["pid"], before["runtime"]["pid"]);
+    assert_eq!(after["runtime"]["id"], before["runtime"]["id"]);
     close(reg).await;
 }

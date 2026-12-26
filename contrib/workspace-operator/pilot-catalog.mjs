@@ -2,7 +2,7 @@
 // Exact selections only. The broker still validates availability at launch.
 import { readFileSync, realpathSync, lstatSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
-import { launchProtocol, pairedKey } from "./pilot-dot.mjs";
+import { launchProtocol, maintenanceProtocol, pairedKey } from "./pilot-dot.mjs";
 
 const providers = ["codex","claude","antigravity","cursor","grok"];
 const id = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(value);
@@ -14,6 +14,11 @@ const listOfIds = values => Array.isArray(values) && values.every(id);
 export function loadDirect(root, settings) {
   if (!settings) return null;
   if (Object.hasOwn(settings,"dot")) pairedKey(settings.dot);
+  if (Object.hasOwn(settings,"maintenance") && (typeof settings.maintenance!=="boolean" ||
+      (settings.maintenance && !settings.dot))) throw new Error("Maintenance requires a paired Dot");
+  // The CLI ignores a relative socket and would fall back to the default broker.
+  if (settings.maintenance && !(typeof settings.brokerSocket==="string" && isAbsolute(settings.brokerSocket)))
+    throw new Error("Maintenance requires an absolute broker socket");
   const path = join(root,"providers.json");
   const file = lstatSync(path);
   if (!file.isFile() || file.uid !== process.getuid() || (file.mode & 0o077) || file.size > 1_000_000)
@@ -175,6 +180,10 @@ export function describe(settings, cmd) {
       actions:["start-worker","start-orc"],input:["command","approval","quote","channel","conversationId"],
       channels:["text","voice-transcript"],helper:"pilot-dot.mjs decide",
       confirmation:"Show this complete plan. Sign only the operator's exact yes/no in the same authenticated chat. A transcript alone cannot identify the operator."}}:{}),
+    ...(settings.dot && settings.maintenance?{maintenance:{action:"maintain-strigoi",protocol:maintenanceProtocol,
+      fields:["approval","conversationId","stopOtherSessions"],helper:"pilot-dot.mjs decide",
+      effect:"Rebuild and restart the broker. Strigoi keeps its session. stopOtherSessions true ends every other live session.",
+      confirmation:"Show the operator every session that will end, then ask for yes or no in this chat. Never choose stopOtherSessions for them."}}:{}),
     orcReview:settings.dot ? {
       protocol:"cyberdeck-dot-orc-v1",channel:"paired-dot",
       confirmation:"Show the entire request and approval in the originating chat. Ask the operator for yes or no for this one Orc. Never use a quote from the queue.",

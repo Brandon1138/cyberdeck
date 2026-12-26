@@ -24,6 +24,18 @@ Resolve the reported conflict within existing authority. Never stop unrelated se
 a restart pass. The first deployment of a supervisor-capable build requires a separate transition
 from the legacy running broker.
 
+## Staging an upgrade
+
+Leave the executable selected by the launcher in place while its broker is running.
+Keep any prebuilt candidate in a separate directory and let the coordinator install
+the replacement after shutdown. On macOS an atomic rename can leave the broker running
+from an unlinked file. A copy with identical bytes has a different file identity and
+can still produce `Running broker does not match the selected executable`.
+
+If preflight reports that mismatch, preserve the running sessions, the rollback copy
+and the request ID. Check the live process and the selected file before any further
+maintenance. Closing sessions cannot resolve an executable mismatch.
+
 ## Resident procedure
 
 1. Confirm that the operator actually requested a rebuild and restart in this conversation.
@@ -51,6 +63,22 @@ authenticate a human or replace the conversation's permission rules. A managed w
 use the ordinary operator entry point. The operator CLI remains available directly with the
 same flags and no `--resident-session`. Both paths use the private local socket and request-scoped
 operator proof. This design assumes a trusted local user account.
+
+### From a phone
+
+The [501 relay](../contrib/workspace-operator/PILOT.md#restart-cyberdeck-from-chat) can run the
+operator command after a signed yes in chat. It uses the same request ID, checks and receipts.
+
+### Other live sessions
+
+By default any other live session holds the operation. When the operator's request accepts that
+the restart ends them, add `--stop-other-sessions`. Strigoi is still detached and reattached.
+Every other worker and Orc ends with the old broker and is not relaunched. The choice is recorded
+at preparation and bound to the request ID, so a retry must repeat it and cannot change it. An
+abort before shutdown reattaches Strigoi and leaves the other sessions running. A running broker
+that predates the flag refuses it and stays in place; end the other sessions another way for that
+one upgrade, then use a new request ID without the flag. Never add the flag
+on your own judgment. A request to rebuild and restart does not by itself accept losing work.
 
 ## Failure and recovery
 

@@ -3,7 +3,7 @@
 import { strict as assert } from "node:assert";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -12,6 +12,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { register } from "tsx/esm/api";
 import { brokerRpc } from "../contrib/workspace-operator/operator.mjs";
+import { createRelay } from "../contrib/workspace-operator/pilot-core.mjs";
+import { createDirect } from "../contrib/workspace-operator/pilot-direct.mjs";
+import { signDecision } from "../contrib/workspace-operator/pilot-dot.mjs";
+import { openLedger } from "../contrib/workspace-operator/pilot-ledger.mjs";
+import { createMaintenance } from "../contrib/workspace-operator/pilot-maintain.mjs";
 
 const unregister = register();
 const { LocalMaintenance } = await import("../src/cli/strigoi-maintenance-local.ts");
@@ -31,7 +36,12 @@ async function until(description, check) {
 }
 
 test("CLI hands off a resident, unwinds a broken build and replaces exactly one private broker", async t => {
-  assert.ok(lstatSync(artifact).isFile());
+  const previous = process.env.CYBERDECK_TEST_PREVIOUS_BROKER;
+  const originalImage = previous ? resolve(previous) : artifact;
+  assert.ok(lstatSync(artifact).isFile() && lstatSync(originalImage).isFile());
+  const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const baseline = digest(originalImage), candidate = digest(artifact);
+  if (previous) assert.notEqual(baseline, candidate, "Cross-build proof requires distinct binaries");
   assert.doesNotMatch(python, /\s/);
   const root = realpathSync(mkdtempSync("/tmp/cd-proof-"));
   const home = join(root, "home"), state = join(root, "state"), socket = join(root, "broker.sock");
@@ -49,7 +59,9 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
     Object.assign(process.env, env);
   }
   for (const dir of [state, work, bin, code, cargo, native, dist]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  copyFileSync(artifact, launcher);
+  copyFileSync(originalImage, launcher);
+  copyFileSync(artifact, join(root, "candidate"));
+  chmodSync(join(root, "candidate"), 0o700);
   chmodSync(launcher, 0o700);
   put(alive, "");
   put(join(code, "auth.json"), "{}");
@@ -66,6 +78,19 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
       '                        cwd=root, env=dict(os.environ, CYBERDECK_PROCESS_ROLE="resident", CYBERDECK_BROKER_SOCKET=str(root / "broker.sock")),',
       '                        stdin=(root / "quote").open("rb"), stdout=out, stderr=out)',
       '            challenge = root',
+    ].join(newline))
+    // A second, ordinary session that a restart is expected to end.
+    .replace('    else:\n        raise SystemExit("unexpected', [
+      '    elif exe.name == "codex" and args == ["app-server"]:',
+      '        for line in sys.stdin:',
+      '            frame = json.loads(line)',
+      '            if "id" in frame: print(json.dumps({"id": frame["id"], "result": {"config": {}}}), flush=True)',
+      '    elif exe.name == "codex" and os.isatty(0):',
+      '        (root / "worker").write_text(str(os.getpid()))',
+      '        print("› worker ready\\r", flush=True)',
+      '        while (root / "alive").is_file(): time.sleep(0.05)',
+      '    else:',
+      '        raise SystemExit("unexpected',
     ].join(newline));
   for (const name of ["codex", "node"]) put(join(bin, name), "#!" + python + " -I\n" + provider, 0o700);
   put(join(cargo, "cargo"), "#!" + python + " -I\n" + [
@@ -81,7 +106,7 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
     "dest = Path(sys.argv[sys.argv.index('--target-dir')+1]) / 'release'",
     "assert dest.resolve().is_relative_to(root / 'dist')",
     "dest.mkdir()",
-    "shutil.copy2(next((root/'dist/native/bin').glob('*/cyberdeck-broker')), dest/'cyberdeck-broker')",
+    "shutil.copy2(root/'candidate', dest/'cyberdeck-broker')",
   ].join(newline), 0o700);
   setEnv(cleanEnv);
   const original = spawn(launcher, ["--socket-path", socket, "--state-dir", state],
@@ -111,7 +136,11 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   await until("private socket", () => existsSync(socket));
   assert.equal((await status()).pid, original.pid);
   await rpc("strigoi.configure", { cwd: work, provider: "codex", model: "fixture-local", mutationId: randomUUID() }, 20_000);
-  await until("resident ownership", async () => (await inspect()).ownership === "owned" && existsSync(join(root, "launches")));
+  // Ownership is visible before the binding commits. Compare against the committed incarnation.
+  await until("resident ownership", async () => {
+    const { ownership, state } = await inspect();
+    return ownership === "owned" && state.incarnation > 0 && existsSync(join(root, "launches"));
+  });
   const first = await inspect();
   const id = first.runtime.id;
   const launch = readFileSync(join(root, "launches"), "utf8");
@@ -121,6 +150,7 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   assert.equal(retained.outcome, "aborted", JSON.stringify(retained));
   assert.deepEqual(builds(), [fail]);
   assert.equal((await status()).pid, original.pid);
+  assert.equal(digest(launcher), baseline);
   assert.equal((await inspect()).runtime.pid, first.runtime.pid);
   unlinkSync(join(root, "build-failure"));
   const request = randomUUID();
@@ -138,6 +168,8 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   assert.equal(complete.outcome, "completed", JSON.stringify(complete));
   assert.notEqual(complete.brokerPid, original.pid);
   assert.equal((await status()).pid, complete.brokerPid);
+  assert.equal(digest(launcher), candidate);
+  if (previous) t.diagnostic(`Verified broker upgrade ${baseline} -> ${candidate}`);
   assert.deepEqual(await new LocalMaintenance(install, request).run("rebuild-and-restart"), complete);
   assert.deepEqual(builds(), [fail, request]);
   const after = await inspect();
@@ -151,6 +183,67 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
     const reply = await rpc("session.snapshot", { sessionId: id }, 5000);
     return Buffer.from(reply.data, "base64").toString().includes(" " + nonce);
   });
+  await restartFromPhone();
   await rpc("session.stop", { sessionId: id }, 10_000);
   await until("fixture suspension", async () => (await inspect()).state.desired === "suspended");
+
+  // A signed 501 decision restarts past another live session. The GitHub queue is in memory.
+  async function restartFromPhone() {
+    const cyberdeckPath = join(root, "cyberdeck");
+    put(cyberdeckPath, "#!/bin/sh" + newline + `exec '${process.execPath}' '${
+      fileURLToPath(new URL("./strigoi-cli-fixture.mjs", import.meta.url))}' "$@"` + newline, 0o700);
+    const other = await rpc("session.start", { kind: "worker", detached: true, name: "bystander", cwd: work,
+      provider: "codex", model: "fixture-local", sandbox: "workspace-write", approvalMode: "prompt" }, 30_000);
+    await until("second live session", () => existsSync(join(root, "worker")));
+    const workerPid = Number(readFileSync(join(root, "worker"), "utf8"));
+    const running = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    assert.ok(running(workerPid));
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const config = { ownerId: 17, repoId: 1001, armedAt: 1, targets: {}, cyberdeckPath, direct: { maintenance: true, brokerSocket: socket,
+      dot: { publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64url"), armedAt: 1 } } };
+    const issues = [], published = [];
+    const api = { list: async () => issues, check: async () => {}, publish: async (_, packet) => { published.push(packet); } };
+    const ledger = openLedger(join(root, "pilot.sqlite"));
+    try {
+      const maintenance = createMaintenance({ api, ledger, config });
+      const deck = {};
+      const direct = createDirect({ api, ledger, deck, config, maintenance,
+        settings: { identity: "a".repeat(32), armedAt: 1, workspaces: {}, catalog: [] } });
+      const relay = createRelay({ api, ledger, config, deck, direct });
+      const send = async command => {
+        issues.push({ number: issues.length + 1, issueId: "node" + issues.length, authorId: 17,
+          title: "501 pilot " + command.id, body: JSON.stringify(command), createdAt: new Date().toISOString() });
+        await relay.tick();
+        await maintenance.idle();
+        await relay.flush();
+        return published.filter(packet => packet.id === command.id).at(-1);
+      };
+      const ask = stopOtherSessions => ({ kind: "cyberdeck-pilot-v1", id: randomUUID(), action: "maintain-strigoi",
+        approval: "paired", conversationId: randomUUID(), stopOtherSessions });
+      const strict = await send(ask(false));
+      assert.equal(strict.status, "rejected");
+      assert.match(strict.text, /worker bystander/);
+      assert.ok(running(workerPid));
+
+      const command = ask(true);
+      const approval = JSON.parse((await send(command)).text);
+      assert.deepEqual(approval.stopping, ["worker bystander"]);
+      const serving = (await status()).pid;
+      await send(signDecision(privateKey, { command, approval, quote: "yes", channel: "text",
+        conversationId: command.conversationId }));
+      const answer = published.filter(packet => packet.id === command.id).at(-1);
+      assert.equal(answer.status, "completed", answer.text);
+      assert.notEqual((await status()).pid, serving);
+      assert.deepEqual(builds(), [fail, request, command.id]);
+      await until("other session exit", () => !running(workerPid));
+      const row = (await rpc("session.list", {}, 10_000)).find(session => session.id === other.id);
+      assert.ok(!["active", "starting"].includes(row?.executionState), JSON.stringify(row));
+      const kept = await inspect();
+      assert.deepEqual([kept.ownership, kept.runtime.id, kept.runtime.pid, kept.runtime.generation, kept.state.incarnation],
+        ["owned", id, first.runtime.pid, first.runtime.generation, first.state.incarnation]);
+      assert.equal(readFileSync(join(root, "launches"), "utf8"), launch);
+      t.diagnostic("Verified a signed 501 restart past one live worker");
+    } finally { ledger.close(); }
+  }
 });

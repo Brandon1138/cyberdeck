@@ -13,11 +13,15 @@ export function registerStrigoiCommands(program: Command, context: CliProgramCon
     .requiredOption("--request-id <uuid>", "unique operator request, also used to reconcile retries")
     .option("--resident-session <uuid>", "Strigoi only. Pipe the operator’s explicit request through stdin")
     .option("--confirm-rebuild-and-restart", "authorize this request, including recovery of the previous binary if startup fails")
+    .option("--stop-other-sessions", "let every other live session end with the old broker; only Strigoi is kept")
     .option("--status", "check this request without preparing, building or restarting")
     .option("--abort", "reattach to the verified running broker or start the known-good copy after confirmed shutdown")
     .action(async options => {
       if ([options.confirmRebuildAndRestart, options.status, options.abort].filter(Boolean).length !== 1) {
         throw new Error("Choose exactly one of --confirm-rebuild-and-restart, --status or --abort");
+      }
+      if (options.stopOtherSessions && !options.confirmRebuildAndRestart) {
+        throw new Error("--stop-other-sessions only applies to --confirm-rebuild-and-restart");
       }
       if (!z.uuid().safeParse(options.requestId).success) throw new Error("--request-id requires a UUID");
       const requestId = options.requestId.toLowerCase();
@@ -26,6 +30,7 @@ export function registerStrigoiCommands(program: Command, context: CliProgramCon
           options.residentSession.toLowerCase(), requestId);
       const report = await context.maintainStrigoi({
         requestId, ...(residentRequest && { residentRequest }),
+        ...(options.stopOtherSessions && { stopOtherSessions: true }),
         action: options.status ? "status" : options.abort ? "abort" : "rebuild-and-restart",
       });
       print(report);

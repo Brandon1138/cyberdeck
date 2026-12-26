@@ -173,11 +173,12 @@ describe("operator maintenance transaction", () => {
     expect(f.events).not.toContain("build");
   });
 
-  it.each(["held", "unsupported"])("archives a definite %s preparation refusal after proving original availability", async mode => {
+  it.each(["held", "unsupported", "unknown flag"])("archives a definite %s preparation refusal after proving original availability", async mode => {
     const f = fixture();
     f.faults.override = (action, value) => {
       if (action !== "prepare") return value;
       if (mode === "unsupported") throw new RpcError("METHOD_NOT_FOUND", "no maintenance");
+      if (mode === "unknown flag") throw new RpcError("INVALID_REQUEST", "private details");
       return { requestId, phase: "held", brokerPid: oldPid, ready: false, reason: "private details" };
     };
     const report = await f.request();
@@ -215,6 +216,36 @@ describe("operator maintenance transaction", () => {
     f.faults.override = (action, value) => action === "broker.status"
       ? { healthy: true, pid: oldPid, workers: { activeWorkers: 1 } } : value;
     expect((await f.request()).outcome).toBe("held");
+    expect(f.events).not.toContain("prepare");
+  });
+
+  it("replaces the broker past other sessions only when the request says so", async () => {
+    const f = fixture();
+    const prepared: unknown[] = [];
+    const connect = f.host.connect.bind(f.host);
+    f.host.connect = async () => {
+      const client = await connect();
+      const request = client.request.bind(client);
+      client.request = async (method, params, options) => {
+        if (method === "strigoi.maintenance" && (params as { action: string }).action === "prepare") prepared.push(params);
+        return request(method, params, options);
+      };
+      return client;
+    };
+    f.faults.override = (action, value) => action === "session.list" ? [row, { ...row, id: randomUUID() }]
+      : action === "broker.status" ? { ...value as object, workers: { activeWorkers: 4 } } : value;
+    const request = { requestId, action: "rebuild-and-restart" as const };
+    expect(await maintain({ ...request, stopOtherSessions: true }, f.host)).toMatchObject({ outcome: "completed", ...resident });
+    expect(prepared).toEqual([{ action: "prepare", requestId, stopOtherSessions: true, approval: {
+      kind: "operator-request", quote: "cyberdeck strigoi maintain --confirm-rebuild-and-restart --stop-other-sessions" } }]);
+    // The recorded scope belongs to the request ID, in both directions.
+    expect(await maintain(request, f.host)).toMatchObject({ outcome: "held" });
+  });
+
+  it("never drops the resident's own evidence when other sessions are accepted", async () => {
+    const f = fixture();
+    f.faults.override = (action, value) => action === "session.list" ? [{ ...row, id: randomUUID() }] : value;
+    expect((await maintain({ requestId, action: "rebuild-and-restart", stopOtherSessions: true }, f.host)).outcome).toBe("held");
     expect(f.events).not.toContain("prepare");
   });
 

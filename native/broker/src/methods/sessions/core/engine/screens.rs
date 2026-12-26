@@ -97,6 +97,21 @@ impl Screens {
         r.reservation_floor = (self.next(r) - 1).max(r.gate.captured);
         self.sync_hold(r);
     }
+    /// Release a turn that never ran. Returns whether one was being awaited.
+    pub(super) fn unstarted(&mut self, r: &mut RuntimeSession) -> bool {
+        let owed = r.gate.observed_working
+            || self.armed.is_some()
+            || self.ready()
+            || r.gate.native_refused;
+        self.armed = None;
+        self.queue.clear();
+        r.gate.observed_working = false;
+        r.gate.native_refused = false;
+        r.native_activity = None;
+        r.reservation_floor = r.completed_turns.max(r.gate.captured);
+        self.sync_hold(r);
+        owed
+    }
     pub(super) fn settled(&mut self, r: &mut RuntimeSession, high: u64, revision: u64) -> bool {
         let mut current = revision == r.revision;
         while self.queue.front().is_some_and(|f| f.number <= high) {

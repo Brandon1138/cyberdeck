@@ -62,7 +62,8 @@ in this example would be `501 pilot 1de08666-aafa-4527-8b10-a81a0274ee14`.
 | `models` | Optional `provider`, then optional `search` and `page` | Locally reviewed capability snapshot, 20 models per page. |
 | `start-worker` | `target`, `workspace`, `provider`, `model`, provider-specific `effort`, `text`, optional paired fields | Start a new independent worker and send one brief. |
 | `start-orc` | Same as `start-worker` | Stage a Fleet Orc for the operator’s separate, one-time approval. |
-| `dot-decision` | Exact signed output from the paired helper | Approve or decline just the matching pending launch. |
+| `maintain-strigoi` | `approval` set to `paired`, `conversationId`, boolean `stopOtherSessions` | Rebuild and restart Cyberdeck after a signed yes. Strigoi keeps its session. |
+| `dot-decision` | Exact signed output from the paired helper | Approve or decline just the matching pending launch or restart. |
 | `message` | `target`, `text`, optional `inReplyTo`, optional direct `handle`, optional `intent` for `strigoi` | Contact a direct session, locally pinned Orc or the logical resident. The parent must belong to this alias. |
 | `status` | Optional direct `target` and its `handle` | Show the roster or one pin, execution and attention states, and latest request status. |
 | `result` | `requestId` | Return the latest receipt or answer for a direct launch or message. |
@@ -90,7 +91,8 @@ sandbox can read outside the workspace and permits writes to temporary
 storage and provider state. Never treat a sandbox as a private filesystem.
 Provider prompts may require the operator in Fleet. No request can answer a
 modal, select an arbitrary path, supply a grant, run a host command directly,
-stop a worker or delete it. A model can still act within its granted access.
+stop a worker or delete it, except through [an approved restart](#restart-cyberdeck-from-chat).
+A model can still act within its granted access.
 Use 1–3000 safe plain text characters for `text`.
 
 ### Monitor, steer and collect
@@ -200,6 +202,47 @@ already exist with no brief sent. Keep its handle and check `status`.
 Revocation cannot recall a launch already submitted to the broker. A peer
 seeking another peer still needs fresh operator approval in its own conversation.
 
+### Restart Cyberdeck from chat
+
+`maintain-strigoi` runs one fixed command on the Mac: `cyberdeck strigoi maintain` with the
+request ID. Strigoi keeps its process, session and conversation. No model takes part, so it
+works while Strigoi is busy or not answering. It is available only when `models` returns a
+`maintenance` entry.
+
+1. Use it only when the operator asks to rebuild or restart Cyberdeck. Send
+   `stopOtherSessions` as `false` first, unless they already accepted losing other sessions.
+   If other sessions are live, the relay refuses and names them. Ask the operator before
+   sending a new request with `true`. Never choose it for them.
+2. The `approval` text lists what will happen. `stopping` names the sessions that will end,
+   up to 20, and `stoppingCount` is the full number. Show all of it and ask for yes or no.
+3. Sign the answer with the same `node pilot-dot.mjs decide` command and the same five
+   fields as a launch. Post the signed output within two minutes.
+4. Follow the **original** issue. `progress` means the build has started. It can take several
+   minutes, and other requests can fail while the broker is down. Then expect one of these:
+
+| Receipt | Meaning |
+| --- | --- |
+| `completed` | The new broker is running and Strigoi is reattached. |
+| `failed` | Not restarted, or the previous broker was restored. The text says which. |
+| `rejected` | Refused, declined or expired. Nothing was restarted. |
+| `unknown` | Unresolved after three attempts. Do not send another request. |
+
+The relay compares the broker, Strigoi and the live sessions again after the yes. If a session
+has started since the question, nothing is restarted. Sessions that finished in the meantime
+are fine. A session started during the build can still end with the old broker. Only one
+request can be open at a time.
+
+A relay restart does not interrupt a running restart. The relay picks up the same request ID
+and never uses a second approval. If the restart had not begun, the relay repeats those checks
+and needs the approval to be unexpired before it starts one. An unresolved Strigoi hold is refused, and 501 cannot clear
+one. The build uses the source in the Mac's Cyberdeck checkout as it is at that moment,
+including uncommitted changes.
+
+To enable it, install these relay modules, add `"maintenance": true` to `direct` in
+`config.json` next to an existing `direct.dot`, and restart the relay. `direct.brokerSocket`
+must be an absolute path. It selects the broker that is checked and restarted. Give the operator's Dot
+the matching `pilot-dot.mjs`, because an older copy cannot sign this request.
+
 ### Optional terminal approval
 
 An unpaired operator can review and approve one request interactively.
@@ -282,8 +325,8 @@ act as that owner can submit tasks. The GitHub CLI retains its existing
 access. Same-user local processes are inside the trust boundary. Keep
 credentials out of prompts, results, configuration and source control.
 
-Keep the runtime modules together, including `operator.mjs` and
-`pilot-broker.mjs`. Create a
+Keep the runtime modules together, including `operator.mjs`,
+`pilot-broker.mjs` and `pilot-maintain.mjs`. Create a
 physical, owner-only state directory outside the checkout. Use a short
 path for its Unix socket. Run the following from the module directory.
 

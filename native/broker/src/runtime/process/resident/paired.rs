@@ -44,7 +44,8 @@ pub(super) fn start(init: Bootstrap, spec: &ProviderLaunchSpec) -> Result<Runtim
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let supervisor = server::Supervisor::new(manifest.clone(), process.clone(), std::process::id());
+    let supervisor =
+        server::Supervisor::new(manifest.clone(), process.clone(), std::process::id(), None);
     *entry = Some(supervisor);
     drop(fixtures);
     tokio::spawn(async move {
