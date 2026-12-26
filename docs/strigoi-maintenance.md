@@ -24,6 +24,18 @@ Resolve the reported conflict within existing authority. Never stop unrelated se
 a restart pass. The first deployment of a supervisor-capable build requires a separate transition
 from the legacy running broker.
 
+## Staging an upgrade
+
+Leave the executable selected by the launcher in place while its broker is running.
+Keep any prebuilt candidate in a separate directory and let the coordinator install
+the replacement after shutdown. On macOS an atomic rename can leave the broker running
+from an unlinked file. A copy with identical bytes has a different file identity and
+can still produce `Running broker does not match the selected executable`.
+
+If preflight reports that mismatch, preserve the running sessions, the rollback copy
+and the request ID. Check the live process and the selected file before any further
+maintenance. Closing sessions cannot resolve an executable mismatch.
+
 ## Resident procedure
 
 1. Confirm that the operator actually requested a rebuild and restart in this conversation.

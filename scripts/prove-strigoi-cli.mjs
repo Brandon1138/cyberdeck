@@ -3,7 +3,7 @@
 import { strict as assert } from "node:assert";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -31,7 +31,12 @@ async function until(description, check) {
 }
 
 test("CLI hands off a resident, unwinds a broken build and replaces exactly one private broker", async t => {
-  assert.ok(lstatSync(artifact).isFile());
+  const previous = process.env.CYBERDECK_TEST_PREVIOUS_BROKER;
+  const originalImage = previous ? resolve(previous) : artifact;
+  assert.ok(lstatSync(artifact).isFile() && lstatSync(originalImage).isFile());
+  const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const baseline = digest(originalImage), candidate = digest(artifact);
+  if (previous) assert.notEqual(baseline, candidate, "Cross-build proof requires distinct binaries");
   assert.doesNotMatch(python, /\s/);
   const root = realpathSync(mkdtempSync("/tmp/cd-proof-"));
   const home = join(root, "home"), state = join(root, "state"), socket = join(root, "broker.sock");
@@ -49,7 +54,9 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
     Object.assign(process.env, env);
   }
   for (const dir of [state, work, bin, code, cargo, native, dist]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  copyFileSync(artifact, launcher);
+  copyFileSync(originalImage, launcher);
+  copyFileSync(artifact, join(root, "candidate"));
+  chmodSync(join(root, "candidate"), 0o700);
   chmodSync(launcher, 0o700);
   put(alive, "");
   put(join(code, "auth.json"), "{}");
@@ -81,7 +88,7 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
     "dest = Path(sys.argv[sys.argv.index('--target-dir')+1]) / 'release'",
     "assert dest.resolve().is_relative_to(root / 'dist')",
     "dest.mkdir()",
-    "shutil.copy2(next((root/'dist/native/bin').glob('*/cyberdeck-broker')), dest/'cyberdeck-broker')",
+    "shutil.copy2(root/'candidate', dest/'cyberdeck-broker')",
   ].join(newline), 0o700);
   setEnv(cleanEnv);
   const original = spawn(launcher, ["--socket-path", socket, "--state-dir", state],
@@ -111,7 +118,11 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   await until("private socket", () => existsSync(socket));
   assert.equal((await status()).pid, original.pid);
   await rpc("strigoi.configure", { cwd: work, provider: "codex", model: "fixture-local", mutationId: randomUUID() }, 20_000);
-  await until("resident ownership", async () => (await inspect()).ownership === "owned" && existsSync(join(root, "launches")));
+  // Ownership is visible before the binding commits. Compare against the committed incarnation.
+  await until("resident ownership", async () => {
+    const { ownership, state } = await inspect();
+    return ownership === "owned" && state.incarnation > 0 && existsSync(join(root, "launches"));
+  });
   const first = await inspect();
   const id = first.runtime.id;
   const launch = readFileSync(join(root, "launches"), "utf8");
@@ -121,6 +132,7 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   assert.equal(retained.outcome, "aborted", JSON.stringify(retained));
   assert.deepEqual(builds(), [fail]);
   assert.equal((await status()).pid, original.pid);
+  assert.equal(digest(launcher), baseline);
   assert.equal((await inspect()).runtime.pid, first.runtime.pid);
   unlinkSync(join(root, "build-failure"));
   const request = randomUUID();
@@ -138,6 +150,8 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   assert.equal(complete.outcome, "completed", JSON.stringify(complete));
   assert.notEqual(complete.brokerPid, original.pid);
   assert.equal((await status()).pid, complete.brokerPid);
+  assert.equal(digest(launcher), candidate);
+  if (previous) t.diagnostic(`Verified broker upgrade ${baseline} -> ${candidate}`);
   assert.deepEqual(await new LocalMaintenance(install, request).run("rebuild-and-restart"), complete);
   assert.deepEqual(builds(), [fail, request]);
   const after = await inspect();
