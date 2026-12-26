@@ -28,6 +28,10 @@ export function openLedger(path) {
       owner TEXT NOT NULL, plan TEXT NOT NULL, phase TEXT NOT NULL,
       session TEXT UNIQUE, generation INTEGER, approval TEXT
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS maintenance (
+      request TEXT PRIMARY KEY REFERENCES requests(id),
+      plan TEXT NOT NULL, phase TEXT NOT NULL, approval TEXT
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS intake_receipts (
       issue_number INTEGER NOT NULL,
       issue_id TEXT NOT NULL,
@@ -132,9 +136,35 @@ export function openLedger(path) {
     return formatReceipt(selectReceipt.get(issueNumber, issueId));
   }
 
+  const openMaintenance = () => db.prepare(`SELECT request FROM maintenance m WHERE NOT EXISTS
+    (SELECT 1 FROM events e WHERE e.id=m.request AND final=1) LIMIT 1`).get()?.request ?? null;
+
   return {
     get,
     getByIssue,
+    openMaintenance,
+    maintenance(id) {
+      const row = db.prepare("SELECT * FROM maintenance WHERE request=?").get(id);
+      return row ? {plan:JSON.parse(row.plan),phase:row.phase,
+        approval:row.approval ? JSON.parse(row.approval) : null} : null;
+    },
+    // One maintenance request at a time, until it has a final answer.
+    proposeMaintenance(id, plan) {
+      return transaction(() => {
+        if (openMaintenance()) return false;
+        db.prepare("INSERT INTO maintenance(request,plan,phase) VALUES (?,?,'approval')").run(id,JSON.stringify(plan));
+        return true;
+      });
+    },
+    // Consumes the decision once, before any restart is attempted.
+    authorizeMaintenance(id, approval) {
+      transaction(() => {
+        const r = db.prepare(`UPDATE maintenance SET phase='running',approval=? WHERE request=? AND phase='approval'
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=maintenance.request AND final=1)`)
+          .run(JSON.stringify(approval),id);
+        if (!r.changes) throw new Error("Missing or previously consumed maintenance approval");
+      });
+    },
     hasIssue(issueNumber, issueId) {
       return !!entryByIssue.get(issueNumber, issueId);
     },

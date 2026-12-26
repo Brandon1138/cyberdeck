@@ -9,6 +9,7 @@ import { createGitHub } from "./pilot-github.mjs";
 import { openLedger } from "./pilot-ledger.mjs";
 import { loadDirect } from "./pilot-catalog.mjs";
 import { createDirect } from "./pilot-direct.mjs";
+import { createMaintenance } from "./pilot-maintain.mjs";
 import { listenForAnswers } from "./pilot-answer.mjs";
 import { createDeliveryWindow } from "./pilot-delivery-window.mjs";
 
@@ -86,7 +87,9 @@ export async function pilotDirect({root,settings,config,deck,api,ledger,warn=rep
   const reviewDot=settings.dot ? ({decision,decisionIssue})=>review({
     id:decision.requestId,decision,decisionIssue,api,ledger,deck,config,settings,clock,...ports,
   }) : undefined;
-  return createDirect({api,ledger,deck,config,settings,warn,clock,reviewDot,current:ports.current});
+  const maintenance=settings.dot && settings.maintenance
+    ? createMaintenance({api,ledger,config,warn,clock,current:ports.current}) : undefined;
+  return createDirect({api,ledger,deck,config,settings,warn,clock,reviewDot,maintenance,current:ports.current});
 }
 
 export async function main([mode, root, ...args]) {

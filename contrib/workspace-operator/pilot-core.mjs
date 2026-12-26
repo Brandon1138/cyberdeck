@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { nameOK } from "./pilot-catalog.mjs";
-import { isDecision, launchFields, uuid } from "./pilot-dot.mjs";
+import { isDecision, launchFields, maintainFields, uuid } from "./pilot-dot.mjs";
 import { brokerDeck } from "./pilot-broker.mjs";
 
 const execute = promisify(execFile);
@@ -36,6 +36,8 @@ export function readCommand(issue, config, now = Date.now()) {
   const keys = Object.keys(cmd).sort().join(",");
   if (cmd.action === "dot-decision") return config.direct?.dot && created >= config.direct.dot.armedAt
     && isDecision(cmd) ? cmd : null;
+  if (cmd.action === "maintain-strigoi") return maintainFields(cmd)
+    && created >= (config.direct?.dot?.armedAt ?? Infinity) ? cmd : null;
   if (cmd.action === "models") {
     if (keys === "action,id,kind") return cmd;
     if (!nameOK(cmd.provider) || Object.keys(cmd).some(k=>!["action","id","kind","provider","search","page"].includes(k))) return null;
@@ -152,6 +154,8 @@ export function diagnoseCommand(issue, config, now = Date.now()) {
         (Object.hasOwn(cmd,"effort") && !nameOK(cmd.effort))) return finish("invalid-model-or-effort", cmd.id, true);
     if (!clean(cmd.text)) return finish("invalid-text", cmd.id, true);
   }
+  if (cmd.action === "maintain-strigoi" && maintainFields(cmd))
+    return finish("paired-review-unavailable", cmd.id, true);
   if (cmd.action === "ping" || (cmd.action === "status" && !Object.hasOwn(cmd, "target"))) {
     if (keys !== "action,id,kind") return finish("invalid-action-or-fields", cmd.id, true);
   }
@@ -457,7 +461,7 @@ export function createRelay({
       }
       return;
     }
-    if (cmd.handle || ["start-worker","start-orc","models","result","dot-decision"].includes(cmd.action) ||
+    if (cmd.handle || ["start-worker","start-orc","models","result","dot-decision","maintain-strigoi"].includes(cmd.action) ||
         (cmd.action==="status" && cmd.target)) {
       if (!await verifyIssue(issue, cmd.id)) return;
       const reserved = reserveSafely(issue, cmd);

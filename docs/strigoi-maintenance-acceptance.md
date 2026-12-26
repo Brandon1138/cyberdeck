@@ -44,6 +44,11 @@ The harness copies that executable into its private launcher. It checks the orig
 digest after a failed build and the candidate digest after the successful handoff.
 The default run uses the same binary for both stages.
 
+The same harness then starts a second live session and restarts the private broker through the
+501 relay, with a signed decision and an in-memory queue. It checks that the request is refused
+without `stopOtherSessions`, that the second session ends, and that the resident keeps its
+process, session and launch record.
+
 The second harness pairs synthetic keys and a simulated issue queue with the real local broker.
 It covers both roles with both text and voice-transcript approval, altered-channel refusal,
 reopened ledgers, direct follow-up, exact results and duplicate prevention. It never uses an

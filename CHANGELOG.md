@@ -8,6 +8,10 @@ and persisted schemas remain under active alpha development.
 
 ### Added
 
+- The 501 relay can rebuild and restart Cyberdeck from a phone with `maintain-strigoi`. It
+  names every session that will end and needs one signed yes. Strigoi keeps its session. It is
+  off until `direct.maintenance` is set on a paired relay.
+
 - `cyberdeck strigoi maintain --stop-other-sessions` lets a confirmed rebuild and restart
   proceed while other sessions are live. Strigoi is detached and reattached. Every other
   worker and Orc ends with the old broker. The default still refuses, and the choice is bound

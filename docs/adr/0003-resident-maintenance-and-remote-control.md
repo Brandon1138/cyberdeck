@@ -70,6 +70,10 @@ under its own authorized scope. Contacting Strigoi is optional.
   After a lost response, reconcile the original operation before considering another send.
   Keep dispatch, provider consumption, completion and delivery of the answer distinct.
 
+- Let the operator approve a rebuild and restart the same way. The relay runs the fixed
+  maintenance command itself, because it lives outside the broker and needs no reply from the
+  resident. The question names every session that will end, and ending them is an explicit choice.
+
 ## Implementation references
 
 Use the [resident maintenance procedure](../strigoi-maintenance.md) and
