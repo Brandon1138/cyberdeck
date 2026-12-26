@@ -348,13 +348,20 @@ impl SessionCore {
             } else if s.native.owns_end() && r.native_activity == Some(AwaitingInput) {
                 r.gate.observed_working = false;
             }
+            let released = s.native.unstarted(&r, &obs) && s.screens.unstarted(&mut r);
+            if released && r.record["attentionState"] == "working" {
+                remove(&mut r.record, "attentionState");
+                s.dirty = true;
+                engine.changed.notify_one();
+            }
             let readable = !r.gate.native_refused;
             if obs.turns.is_empty() {
                 if screen && candidate && s.screens.ready() {
                     s.screens.reject_duplicate(&mut r);
                 }
                 let accounted = !screen || candidate || r.reservation_floor <= r.completed_turns;
-                let retry = r.delivery_held && r.delivery_hold().is_none()
+                let retry = released
+                    || r.delivery_held && r.delivery_hold().is_none()
                     || before
                         != (
                             r.native_activity,

@@ -27,6 +27,38 @@ fn antigravity_resumes_with_a_line_erase_only_over_known_empty_primary() {
 }
 
 #[test]
+fn codex_prompt_is_ready_under_an_id_or_display_name_footer() {
+    let read = |footer: &str| {
+        let frame = format!(
+            "\x1b]0;x\x07\x1b[2J\x1b[H› \x1b[2mAsk Codex to do anything\x1b[22m\r\n────────\r\n  {footer}\r\n  ← for agents · ? for shortcuts       ∞ Persistent · ⚠ 2 warnings · f2 to view"
+        );
+        let mut digest = ReplayDigest::new(65536);
+        digest.append(&frame);
+        let activity = digest.activity("codex");
+        assert_eq!(activity, provider_terminal_activity("codex", &frame));
+        (activity, digest.composer("codex", activity).input_ready)
+    };
+    let ready = (ProviderTerminalActivity::AwaitingInput, Some(true));
+    for footer in [
+        "gpt-5.6-sol high · ~/work",
+        "o3 low · /work",
+        "GPT-6.3 Astra persistent · /Users/x",
+        "GPT-6.3 Astra Mini default · /Users/x",
+    ] {
+        assert_eq!(read(footer), ready, "{footer}");
+    }
+    for footer in [
+        "GPT-6.3 Astra persistent",
+        "GPT-6.3 Astra persistent /Users/x · y",
+        "GPT-6.3 Astra (new) persistent · /Users/x",
+        "GPT-6.3 is the best model at high · /Users/x",
+        "Astra persistent · /Users/x",
+    ] {
+        assert_ne!(read(footer), ready, "{footer}");
+    }
+}
+
+#[test]
 fn redraw_deletes_shift_cell_positions_and_back_tabs_visit_prior_stops() {
     let mut screen = InputScreen::new();
     screen.append("01234567--ABC");

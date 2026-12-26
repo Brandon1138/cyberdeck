@@ -66,17 +66,25 @@ fn claude_footer(s: &str) -> bool {
 }
 fn codex_model(s: &str, strict: bool) -> bool {
     let mut parts = s.split_whitespace();
-    let (Some(model), Some(effort), Some("·")) = (parts.next(), parts.next(), parts.next()) else {
+    let allowed = |s: &str| !s.is_empty() && s.chars().all(|c| word(c) || ".-".contains(c));
+    // Codex prints an ID (gpt-5.6-sol) or a display name (GPT-6.3 Astra).
+    let head: Vec<_> = parts.by_ref().take(5).take_while(|s| *s != "·").collect();
+    let [model, name @ .., effort] = head.as_slice() else {
         return false;
     };
-    let allowed = |s: &str| !s.is_empty() && s.chars().all(|c| word(c) || ".-".contains(c));
+    if name.len() > 2
+        || !name.iter().all(|s| allowed(s))
+        || s.split_whitespace().nth(head.len()) != Some("·")
+    {
+        return false;
+    }
     (model.strip_prefix("gpt-").is_some_and(allowed)
         || model
             .strip_prefix('o')
             .and_then(|v| v.strip_prefix(['1', '3', '4']))
             .is_some_and(|t| t.is_empty() || t.strip_prefix('-').is_some_and(allowed)))
         && matches!(
-            effort,
+            *effort,
             "minimal"
                 | "low"
                 | "medium"

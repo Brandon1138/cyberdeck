@@ -39,6 +39,23 @@ impl Generation {
             && r.inputs.rendered.is_empty()
             && self.input_at.is_none()
     }
+    /// The app-server proved this conversation unused after the last apparent
+    /// work, so nothing on screen can be a turn. Loading tools also spins the
+    /// title. Repaints since the proof do not matter, but later work does.
+    pub fn unstarted(&self, r: &RuntimeSession, obs: &WorkerTurnObservation) -> bool {
+        self.bootstrap(r)
+            && !self.busy
+            && !self.starting
+            && r.activity == AwaitingInput
+            && !r.composer.occupied
+            && !r.composer.modal_open
+            && obs.turns.is_empty()
+            && obs
+                .native_bootstrap
+                .as_ref()
+                .and_then(|b| ms(&b["observedAt"]))
+                .is_some_and(|at| at >= start(&r.record) && at > self.working_at)
+    }
     // Only a positively bound but ambiguous idle reading needs an
     // app-server probe. A fresh native end already answers the question.
     pub fn needs_readiness(&self, r: &RuntimeSession, obs: &WorkerTurnObservation) -> bool {
