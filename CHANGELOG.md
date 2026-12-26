@@ -21,6 +21,10 @@ and persisted schemas remain under active alpha development.
 - `Ctrl+X` in Fleet's session tree keeps the stopped row selected in place until you move away.
   Deleting it moves focus to a neighbouring row that was already visible.
 
+- Strigoi recovery recognises a worker that was stopped after its only reply completed, instead
+  of holding on it as interrupted. It requires the full retained history and never sends the
+  work again.
+
 - Broker notification recovery reuses a file-validated instruction projection instead of
   reparsing the entire mailbox journal for each controller. External writes and replacements
   invalidate the projection. Readiness timeouts now explain that startup may still be running
