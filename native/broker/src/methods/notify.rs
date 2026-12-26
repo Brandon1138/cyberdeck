@@ -10,6 +10,7 @@ mod inbox;
 mod instructions;
 mod legacy;
 mod lifecycle;
+pub(in crate::methods) mod matters;
 mod native;
 mod observation;
 mod producer;

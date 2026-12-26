@@ -1,4 +1,5 @@
 import { continuityToolRequest } from "./continuity-tool-routing.js";
+import { MATTER_TOOLS } from "./matter-tools.js";
 import { STRIGOI_TOOLS } from "./strigoi-tools.js";
 import { NOTIFICATION_TOOLS } from "./notification-tools.js";
 import { pendingNotice } from "./optional-notice.js";
@@ -612,6 +613,7 @@ const TOOLS = [
   ...NOTIFICATION_TOOLS,
   ...ATTENTION_TOOLS,
   ...STRIGOI_TOOLS,
+  ...MATTER_TOOLS,
 ] as const;
 
 const UNBOUND_WORKER_TOOLS = new Set<(typeof TOOLS)[number]["name"]>([
