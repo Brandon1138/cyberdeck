@@ -1,8 +1,8 @@
-import { revealCurrentSession, sessionAncestors } from "./current-sessions.js";
+import { sessionAncestors } from "./current-sessions.js";
 import { visibleInLive } from "./session-tree.js";
 import type { SessionRecord } from "../../domain/session.js";
 import { ORCS_SECTION_KEY } from "./constants.js";
-import { groupThreads, orchestratorThreads } from "./list-groups.js";
+import { groupThreads, orchestratorThreads, threadSubject } from "./list-groups.js";
 import { fleetListRows, orderedThreads, threadFocusInert } from "./list-rows.js";
 import { reconcileReplyWatermarks } from "./visit-state.js";
 import { reconcileLifecycleWatermarks, pendingLifecycleThreads } from "./lifecycle-state.js";
@@ -46,21 +46,16 @@ export function normalizeState(state: FleetState, snapshot: FleetSnapshot, now: 
   ];
   // A worker answers to the section it renders in, which under a registry is its project rather
   // than its own working directory.
-  let selectedCwd = selectedRecord === undefined
+  const selectedCwd = selectedRecord === undefined
     ? undefined
     : selectedRecord.kind === "orchestrator"
       ? ORCS_SECTION_KEY
       : folders.find(({ threads: workers }) =>
         workers.some(({ record }) => record.id === selectedRecord.id))?.cwd;
   const ancestors = () => treeLayout && selected ? sessionAncestors(snapshot, selected.record.id, visibleInLive(selected)) : [];
-  if (treeLayout && selectedSessionId !== undefined && !threadFocusInert(state)
-    && state.stopAcknowledgement?.sessionId === selectedSessionId) {
-    state = revealCurrentSession({ ...state, listView: "live" }, snapshot, selectedSessionId);
-    selectedCwd = ancestors()[0];
-  }
-  // The explicit stop/delete ladder stays on the same durable id even when stopping folds it
-  // into history. Reveal that history locally rather than arming the thread in its former slot.
-  if (!threadFocusInert(state) && state.stopAcknowledgement?.sessionId === selectedSessionId && selectedCwd !== undefined) {
+  // The legacy list reveals a stopped row inside its folder. The session tree keeps
+  // the focused row in place without navigating to History or changing any folds.
+  if (!treeLayout && !threadFocusInert(state) && state.stopAcknowledgement?.sessionId === selectedSessionId && selectedCwd !== undefined) {
     state = { ...state, revealedHistorySessionId: selectedSessionId,
       openFolderCwds: [...new Set([...(state.openFolderCwds ?? []), selectedCwd])] };
   } else if (!treeLayout && !threadFocusInert(state) && selectedWasLive && selectedRecord !== undefined
@@ -103,9 +98,11 @@ export function normalizeState(state: FleetState, snapshot: FleetSnapshot, now: 
     else if (has("folder", selectedCwd)) focusedFolderCwd = selectedCwd;
     else focusedViewControl = state.listView ?? "live";
   }
-  const stopAcknowledgement = state.stopAcknowledgement?.sessionId === selectedSessionId
+  const stopAcknowledgement = state.stopAcknowledgement?.sessionId === selectedSessionId && !threadFocusInert(state)
     ? state.stopAcknowledgement
     : undefined;
+  const stopFinished = stopAcknowledgement && selected && threadRuntimePresence(selected) === "absent"
+    && state.noticeTone === "warning" && state.notice === `Stopping ${threadSubject(selected.record)}`;
   const deleteConfirmation = state.deleteConfirmation !== undefined
     && state.deleteConfirmation.sessionId === selectedSessionId
     && state.deleteConfirmation.expiresAt > now
@@ -140,7 +137,7 @@ export function normalizeState(state: FleetState, snapshot: FleetSnapshot, now: 
     ...(state.orchestratorPicker === undefined
       ? {}
       : { orchestratorPicker: normalizeOrchestratorPicker(state.orchestratorPicker, snapshot, now) }),
-    ...(confirmationExpired
+    ...(confirmationExpired || stopFinished
       ? { notice: undefined }
       : {}),
   };

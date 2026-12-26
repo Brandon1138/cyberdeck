@@ -8,6 +8,7 @@ mod digest;
 mod liveness;
 mod screen;
 mod text;
+mod trust;
 mod width;
 pub use super::contract::{
     BoundedReplayTail, ComposerObservation, ProviderTerminalActivity, ProviderWorkCycle,
@@ -21,6 +22,7 @@ pub use digest::*;
 pub use liveness::*;
 pub use screen::{InputScreen, RenderedTerminalScreen};
 pub use text::*;
+pub(crate) use trust::folder_dialog;
 
 fn units(s: &str) -> usize {
     if s.is_ascii() {
@@ -49,3 +51,5 @@ fn digits(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust_tests;

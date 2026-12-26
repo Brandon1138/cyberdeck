@@ -24,6 +24,11 @@ function tmux(args: string[]): { status: number | null; stdout: string } {
   const environment = { ...process.env };
   delete environment.TMUX;
   delete environment.TMUX_PANE;
+  // The harshest locale tmux runs in: it prints control characters in formats as `_`. Pinned so
+  // this run reads the same on a UTF-8 machine as it does under launchd or a bare shell.
+  delete environment.LANG;
+  delete environment.LC_CTYPE;
+  environment.LC_ALL = "C";
   const result = spawnSync("tmux", ["-S", socket, ...args], {
     encoding: "utf8",
     env: environment,

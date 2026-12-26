@@ -1,6 +1,8 @@
 use super::*;
 use crate::methods::{control::wave_tests::*, notify::Feed};
 
+mod continuation;
+
 fn replay(input: &str) {
     replay_from(input, 117)
 }
@@ -184,6 +186,22 @@ impl SessionStarter for Registry {
         if self.mode == "manual-adoption" {
             assert!(self.owns(text(&who["sessionId"])));
             assert!(!id.is_empty());
+            if self
+                .row
+                .lock()
+                .as_ref()
+                .is_some_and(|r| r["fixtureTakeControl"] == true)
+            {
+                self.row.lock().as_mut().unwrap()["attachmentState"] = "controlled".into();
+            }
+            if self
+                .row
+                .lock()
+                .as_ref()
+                .is_some_and(|r| r["fixtureRefused"] == true)
+            {
+                return Ok(false);
+            }
         } else {
             assert_eq!(self.mode, "checkpoint");
             assert_eq!(who["sessionId"], PRIOR);
@@ -194,6 +212,14 @@ impl SessionStarter for Registry {
             *self.prompt.lock() = prompt.clone();
             Ok(())
         })?;
+        if self
+            .row
+            .lock()
+            .as_ref()
+            .is_some_and(|r| r["fixtureUncertain"] == true)
+        {
+            return Err(internal("Lost render receipt"));
+        }
         Ok(true)
     }
     fn recover_workers(

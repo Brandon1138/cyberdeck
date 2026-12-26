@@ -276,7 +276,8 @@ impl SessionCore {
             ));
         }
         let ledger = jsjson::Document(ledger.map_err(store_err)?);
-        let claimed = input.allow_fallback != Some(false)
+        let managed = matches!(input.provider.as_str(), "antigravity" | "grok");
+        let claimed = (managed || input.allow_fallback != Some(false))
             && self
                 .sessions
                 .shared
@@ -284,16 +285,58 @@ impl SessionCore {
                 .lock()
                 .fallback_claimed(id, &input.provider, input.turn_number)
                 .map_err(store_err)?;
-        if matches!(input.provider.as_str(), "antigravity" | "grok")
-            && record["provider"] == input.provider
-            && let Some(result) = managed::observe(
+        if managed {
+            let orchestrator = record["kind"] == "orchestrator";
+            let pending = || Ok(unpack(managed::pending(input), None));
+            if record["provider"] != input.provider
+                || record["cwd"] != input.cwd
+                || record["createdAt"] != input.created_at
+                || input.initial_instruction_id.as_deref()
+                    != record["initialInstructionId"].as_str()
+                || input.initial_instruction_id.is_some() && !orchestrator
+            {
+                return pending();
+            }
+            let mut peer = None;
+            if orchestrator {
+                let Some(generation) = record["generation"].as_u64().filter(|n| *n > 0) else {
+                    return pending();
+                };
+                let mut brief = None;
+                if input.turn_number == 1
+                    && let Some(instruction) = &input.initial_instruction_id
+                {
+                    let initial = self
+                        .sessions
+                        .shared
+                        .transcript
+                        .lock()
+                        .initial_instruction(id)
+                        .map_err(store_err)?
+                        .unwrap_or_default();
+                    if generation != 1
+                        || initial["id"] != *instruction
+                        || !managed::uuid(instruction)
+                    {
+                        return pending();
+                    }
+                    let Some(message) = initial["text"].as_str().filter(|s| !s.trim().is_empty())
+                    else {
+                        return pending();
+                    };
+                    brief = Some(message.to_owned());
+                }
+                peer = Some(managed::Peer { generation, brief });
+            }
+            if let Some(result) = managed::observe(
                 self.root(),
                 input,
                 ledger["completedTurns"].as_u64().unwrap_or(0),
                 claimed,
-            )
-        {
-            return Ok(unpack(result, None));
+                peer.as_ref(),
+            ) {
+                return Ok(unpack(result, None));
+            }
         }
         if !matches!(input.provider.as_str(), "codex" | "claude") {
             return Ok(unpack(

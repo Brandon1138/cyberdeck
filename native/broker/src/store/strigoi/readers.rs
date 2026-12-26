@@ -7,6 +7,44 @@ use super::super::{
 use super::*;
 use crate::projection::shared::Shared;
 
+// Keep only the selected, canonical wire bodies while preparing a packet.
+// Avoid hydrating every session's completion ledger or retaining a second
+// copy of every conversation for the lifetime of the broker.
+pub(super) struct Event {
+    pub id: String,
+    pub kind: &'static str,
+    pub body: String,
+}
+type Events = HashMap<String, Vec<Arc<Event>>>;
+struct EventFold<'a>(&'a HashSet<String>);
+impl JournalFold for EventFold<'_> {
+    type State = Events;
+    fn fold(&self, out: &mut Events, line: &str, number: usize) -> Result<()> {
+        if wire::trim(line).is_empty() {
+            return Ok(());
+        }
+        let event = jsjson::Document(super::super::threads::parse_thread_event(line).ok_or(
+            StoreError::Record {
+                code: "Invalid semantic transcript event",
+                line: number,
+            },
+        )?);
+        let session = string(&event, "sessionId")?;
+        if self.0.contains(session) && super::number(&event, "cursor") > 0 {
+            out.entry(session.into()).or_default().push(Arc::new(Event {
+                kind: if event["kind"] == "instruction" {
+                    "instruction"
+                } else {
+                    "turn"
+                },
+                id: format!("thread:{}", string(&event, "id")?),
+                body: jsjson::stringify(&event)?,
+            }));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Readers {
     pub coordination: WorkerCoordinationStore,
     pub instructions: Mutex<InstructionStore>,
@@ -82,8 +120,52 @@ impl StrigoiStore {
             .has_evidence_ownership(&ids.iter().cloned().collect(), controller)
     }
 
-    pub(super) fn sessions(&self) -> Result<Vec<Value>> {
-        self.readers.sessions.lock().load()
+    pub(super) fn session_events(&self, ids: &HashSet<String>) -> Result<(Vec<Value>, Events)> {
+        let catalog_error = |e| errors::evidence_read("Session catalog", e);
+        let mut catalog = self.readers.sessions.lock();
+        let rows = catalog.evidence(ids).map_err(catalog_error)?;
+        if rows.is_empty() {
+            return Ok((rows, Events::new()));
+        }
+        let events = self
+            .events(ids)
+            .map_err(|e| errors::evidence_read("Semantic transcript", e))?;
+        // A catalog append may overlap the transcript scan. Its prior bytes
+        // still have to match the very cut that selected these sessions.
+        catalog.recheck_evidence().map_err(catalog_error)?;
+        Ok((rows, events))
+    }
+
+    /// One committed transcript cut for all linked sessions. Retained
+    /// segments must stay immutable through selection of the active file.
+    /// Do not keep chasing a growing cursor during slow archive publication.
+    fn events(&self, ids: &HashSet<String>) -> Result<Events> {
+        let before = stamp(&self.root)?;
+        let mut events = Events::new();
+        let dir = self.root.join("threads");
+        for suffix in [".3", ".2", ".1", ""] {
+            let path = dir.join(format!("semantic-transcript{suffix}.jsonl"));
+            let mut reader = ValidatedJournal::new(path, EventFold(ids));
+            reader.read_cut(|rows| {
+                for (id, entries) in rows {
+                    events
+                        .entry(id.clone())
+                        .or_default()
+                        .extend(entries.iter().cloned());
+                }
+            })?;
+        }
+        let after = stamp(&self.root)?;
+        if before[2..] != after[2..]
+            || !(before[1] == after[1]
+                || matches!((before[1], after[1]), (Some(a), Some(b))
+                if a.dev == b.dev && a.ino == b.ino && a.size < b.size))
+        {
+            return Err(StoreError::Changed(
+                "Transcript changed during evidence read",
+            ));
+        }
+        Ok(events)
     }
 
     /// Only side-effect-free reads of the projection belong in this callback.

@@ -8,6 +8,7 @@ function policy(options: {
 } = {}) {
   const granted = new Set(options.grantedRoots ?? []);
   return new ModalAnswerPolicy({
+    trustRoot: async path => path,
     grants: { allowsRoot: async (root) => granted.has(root) },
     probe: {
       gitCommonDirectory: async (path) => options.commonDir?.[path],

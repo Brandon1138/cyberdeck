@@ -49,7 +49,7 @@ const voice = JSON.stringify({ voice: { mode: "hold", autoSubmit: false, extra: 
 const workerList = JSON.stringify({ servers: [" docs ", "cyberdeck", "missing", "docs"] });
 const orcList = JSON.stringify({ servers: ["search", "docs", "cyberdeck"] });
 const inputs = { id, cwd, nativeSessionId, mcp, stateDirectory, source, operator, voice, workerList, orcList, now: now() };
-const base = { id, cwd, provider: "claude", sandbox: "read-only", model: "opus", createdAt: now() };
+const base = { id, cwd, provider: "claude", sandbox: "workspace-write", model: "opus", createdAt: now() };
 const workspace = { provisioning: "existing", worktreePath: "/work",
   writableRoots: ["/z/../z", "/work/", "/a", "/z"] };
 const worker = { ...base, kind: "worker", approvalMode: "auto", effort: "high",
@@ -145,7 +145,8 @@ async function generate() {
     { session: { ...codex, kind: "worker", providerInstructions: undefined } },
     { session: { ...codex, kind: "worker", executor: "orbstack-container", providerInstructions: undefined }, bare: true },
   ]) launches.push(await launch(item));
-  const errors = [ { ...base, model: undefined }, { ...base, effort: "ultra" }, { ...base, workspace } ].map(session => {
+  const errors = [ { ...base, model: undefined }, { ...base, effort: "ultra" }, { ...base, sandbox: "read-only", workspace },
+    { ...base, sandbox: "read-only" } ].map(session => {
     try { new ClaudeProviderAdapter().buildResumeSpec(session as unknown as SessionRecord); }
     catch (e) { const error = e as Error & { code: string }; return { session, code: error.code, message: error.message }; }
     throw Error("expected refusal");
@@ -163,7 +164,7 @@ async function generate() {
   const request = { schemaVersion: 1, provider: "claude", cwd, sandbox: "workspace-write",
     instruction: prompt, model: "opus" } as JobRequest;
   process.env.CYBERDECK_CAVEMAN_SKILL = join(root, "missing");
-  const headless = [request, { ...request, sandbox: "read-only", workerMode: "caveman" } as JobRequest]
+  const headless = [request, { ...request, workerMode: "caveman" } as JobRequest]
     .map((job, i) => ({ job, command: buildClaudeHeadlessCommand(job, { sourceEnvironment: source, includePartialMessages: i === 1 }) }));
   const stream = ' \r\n{"emoji":"🧭","n":1.0}\r\nfalse\nnot-json\n{"partial":';
   const decoder = new ClaudeStreamDecoder();

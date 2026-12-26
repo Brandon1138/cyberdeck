@@ -48,6 +48,7 @@ pub trait SessionEffects: Send + Sync {
     }
     /// Synchronous, under the session lock. Snapshot the handle lazily, only when needed.
     fn observe_output(&self, _runtime: &mut RuntimeSession, _data: &Bytes) {}
+    fn resident_link_lost(&self, _id: &str) {}
     fn human_input(&self, _runtime: &mut RuntimeSession, _data: &Bytes) {}
     fn rendered(&self, _runtime: &mut RuntimeSession, _at: &str) {}
     fn release_budget(&self, _runtime: &mut RuntimeSession) {}
@@ -85,6 +86,9 @@ pub struct RuntimeSession {
     pub inputs: WorkerInputRetirement,
     pub completed_turns: u64,
     pub canonical_turns: u64,
+    /// Once the write starts, even an uncertain IO or journal outcome must
+    /// not allow another trust key into the same process.
+    pub(crate) trust_answered: bool,
     pub reservation_floor: u64,
     pub turns_before_input: u64,
     pub restore_required: bool,
@@ -136,6 +140,7 @@ impl RuntimeSession {
             inputs: Default::default(),
             completed_turns: 0,
             canonical_turns: 0,
+            trust_answered: false,
             reservation_floor: 0,
             turns_before_input: 0,
             restore_required: false,
@@ -192,10 +197,33 @@ impl RuntimeSession {
         self.epoch == epoch && !self.inputs.cancelled
     }
     pub fn awaiting_input_ready(&self) -> bool {
+        // A follow-up cannot restart the startup watchdog. Its current
+        // input surface is checked separately, even after a native receipt.
+        if self.claude_follow_up() {
+            return false;
+        }
         !self.readiness.observed_cursor_work
             && !self.headless()
             && self.readiness.pending()
             && (!self.native_turn_settled || self.delivery_held)
+    }
+    pub(crate) fn claude_follow_up(&self) -> bool {
+        self.completed_turns > 0 && self.provider() == "claude" && !self.headless()
+    }
+    // The startup latch records that a prompt was once visible. It cannot
+    // authorize a later Claude write after that surface has disappeared.
+    // Use the same current observation for admission and worker truth.
+    pub(crate) fn claude_prompt_gap(&self) -> Option<&'static str> {
+        if !self.claude_follow_up() {
+            return None;
+        }
+        if let Some(reason) = self.replay.input_projection_gap() {
+            return Some(reason);
+        }
+        if self.composer.input_ready != Some(true) {
+            return Some("The current screen has no recognized empty Claude composer.");
+        }
+        None
     }
     pub fn delivery_hold(&self) -> Option<&'static str> {
         let mut gate = self.gate.clone();
@@ -217,7 +245,8 @@ impl RuntimeSession {
         gate.captured = gate.captured.max(self.completed_turns);
         gate.retiring = self.inputs.retiring;
         gate.retirement_failed = self.inputs.failed;
-        gate.starting = self.suppress_turns || self.readiness.pending();
+        gate.starting =
+            self.suppress_turns || self.readiness.pending() || self.claude_prompt_gap().is_some();
         gate.hold()
     }
     pub fn refresh(&mut self) {
@@ -418,7 +447,12 @@ impl LiveRegistry {
             .map_or_else(Bytes::new, |p| p.snapshot()))
     }
     pub fn owns_process(&self, id: &str) -> Result<bool> {
-        Ok(self.session(id)?.lock().handle.is_some())
+        Ok(self
+            .session(id)?
+            .lock()
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.connected()))
     }
     pub fn is_stop_requested(&self, id: &str) -> Result<bool> {
         Ok(self.session(id)?.lock().stop_requested)

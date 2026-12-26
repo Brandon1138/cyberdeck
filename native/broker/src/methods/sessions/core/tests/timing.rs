@@ -1,4 +1,8 @@
+mod claude_auto;
+mod codex_bootstrap;
 mod delivery;
+mod managed;
+mod trust;
 mod waits;
 use super::*;
 

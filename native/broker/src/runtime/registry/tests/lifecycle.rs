@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn guarded_codex_brief_waits_through_startup_and_occupied_composer() {
+    let (reg, p, _) = fixture();
+    reg.register_adapter(Arc::new(AdapterFake {
+        provider: Some("codex"),
+        ..Default::default()
+    }));
+    let session = reg.session(ID).unwrap();
+    {
+        let mut r = session.lock();
+        r.record["generation"] = 1.into();
+        r.record["provider"] = "codex".into();
+    }
+    let open = "\x1b[2J\x1b[H› Ask Codex to do anything\r\nGPT-6-Luna low · /pilot\r\n← for agents · ? for shortcuts";
+    let pending = reg.submit_guarded(ID, None, "one request", 1);
+    let startup = async {
+        p.emit("\x1b[2J\x1b[HConnecting to app-server…");
+        sleep(Duration::from_millis(150)).await;
+        p.emit(open);
+        sleep(Duration::from_millis(150)).await;
+        p.emit("\x1b[2J\x1b[H› operator draft\r\n? for shortcuts");
+        sleep(Duration::from_millis(550)).await;
+        assert!(p.writes.lock().is_empty());
+        p.emit(open);
+    };
+    let (result, _) = tokio::join!(pending, startup);
+    result.unwrap();
+    assert_eq!(
+        &*p.writes.lock(),
+        &[Bytes::from_static(b"\x1b[200~one request\x1b[201~\x1b[13u")]
+    );
+}
+
+#[tokio::test]
+async fn guarded_helium_waits_for_a_late_empty_composer_without_resubmitting() {
+    let (reg, p, _) = fixture();
+    reg.register_adapter(Arc::new(AdapterFake {
+        provider: Some("antigravity"),
+        ..Default::default()
+    }));
+    {
+        let session = reg.session(ID).unwrap();
+        let mut r = session.lock();
+        r.record["generation"] = 1.into();
+        r.record["provider"] = "antigravity".into();
+    }
+    let send = reg.submit_guarded(ID, None, "standby", 1);
+    let startup = async {
+        p.emit("\x1b[2J\x1b[HLoading…");
+        sleep(Duration::from_millis(10_150)).await;
+        assert!(p.writes.lock().is_empty());
+        p.emit("\x1b[2J\x1b[H> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n? for shortcuts auto · Gemini Helium · low");
+    };
+    let (result, _) = tokio::join!(send, startup);
+    result.unwrap();
+    assert_eq!(&*p.writes.lock(), &[Bytes::from_static(b"standby\r")]);
+}
+
+#[tokio::test]
 async fn guarded_delivery_waits_for_a_stable_composer_and_fences_control_and_generation() {
     const OPEN: &str = "\x1b[2J\x1b[H> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n? for shortcuts auto · Gemini Neon · high";
     for mode in ["changed", "controlled", "open", "modal"] {

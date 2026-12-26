@@ -49,16 +49,22 @@ fn roots(workspace: &Value) -> Result<Vec<String>> {
     Ok(roots)
 }
 
-pub(super) fn claude_mode(sandbox: &str, auto: bool) -> &'static str {
-    if sandbox != "workspace-write" {
-        "plan"
-    } else if auto {
-        "auto"
-    } else {
-        "manual"
+pub(super) fn claude_mode(sandbox: &str, guest_mount: bool) -> Result<&'static str> {
+    if sandbox != "workspace-write" && !(sandbox == "read-only" && guest_mount) {
+        return Err(error(
+            "PROVIDER_SANDBOX_UNSUPPORTED",
+            "Claude Auto cannot enforce read-only on the host. Choose an OrbStack worker with a read-only workspace mount or a provider with a read-only sandbox.",
+        ));
     }
+    Ok("auto")
 }
-pub(super) fn add(args: &mut Vec<String>, provider: &str, session: &Value) -> Result<()> {
+
+pub(super) fn add(
+    args: &mut Vec<String>,
+    provider: &str,
+    session: &Value,
+    guest_mount: bool,
+) -> Result<()> {
     let sandbox = session["sandbox"].as_str().unwrap_or("read-only");
     let writes = sandbox == "workspace-write";
     let auto = session["approvalMode"] == "auto";
@@ -73,7 +79,10 @@ pub(super) fn add(args: &mut Vec<String>, provider: &str, session: &Value) -> Re
         ));
     }
     if provider == "claude" {
-        extend(args, &["--permission-mode", claude_mode(sandbox, auto)]);
+        extend(
+            args,
+            &["--permission-mode", claude_mode(sandbox, guest_mount)?],
+        );
     } else if session["kind"] == "orchestrator" && writes && auto {
         args.push("--approve-for-me".into());
     } else {

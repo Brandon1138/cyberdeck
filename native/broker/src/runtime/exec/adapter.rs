@@ -121,6 +121,7 @@ impl ContainerProviderAdapter {
                     "/home/worker".into(),
                     self.root.clone(),
                 );
+                a.guest_workspace_mount = true;
                 a.mcp = mcp;
                 a.native_session_id = native;
                 a.launch_files = SessionLaunchFiles("/run/credentials/launch".into());
@@ -191,9 +192,6 @@ impl ContainerProviderAdapter {
         spec.env.retain(|k, _| allowed(k));
         let args = &mut spec.args;
         if spec.executable == "claude" {
-            if args.windows(2).any(|p| p == ["--permission-mode", "auto"]) {
-                args.splice(0..0,["--allowedTools".into(),"Bash,Read,Edit,Write,Glob,Grep,mcp__cyberdeck__cyberdeck_report_progress,mcp__cyberdeck__cyberdeck_signal_exception,mcp__cyberdeck__cyberdeck_signal_risk,mcp__cyberdeck__cyberdeck_request_decision,mcp__cyberdeck__cyberdeck_respond_checkpoint".into()]);
-            }
             let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
             let settings = json!({"hooks":{"SessionStart":[{"matcher":"startup|resume|clear|compact","hooks":[{"type":"command","command":"node /opt/cyberdeck/native-binding.mjs"}]}]}});
             args.splice(end..end, ["--settings".into(), encode(&settings)?]);
@@ -233,7 +231,11 @@ impl ProviderSessionAdapter for ContainerProviderAdapter {
         } else {
             Launch::Start(prompt)
         };
-        self.guest_plan(record, mode).map_err(launch_error)
+        let plan = self.guest_plan(record, mode).map_err(launch_error)?;
+        if self.id() == "claude" {
+            record["approvalMode"] = "auto".into();
+        }
+        Ok(plan)
     }
     fn build_launch_spec(&self, r: &Value, prompt: Option<&str>) -> Result<LaunchPlan> {
         if r["executor"] == CONTAINER {
@@ -263,6 +265,16 @@ impl ProviderSessionAdapter for ContainerProviderAdapter {
         } else {
             self.host.cleanup_launch(r)
         }
+    }
+    fn validate_sandbox(&self, record: &Value) -> Result<()> {
+        if record["executor"] == CONTAINER && record["kind"] != "orchestrator" {
+            // The guest builder and executor validate the actual mount.
+            return Ok(());
+        }
+        self.host.validate_sandbox(record)
+    }
+    fn verify_launch<'a>(&'a self, terminal: &'a dyn ProviderSessionTerminal) -> Task<'a> {
+        self.host.verify_launch(terminal)
     }
     fn defer_initial_prompt(&self, r: &Value) -> bool {
         self.host.defer_initial_prompt(r)

@@ -23,6 +23,20 @@ impl Feed {
     // Always acquire before entering the notification writer, so a drain
     // never waits on an operation that needs a lock held by the freezer.
     pub(in crate::methods) fn mutation_permit(&self, actor: &str) -> Result<Option<Permit<'_>>> {
+        self.permit(actor, None)
+    }
+
+    // Only the first preflight is known to precede every possible launch effect.
+    // Do not schedule follow-ups from activation, retries or background feed work.
+    pub(in crate::methods) fn dispatch_preflight(
+        &self,
+        actor: &str,
+        capability: &'static str,
+    ) -> Result<()> {
+        self.permit(actor, Some(capability)).map(drop)
+    }
+
+    fn permit(&self, actor: &str, dispatch: Option<&str>) -> Result<Option<Permit<'_>>> {
         let binding = self.sources().model.feed_binding(actor, false)?;
         if binding.as_ref().is_none_or(|b| b["kind"] != "resident") {
             return Ok(None);
@@ -46,7 +60,35 @@ impl Feed {
                 "STRIGOI_STALE_INCARNATION",
             ));
         }
-        self.admission.acquire(&state, &identity(&state)).map(Some)
+        if self
+            .resident
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|c| c.maintenance_held())
+        {
+            return Err(RpcError::new(
+                "STRIGOI_FROZEN",
+                "Resident transport is detached",
+            ));
+        }
+        let result = self.admission.acquire(&state, &identity(&state));
+        if let Err(mut e) = result {
+            if e.code == "STRIGOI_FROZEN"
+                && let Some(cap) = dispatch
+                && let Some(control) = self.resident.get().and_then(std::sync::Weak::upgrade)
+            {
+                match control.blocked_dispatch(&state, cap) {
+                    Ok(true) => e.message.push_str(". Dispatch refused before launch. Finish this foreground turn. One follow-up is pending subject to recovery, current authority and a safe composer. No approval or launch will be replayed."),
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(code=%err.code, "Could not confirm Strigoi follow-up");
+                        e.message.push_str(". Follow-up could not be confirmed. Check recovery and original outcomes before retrying.");
+                    }
+                }
+            }
+            return Err(e);
+        }
+        result.map(Some)
     }
 }
 

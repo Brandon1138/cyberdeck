@@ -210,32 +210,46 @@ impl CoordinationEvidence {
         residents: &HashSet<String>,
         controller: Option<&str>,
     ) -> Value {
-        let subjects: Vec<_> = self
-            .subjects
-            .iter()
-            .filter(|s| {
-                ids.contains(s["resources"]["sessionId"].as_str().unwrap_or_default())
-                    || residents
-                        .contains(s["origin"]["creatorSessionId"].as_str().unwrap_or_default())
-                    || controller.is_some_and(|c| {
-                        owns(s, c)
-                            || self.audited_subjects.get(c).is_some_and(|set| {
-                                set.contains(s["subjectId"].as_str().unwrap_or_default())
-                            })
-                    })
-            })
-            .collect();
-        let selected: HashSet<_> = subjects
-            .iter()
-            .filter_map(|s| s["subjectId"].as_str())
-            .collect();
-        let events: Vec<_> = self
-            .events
-            .iter()
-            .filter(|e| selected.contains(e["workerId"].as_str().unwrap_or_default()))
-            .collect();
-        json!({"subjects":subjects,"events":events})
+        select_evidence(
+            self.subjects.iter(),
+            self.events.iter(),
+            &self.audited_subjects,
+            ids,
+            residents,
+            controller,
+        )
     }
+}
+
+fn select_evidence<'a>(
+    subjects: impl Iterator<Item = &'a Value>,
+    events: impl Iterator<Item = &'a Value>,
+    audited: &HashMap<String, HashSet<String>>,
+    ids: &HashSet<String>,
+    residents: &HashSet<String>,
+    controller: Option<&str>,
+) -> Value {
+    let subjects: Vec<_> = subjects
+        .filter(|s| {
+            ids.contains(s["resources"]["sessionId"].as_str().unwrap_or_default())
+                || residents.contains(s["origin"]["creatorSessionId"].as_str().unwrap_or_default())
+                || controller.is_some_and(|c| {
+                    owns(s, c)
+                        || audited.get(c).is_some_and(|set| {
+                            set.contains(s["subjectId"].as_str().unwrap_or_default())
+                        })
+                })
+        })
+        .collect();
+    let selected: HashSet<_> = subjects
+        .iter()
+        .filter_map(|s| s["subjectId"].as_str())
+        .collect();
+    let mut events: Vec<_> = events
+        .filter(|e| selected.contains(e["workerId"].as_str().unwrap_or_default()))
+        .collect();
+    events.sort_by_key(|event| number(event, "ordinal"));
+    json!({"subjects":subjects,"events":events})
 }
 
 pub struct WorkerCoordinationStore {
@@ -256,28 +270,25 @@ fn transactions(path: &Path, file: Option<&std::fs::File>, mode: Mode) -> Result
 }
 
 struct EvidenceFold(PathBuf);
+#[derive(Default)]
+struct EvidenceIndex {
+    ids: super::seen_ids::SeenIds,
+    replay: Replay,
+}
 impl JournalFold for EvidenceFold {
-    type State = CoordinationEvidence;
-    fn project_file(&self, file: Option<&std::fs::File>) -> Option<Result<CoordinationEvidence>> {
-        Some(project_evidence(&self.0, file))
-    }
-    fn fold(&self, _: &mut CoordinationEvidence, _: &str, _: usize) -> Result<()> {
-        Err(super::corrupt())
+    type State = EvidenceIndex;
+    fn fold(&self, state: &mut EvidenceIndex, line: &str, n: usize) -> Result<()> {
+        #[cfg(test)]
+        if n == 1 {
+            EVIDENCE_REPLAYS.set(EVIDENCE_REPLAYS.get() + 1);
+        }
+        let row = Log::Coordination(&self.0).record(line, n, &mut state.ids)?;
+        state.replay.apply(row, Mode::Evidence)
     }
 }
 #[cfg(test)]
 thread_local! {
     pub(crate) static EVIDENCE_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-fn project_evidence(path: &Path, file: Option<&std::fs::File>) -> Result<CoordinationEvidence> {
-    #[cfg(test)]
-    EVIDENCE_REPLAYS.set(EVIDENCE_REPLAYS.get() + 1);
-    let r = transactions(path, file, Mode::Evidence)?;
-    Ok(CoordinationEvidence {
-        subjects: r.subjects.into_values().collect(),
-        events: r.events.into_values().collect(),
-        audited_subjects: r.audited,
-    })
 }
 impl WorkerCoordinationStore {
     pub fn new(state: &Path) -> Self {
@@ -317,7 +328,17 @@ impl WorkerCoordinationStore {
         files::with_journal_exclusivity(&self.path, || self.replay_mode(Mode::Activity))
     }
     pub fn read_evidence(&self) -> Result<CoordinationEvidence> {
-        files::with_journal_exclusivity(&self.path, || self.evidence.lock().read())
+        files::with_journal_exclusivity(&self.path, || {
+            self.evidence.lock().read_selected(|e| {
+                let mut events: Vec<_> = e.replay.events.values().cloned().collect();
+                events.sort_by_key(|event| number(event, "ordinal"));
+                CoordinationEvidence {
+                    subjects: e.replay.subjects.values().cloned().collect(),
+                    events,
+                    audited_subjects: e.replay.audited.clone(),
+                }
+            })
+        })
     }
     pub fn read_evidence_for(
         &self,
@@ -326,16 +347,64 @@ impl WorkerCoordinationStore {
         controller: Option<&str>,
     ) -> Result<Value> {
         files::with_journal_exclusivity(&self.path, || {
-            self.evidence
-                .lock()
-                .read_selected(|e| e.select(ids, residents, controller))
+            self.evidence.lock().read_selected(|index| {
+                let r = &index.replay;
+                select_evidence(
+                    r.subjects.values(),
+                    r.events.values(),
+                    &r.audited,
+                    ids,
+                    residents,
+                    controller,
+                )
+            })
+        })
+    }
+    // Both the initial ownership links and the resulting event selection
+    // come from the same validation. No second replay or lock acquisition.
+    pub(super) fn linked_evidence(
+        &self,
+        ids: &mut HashSet<String>,
+        residents: &HashSet<String>,
+        controller: Option<&str>,
+        expand: impl FnOnce(&mut HashSet<String>),
+    ) -> Result<Value> {
+        files::with_journal_exclusivity(&self.path, || {
+            self.evidence.lock().read_cut(|index| {
+                let r = &index.replay;
+                let initial = select_evidence(
+                    r.subjects.values(),
+                    std::iter::empty(),
+                    &r.audited,
+                    ids,
+                    residents,
+                    controller,
+                );
+                for subject in super::list(&initial, "subjects") {
+                    if let Some(id) = subject["resources"]["sessionId"].as_str() {
+                        ids.insert(id.to_owned());
+                    }
+                }
+                expand(ids);
+                select_evidence(
+                    r.subjects.values(),
+                    r.events.values(),
+                    &r.audited,
+                    ids,
+                    residents,
+                    controller,
+                )
+            })
         })
     }
     pub fn has_evidence_ownership(&self, ids: &HashSet<String>, controller: &str) -> Result<bool> {
         files::with_journal_exclusivity(&self.path, || {
-            self.evidence
-                .lock()
-                .read_selected(|e| e.has_ownership(ids, controller))
+            self.evidence.lock().read_selected(|e| {
+                e.replay.subjects.values().any(|s| {
+                    ids.contains(s["resources"]["sessionId"].as_str().unwrap_or_default())
+                        && owns(s, controller)
+                })
+            })
         })
     }
 }

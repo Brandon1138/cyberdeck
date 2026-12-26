@@ -43,7 +43,7 @@ function recorder(key:string, outputs:(string|number)[]) {
   fixture.inspected=inspectCockpitPanes({spawnSync});
 }
 {
-  const spawnSync=recorder("host",["tmux 3.6a","%1","@8","@8","%9\t1\t"+id,0,"@8","%8\t0\t"+id,0]);
+  const spawnSync=recorder("host",["tmux 3.6a","%1","@8","@8","%9 1 "+id,0,"@8","%8 0 "+id,0]);
   const check=preflightCockpit({spawnSync,insideTmux:true});
   launchCockpit({...cockpit,spawnSync,preflight:check});
   launchCockpit({...cockpit,spawnSync,preflight:check});

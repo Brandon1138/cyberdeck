@@ -69,6 +69,12 @@ struct Mailbox {
     unsettled: BTreeSet<usize>,
 }
 impl Mailbox {
+    fn all(&self) -> Result<Vec<Value>> {
+        self.latest
+            .values()
+            .map(|s| Ok(crate::jsjson::parse(s)?))
+            .collect()
+    }
     fn select(&self, ids: &BTreeSet<usize>) -> Result<Vec<Value>> {
         ids.iter()
             .map(|&i| Ok(crate::jsjson::parse(&self.latest[i])?))
@@ -189,21 +195,23 @@ impl InstructionStore {
         Ok(row)
     }
     fn select<T>(&mut self, query: impl FnOnce(&Mailbox) -> T) -> Result<T> {
-        self.0.read_selected(query).map_err(|error| {
-            if matches!(&error, StoreError::Io(e) if e.kind() == std::io::ErrorKind::IsADirectory) {
-                node::failure(error, "read", None)
-            } else {
-                node::open(error, self.0.path())
-            }
-        })
+        self.0.read_selected(query).map_err(|e| self.read_error(e))
+    }
+    fn read_error(&self, error: StoreError) -> StoreError {
+        if matches!(&error, StoreError::Io(e) if e.kind() == std::io::ErrorKind::IsADirectory) {
+            node::failure(error, "read", None)
+        } else {
+            node::open(error, self.0.path())
+        }
+    }
+    pub(super) fn evidence(&mut self) -> Result<Vec<Value>> {
+        self.0
+            .read_cut(Mailbox::all)
+            .map_err(|e| self.read_error(e))?
     }
     pub fn list(&mut self, session: Option<&str>) -> Result<Vec<Value>> {
         self.select(|m| match session {
-            None => m
-                .latest
-                .values()
-                .map(|s| Ok(crate::jsjson::parse(s)?))
-                .collect(),
+            None => m.all(),
             Some(id) => m
                 .targets
                 .get(id)

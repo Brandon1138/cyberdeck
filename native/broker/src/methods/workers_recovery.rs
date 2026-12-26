@@ -56,7 +56,113 @@ pub(crate) fn recover<R: SessionStarter + ?Sized>(
     .map_err(store_error)?
 }
 
+// A provider can answer before a deliberate session stop, while the lease
+// journal still says "working". Require the entire first-generation history
+// and its matching canonical turn. No inferred success, lease or new delivery.
+pub(super) fn retained_first_reply(row: &Value, ledger: &Value, events: &[Value]) -> bool {
+    let Some([turn]) = ledger["turns"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let [prompt, created, answer, extra @ .., stop, exit] = events else {
+        return false;
+    };
+    let lifecycle = |e: &Value| e["kind"] == "lifecycle" && e["source"] == "broker";
+    let recorded = match extra {
+        [] => true,
+        [event] => lifecycle(event) && event["data"]["completionTarget"] == 1,
+        _ => false,
+    };
+    let data = &answer["data"];
+    recorded
+        && events.iter().all(|e| e["sessionId"] == row["id"])
+        && events
+            .windows(2)
+            .all(|pair| num(&pair[0]["cursor"]) < num(&pair[1]["cursor"]))
+        && prompt["kind"] == "prompt"
+        && prompt["source"] == "human"
+        && prompt["data"]["initial"] == true
+        && lifecycle(created)
+        && created["data"]["executionState"] == "active"
+        && created["data"]["provider"] == row["provider"]
+        && ledger["completedTurns"] == 1
+        && ledger["canonicalTurns"] == 1
+        && ledger["instructionTargets"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && answer["kind"] == "turn"
+        && answer["source"] == "provider"
+        && !text(&answer["id"]).is_empty()
+        && turn["id"] == answer["id"]
+        && turn["sessionId"] == row["id"]
+        && turn["data"]["turnNumber"] == 1
+        && turn["data"]["outcome"] == data["outcome"]
+        && data["provider"] == row["provider"]
+        && data["turnNumber"] == 1
+        && data["transport"] == "provider-native"
+        && data
+            .get("outcome")
+            .is_none_or(|status| status == "completed")
+        && !text(&answer["text"]).trim().is_empty()
+        && lifecycle(stop)
+        && stop["data"]["phase"] == "requested"
+        && lifecycle(exit)
+        && exit["data"]["exitCode"] == row["exitCode"]
+}
+
 impl Context<'_> {
+    fn stopped_after_reply(
+        &self,
+        binding: &Value,
+        prior: &Value,
+        subject: &Value,
+        row: &Value,
+    ) -> bool {
+        let id = text(&prior["subjectId"]);
+        if subject["lifecycle"] != "working"
+            || subject["lease"]["state"] != "orphaned"
+            || subject["lease"]["version"] != prior["lease"]["version"]
+            || row["kind"] != "worker"
+            || row["generation"] != 1
+            || row["executionState"] != "cancelled"
+            // Broker shutdown preserves "done". A direct stop of an idle worker records "stopped".
+            || !matches!(text(&row["attentionState"]), "done" | "stopped")
+            || (row["exitCode"] != 0 && row["exitCode"] != 143)
+            || !row["childIds"].as_array().is_some_and(Vec::is_empty)
+            || !["worker.start", "thread.read", "thread.enqueue"]
+                .iter()
+                .all(|cap| live::allows(binding, cap, &row["cwd"]))
+            || event::summary(self.state(), id) != (false, 0)
+            || self
+                .state()
+                .checkpoints
+                .values()
+                .any(|cp| cp["workerId"] == id && cp["state"] == "pending")
+        {
+            return false;
+        }
+        let mut inbox = crate::store::InstructionStore::new(&self.shared.ctx.state_dir);
+        if !inbox
+            .list(Some(id))
+            .is_ok_and(|instructions| instructions.is_empty())
+        {
+            return false;
+        }
+        // Avoid waiting on a transcript publisher while holding coordination authority.
+        let Some(mut transcript) = self.shared.transcript.try_lock() else {
+            return false;
+        };
+        let Ok(ledger) = transcript.read_completion_ledger(id) else {
+            return false;
+        };
+        // At most six records qualify. Fetch one extra to reject truncation.
+        let Ok(history) = transcript.read(id, 0, 7) else {
+            return false;
+        };
+        history["events"]
+            .as_array()
+            .is_some_and(|events| retained_first_reply(row, &ledger, events))
+    }
+
     pub(super) fn recover_member(
         &mut self,
         binding: &Value,
@@ -84,10 +190,18 @@ impl Context<'_> {
         if subject["lifecycle"] == "done" {
             return Ok(Value::Null);
         }
-        let Some(r) = self
+        if self
             .session(id)
-            .filter(|r| r["exitCode"].is_null() && r["attentionState"] != "interrupted")
-        else {
+            .is_some_and(|row| self.stopped_after_reply(binding, prior, &subject, row))
+        {
+            validate()?;
+            return Ok(Value::Null);
+        }
+        let Some(r) = self.session(id).filter(|r| {
+            r["exitCode"].is_null()
+                && r["attentionState"] != "interrupted"
+                && r["executionState"] != "cancelled"
+        }) else {
             return hold(
                 "worker-interrupted",
                 "Worker process is unavailable. Retained results remain readable; work was not re-dispatched.",

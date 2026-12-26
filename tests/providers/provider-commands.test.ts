@@ -440,7 +440,7 @@ describe("CodexProviderAdapter", () => {
 describe("ClaudeProviderAdapter", () => {
   it("marks orchestrators normal even when the broker inherited stale worker metadata", () => {
     const spec = new ClaudeProviderAdapter().buildLaunchSpec(session({
-      provider: "claude",
+      provider: "claude", sandbox: "workspace-write",
       model: "sonnet",
       kind: "orchestrator",
     }));
@@ -452,7 +452,7 @@ describe("ClaudeProviderAdapter", () => {
 
   it("starts an orchestrator with native system instructions and MCP but no positional user prompt", () => {
     const orchestrator = session({
-      provider: "claude",
+      provider: "claude", sandbox: "workspace-write",
       model: "opus",
       kind: "orchestrator",
       providerInstructions: "Cyberdeck orchestrator guidance",
@@ -468,8 +468,7 @@ describe("ClaudeProviderAdapter", () => {
   });
 
   it.each([
-    ["read-only", "plan"],
-    ["workspace-write", "manual"],
+    ["workspace-write", "auto"],
   ] as const)("maps %s to %s without choosing a model", (sandbox, permissionMode) => {
     // A model must be supplied explicitly: unlike Codex, a Claude launch with an omitted model is
     // refused outright, because the recorded native default displayed Fable.
@@ -484,7 +483,7 @@ describe("ClaudeProviderAdapter", () => {
       "--permission-mode",
       permissionMode,
       "--disallowedTools",
-      "Agent,Task",
+      "Agent,Task,EnterPlanMode",
       "--model",
       "sonnet",
     ]);
@@ -493,16 +492,15 @@ describe("ClaudeProviderAdapter", () => {
 
   it("forwards only the explicitly supplied model", () => {
     const spec = new ClaudeProviderAdapter().buildLaunchSpec(
-      session({ provider: "claude", name: "proof", model: "sonnet" }),
+      session({ provider: "claude", sandbox: "workspace-write", name: "proof", model: "sonnet" }),
     );
     expect(spec.args.slice(-2)).toEqual(["--model", "sonnet"]);
   });
 
   it("maps explicit auto approval mode for Claude Opus without using a bypass mode", () => {
     const spec = new ClaudeProviderAdapter().buildLaunchSpec(session({
-      provider: "claude",
+      provider: "claude", sandbox: "workspace-write",
       model: "opus",
-      sandbox: "workspace-write",
       approvalMode: "auto",
     }));
     expect(spec.args).toContain("auto");
@@ -513,7 +511,7 @@ describe("ClaudeProviderAdapter", () => {
 
   it("forwards explicit Claude effort on launch and resume", () => {
     const record = session({
-      provider: "claude",
+      provider: "claude", sandbox: "workspace-write",
       name: "proof",
       model: "sonnet",
       effort: "high",
@@ -527,7 +525,7 @@ describe("ClaudeProviderAdapter", () => {
 
   it("passes a new thread's initial task as one positional argument", () => {
     const spec = new ClaudeProviderAdapter().buildLaunchSpec(
-      session({ provider: "claude", name: "proof", model: "sonnet" }),
+      session({ provider: "claude", sandbox: "workspace-write", name: "proof", model: "sonnet" }),
       "Inspect the failure\nthen fix it",
     );
     expect(spec.args.slice(-2)).toEqual(["--", "Inspect the failure\nthen fix it"]);
@@ -544,7 +542,7 @@ describe("ClaudeProviderAdapter", () => {
 
   it("resumes the exact Claude conversation using the UUID Cyberdeck assigned at launch", () => {
     const record = session({
-      provider: "claude",
+      provider: "claude", sandbox: "workspace-write",
       name: "claude-haiku-ping",
       model: "haiku",
       kind: "orchestrator",
@@ -562,10 +560,10 @@ describe("ClaudeProviderAdapter", () => {
       "--name",
       "claude-haiku-ping",
       "--permission-mode",
-      "plan",
+      "auto",
       "--disallowedTools",
       // Orchestrators drop user scope, so the operator's denials are re-asserted here instead.
-      "Agent,Task,Skill(update-config)",
+      "Agent,Task,EnterPlanMode,Skill(update-config)",
       "--model",
       "haiku",
       "--append-system-prompt-file",
@@ -637,8 +635,8 @@ describe("strict MCP isolation", () => {
     const mcp = { nodePath: "/node", cliPath: "/cyberdeck.js" };
     const claude = new ClaudeProviderAdapter({ mcp });
     for (const spec of [
-      claude.buildLaunchSpec(session({ provider: "claude", model: "sonnet", kind: "worker" })),
-      claude.buildResumeSpec(session({ provider: "claude", model: "sonnet", kind: "worker" })),
+      claude.buildLaunchSpec(session({ provider: "claude", model: "sonnet", kind: "worker", sandbox: "workspace-write" })),
+      claude.buildResumeSpec(session({ provider: "claude", model: "sonnet", kind: "worker", sandbox: "workspace-write" })),
     ]) {
       expect(spec.args).toContain("--mcp-config");
       expect(spec.args).toContain("--strict-mcp-config");
@@ -678,6 +676,7 @@ describe("extended interactive provider adapters", () => {
     const spec = adapter.buildLaunchSpec(session({
       provider,
       model,
+      ...(provider === "claude" ? { sandbox: "workspace-write" as const } : {}),
       ...(provider === "antigravity" ? { effort: "low" as const } : {}),
     }));
     expect(spec.env).toMatchObject({

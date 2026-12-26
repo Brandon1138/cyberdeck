@@ -275,3 +275,6 @@ async fn writable_discovered_models_gate_selection_and_launch() {
     .await;
     close(reg).await;
 }
+
+#[path = "maintenance_tests.rs"]
+mod maintenance_tests;

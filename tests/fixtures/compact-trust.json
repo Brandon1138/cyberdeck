@@ -1,0 +1,10 @@
+{
+  "claude": [
+    "Trust this folder?\n/repo/work tree\nFiles here can run code without asking.\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel",
+    "Trust this folder?\n/repo/work tree\nFiles here can run code without asking.\n  No, exit\n❯ Yes, I trust this folder\nEnter to confirm · Esc to cancel"
+  ],
+  "codex": [
+    "Folder access\n/repo/work tree\nTrust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center",
+    "Folder access\n/repo/work tree\nTrust this folder?\n  1. Trust and continue\n› 2. Back to Agent Command Center"
+  ]
+}

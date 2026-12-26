@@ -17,7 +17,7 @@ import { review } from "./pilot-orc.mjs";
 
 const catalog=["codex","claude","antigravity","cursor","grok"].map((provider,i)=>({
   provider,models:[["code-1"],["sonnet","fable"],["gemini-1-high","gemini-1-low","gemini-orchestrator"],["grok-1-high","claude-fable-high"],["sample-grok"]][i],
-  efforts:i>=3?[]:["low","high"],approvalModes:i===3?["auto"]:["prompt"],source:"provider-query",
+  efforts:i>=3?[]:["low","high"],approvalModes:i===3?["auto"]:i===1?["prompt","auto"]:["prompt"],source:"provider-query",
   modelEfforts:i===0?{"code-1":["low"]}:undefined,
 }));
 const settings={identity:"a".repeat(32),armedAt:10,workspaces:{pilot:"/scratch"},catalog};
@@ -38,10 +38,12 @@ function fixture(t,pair) {
   const settingsForTest=loadDirect(root,config.direct);
   const rows=[],sends=[],launches=[],published=[],issues=[],warnings=[];
   const deck={
+    async capabilities(){return settingsForTest.catalog},
+    async peerEnabled(){return pair?.enabled!==false},
     async launchWorker(p) {
       launches.push(p);
       const r={...p,id:randomUUID(),generation:1,executionState:"active"};
-      rows.push(r);return r.id;
+      rows.push(r);return {...r};
     },
     async promptSession(id,text) { sends.push([id,text]); },
     async rows(){return rows},
@@ -61,7 +63,7 @@ function fixture(t,pair) {
         const id=randomUUID();
         rows.push({...params,kind:"orchestrator",id,name:"Fleet Orc",generation:1,executionState:"active",
           orchestratorScope:"fleet",sandbox:["antigravity","grok"].includes(params.provider)?"read-only":"workspace-write"});
-        return {sessionId:id};
+        return {...rows.at(-1)};
       },
     }):undefined});
     relay=createRelay({api,ledger,config,deck,direct,warn:(...a)=>warnings.push(a)});
@@ -74,6 +76,97 @@ function fixture(t,pair) {
     advance(ms){offset+=ms},settings:settingsForTest,get ledger(){return ledger}};
 }
 
+test("model pages share only the current poll's role-specific discovery, never launch checks",async t=>{
+  const x=fixture(t),calls=[];
+  x.deck.capabilities=async orc=>{calls.push(orc);return x.settings.catalog};
+  for(const provider of ["grok","cursor","grok","claude"])
+    x.issues.push(envelope(cmd({action:"models",provider}),x.issues.length+1));
+  await x.tick();
+  assert.deepEqual(calls,[false,true]);
+  assert.equal(x.published.filter(p=>p.status==="completed").length,4);
+  await x.tick(cmd({action:"models",provider:"grok"}));
+  assert.deepEqual(calls,[false,true,false,true]);
+  await x.tick(start({action:"start-orc",model:"sample-grok",provider:"grok",effort:undefined}));
+  assert.deepEqual(calls,[false,true,false,true,true]);
+});
+
+test("legacy broker discovery keeps Haiku workers but withholds unsupported Orc approvals",async t=>{
+  const x=fixture(t);
+  x.settings.catalog.find(p=>p.provider==="claude").models.push("haiku");
+  x.deck.capabilities=async orc=>orc?[]:x.settings.catalog;
+  await x.tick(cmd({action:"models"}));
+  const summary=JSON.parse(x.published.at(-1).text).providers.find(p=>p.provider==="claude");
+  assert.equal(summary.models,2);assert.deepEqual(summary.orcUnavailable,["haiku"]);
+  await x.tick(cmd({action:"models",provider:"claude"}));
+  const page=JSON.parse(x.published.at(-1).text);
+  assert.deepEqual(page.orcUnavailable,["haiku"]);
+  const item=page.models.find(m=>m.model==="haiku");
+  assert.equal(item.worker,true);assert.equal(item.orc,false);
+  await x.tick(start({action:"start-orc",provider:"claude",model:"haiku",effort:"low"}));
+  assert.equal(x.published.at(-1).status,"rejected");
+  assert.match(x.published.at(-1).text,/ORCHESTRATOR_SELECTION_UNSUPPORTED/);
+  assert.equal(x.launches.length,0);
+});
+
+test("a stale Cursor export cannot authorize either role on Grok Build",async t=>{
+  const x=fixture(t);
+  const cursor=x.settings.catalog.find(p=>p.provider==="cursor");
+  cursor.models=["grok-4.7-low"];
+  const grok=x.settings.catalog.find(p=>p.provider==="grok");
+  grok.models=["grok-4.7"];grok.efforts=["low"];grok.modelEfforts={"grok-4.7":["low"]};
+  x.deck.capabilities=async()=>[{...cursor,source:"fallback-catalog",fallbackReason:"private details"},
+    {...grok,models:["grok-4.7","other"],modelEfforts:{"grok-4.7":["low","high"]}}];
+  await x.tick(cmd({action:"models"}));
+  const response=JSON.parse(x.published.at(-1).text);
+  const old=response.providers.find(p=>p.provider==="cursor");
+  assert.equal(old.models,0);assert.equal(old.worker,false);assert.equal(old.orc,false);
+  assert.equal(response.providers.find(p=>p.provider==="grok").models,1);
+  for (const action of ["start-orc","start-worker"]) {
+    const request=start({action,provider:"cursor",model:"grok-4.7-low"});
+    delete request.effort;
+    await x.tick(request);
+    assert.equal(x.published.at(-1).status,"rejected");
+    assert.match(x.published.at(-1).text,/CURSOR_LISTING_UNAVAILABLE/);
+  }
+  assert.equal(x.sends.length,0);assert.equal(x.launches.length,0);
+  assert.doesNotMatch(JSON.stringify(x.published),/private details/);
+  await x.tick(start({target:"fresh-grok",provider:"grok",model:"grok-4.7",effort:"low"}));
+  assert.equal(x.launches.length,1);
+  const {provider,model,effort,sandbox,approvalMode}=x.launches[0];
+  assert.deepEqual({provider,model,effort,sandbox,approvalMode},
+    {provider:"grok",model:"grok-4.7",effort:"low",sandbox:"read-only",approvalMode:"prompt"});
+  assert.equal(x.sends.length,1);
+});
+
+test("Grok approval is rechecked against the Orc listing before launch and never replayed",async t=>{
+  const {x,command,decide}=await paired(t,"grok");
+  const decision=decide();
+  x.deck.capabilities=async orc=>orc?[]:x.settings.catalog;
+  await x.tick(decision);
+  const final=x.ledger.get(command.id).events.at(-1).packet;
+  assert.equal(final.status,"rejected");assert.match(final.text,/GROK_LISTING_UNAVAILABLE/);
+  x.deck.capabilities=async()=>x.settings.catalog;
+  x.reopen();await x.tick(decision);
+  assert.equal(x.launches.length,0);assert.equal(x.sends.length,0);
+});
+
+test("model and effort drift fail closed, including failed and duplicate probes",async t=>{
+  for (const mode of ["effort","model","duplicate","unavailable"]) {
+    const x=fixture(t);
+    const p=x.settings.catalog.find(p=>p.provider==="grok");
+    p.efforts=["low"];p.modelEfforts={"sample-grok":["low"]};
+    x.deck.capabilities=async()=>{
+      if (mode==="unavailable") throw Error("private provider error");
+      if (mode==="duplicate") return [p,p];
+      return mode==="model"?[{...p,models:["other"]}]:[{...p,modelEfforts:{"sample-grok":[]}}];
+    };
+    await x.tick(start({provider:"grok",model:"sample-grok",effort:"low"}));
+    assert.equal(x.published.at(-1).status,"rejected");
+    assert.equal(x.launches.length,0);assert.equal(x.sends.length,0);
+    assert.doesNotMatch(JSON.stringify(x.published),/private provider error/);
+  }
+});
+
 test("all five providers and exact effort rules, without Fable or fallback",()=>{
   assert.equal(describe(settings,cmd()).providers.length,5);
   assert.equal(selection(settings,{provider:"grok",model:"sample-grok"}).sandbox,"read-only");
@@ -84,7 +177,10 @@ test("all five providers and exact effort rules, without Fable or fallback",()=>
   assert.equal(selection({...settings,catalog:[{...catalog[4],source:"fallback-catalog"}]},
     {provider:"grok",model:"sample-grok"}),null);
   assert.equal(selection(settings,start({provider:"codex",model:"code-1",effort:"low"})).approvalMode,"prompt");
-  assert.equal(selection(settings,start({provider:"claude",model:"sonnet"})).model,"sonnet");
+  assert.deepEqual(selection(settings,start({provider:"claude",model:"sonnet"})),
+    {provider:"claude",model:"sonnet",effort:"high",sandbox:"workspace-write",approvalMode:"auto"});
+  assert.equal(selection({...settings,catalog:[{...catalog[1],approvalModes:["prompt"]}]},
+    start({provider:"claude",model:"sonnet"})),null);
   assert.equal(selection(settings,start()).effort,"high");
   assert.equal(selection(settings,{provider:"cursor",model:"grok-1-high"}).approvalMode,"prompt");
   for (const bad of [{model:"default"},{effort:"low"},{provider:"cursor",model:"grok-1-high"},
@@ -180,7 +276,7 @@ test("uncertain launch never retries, even for the same alias after restart",asy
 });
 test("a lost response reconciles only the exact row, disallows recycled generations and untrusted output",async t=>{
   const x=fixture(t),native=x.deck.launchWorker,first=start();
-  x.deck.launchWorker=async p=>{await native(p);throw new Error()};
+  x.deck.launchWorker=async p=>{await native(p);throw Object.assign(new Error(),{stage:"response"})};
   await x.tick(first);assert.equal(x.sends.length,1);
   symlinkSync(join(x.root,"providers.json"),join(x.rows[0].cwd,"501-reply-"+first.id+".txt"));
   x.rows[0].generation++;
@@ -202,14 +298,16 @@ test("mismatched launch, duplicate rows and withdrawn issues never receive promp
     if(mode==="withdrawn")assert.equal(x.launches.length,0);
   }
 });
-test("CLI uses independent top-level launches and exact selections, no actor, parent or shell",async()=>{
-  const seen=[];
-  const deck=createDeck({cyberdeckPath:"/example/cyberdeck",targets:{},run:async(path,args,options)=>{
-    assert.equal(options.shell,false);seen.push(args);return {stdout:""};
-  }});
-  await deck.launchWorker({provider:"cursor",model:"grok-1-high",cwd:"/a b",name:"pilot",approvalMode:"prompt",sandbox:"workspace-write"});
-  assert.deepEqual(seen[0],["start","--provider","cursor","--model","grok-1-high","--cwd","/a b",
-    "--name","pilot","--sandbox","workspace-write","--approval-mode","prompt"]);
+test("direct methods cannot silently route around an unavailable broker through the CLI",async t=>{
+  const {root}=fixture(t), seen=[];
+  const deck=createDeck({direct:{brokerSocket:join(root,"absent.sock")},targets:{},
+    run:async(_,args)=>{seen.push(args);return {stdout:"[]"}}});
+  const plan={kind:"worker",provider:"cursor",model:"grok-1-high",cwd:root,name:"pilot",approvalMode:"prompt",sandbox:"workspace-write"};
+  assert.throws(()=>deck.launchWorker(plan),{stage:"socket"});
+  await assert.rejects(deck.rows(),{stage:"socket"});
+  await assert.rejects(deck.promptSession(randomUUID(),"test",1),{stage:"socket"});
+  await assert.rejects(deck.peerEnabled(root),{stage:"socket"});
+  assert.deepEqual(seen,[]);
 });
 
 test("a missing answer generates one reminder without scraping previews or polling the Fleet",async t=>{
@@ -557,7 +655,19 @@ test("paired Dot approval survives reload, launches once, and steers the same Or
 for (const mode of ["wrong-key","quote","request","challenge","revoked","declined","expired","withdrawn","disabled","altered-plan","altered-policy","altered-issue","altered-expiry","lost"]) {
   test("paired Dot refuses or fences "+mode+" without duplicate dispatch",async t=>{
     const {x,command,pair,approval,decide}=await paired(t);
-    if(mode==="altered-policy") approval.sandbox=approval.sandbox==="workspace-write"?"read-only":"workspace-write";
+    if(mode==="altered-policy") {
+      approval.sandbox="read-only";
+      assert.throws(()=>decide("yes"));
+      approval.sandbox="workspace-write";
+      approval.approvalMode="prompt";
+      assert.throws(()=>decide("yes"));
+      await x.tick();
+      x.reopen();
+      await x.tick();
+      assert.equal(x.launches.length,0);
+      assert.equal(x.sends.length,0);
+      return;
+    }
     if(mode==="altered-issue") approval.issue++;
     if(mode==="altered-expiry") approval.expiresAt-=60_000;
     const d=decide(mode==="declined"?"no":"yes");
@@ -600,7 +710,7 @@ async function operator(t,provider="claude") {
       const id=randomUUID();
       x.rows.push({...params,kind:"orchestrator",id,name:"Fleet Orc",generation:1,executionState:"active",
         orchestratorScope:"fleet",sandbox:provider==="claude"?"workspace-write":"read-only"});
-      return {sessionId:id};
+      return {...x.rows.at(-1)};
     }};
   return {x,context,calls,request};
 }
@@ -611,7 +721,7 @@ test("operator confirms the displayed brief once and the alias follows the verif
     assert.equal(shown.brief,request.text);assert.equal(shown.id,request.id);
     assert.equal(shown.provider,"claude");return "YES";
   }}),"ready");
-  assert.deepEqual(calls,[{scope:"fleet",projectRoot:null,cwd:join(x.root,request.id),provider:"claude",model:"sonnet",effort:"high",approvalMode:"prompt"}]);
+  assert.deepEqual(calls,[{scope:"fleet",projectRoot:null,cwd:join(x.root,request.id),provider:"claude",model:"sonnet",effort:"high",approvalMode:"auto"}]);
   assert.equal(x.sends.length,0);
   await x.tick();
   assert.equal(x.ledger.session("test").sessionId,x.rows[0].id);
@@ -647,10 +757,10 @@ test("a mismatched Orc permission at launch or before delivery never receives th
     const launch=context.create;
     await review({...context,create:async params=>{
       const r=await launch(params);
-      if (phase==="launch") x.rows[0].approvalMode="auto";
+      if (phase==="launch") x.rows[0].approvalMode="prompt";
       return r;
     }});
-    if (phase==="handoff") x.rows[0].approvalMode="auto";
+    if (phase==="handoff") x.rows[0].approvalMode="prompt";
     await x.tick();assert.equal(x.sends.length,0);
     assert.equal(x.published.at(-1).status,phase==="launch"?"unknown":"rejected");
   }

@@ -8,6 +8,11 @@ and persisted schemas remain under active alpha development.
 
 ### Added
 
+- `cyberdeck strigoi maintain --stop-other-sessions` lets a confirmed rebuild and restart
+  proceed while other sessions are live. Strigoi is detached and reattached. Every other
+  worker and Orc ends with the old broker. The default still refuses, and the choice is bound
+  to the request ID.
+
 - Explicit orchestrator attention waits: `cyberdeck_attention_arm` and
   `cyberdeck_attention_cancel` persist an objective, worker completion targets,
   a broker epoch, and cancellation. Optional attention receipts on
@@ -17,6 +22,26 @@ and persisted schemas remain under active alpha development.
   durable state; attention scheduling and JEV evaluation remain later gates.
 
 ### Fixed
+
+- Opening an orchestrator that is already shown beside Fleet focuses its pane when the shell has
+  no UTF-8 locale, instead of adding a second one.
+
+- A new Codex Strigoi or Orc no longer waits for someone to type before it accepts automated
+  instructions. Codex spins its title while it loads tools, and the broker held a turn open for
+  that. It now releases the turn once Codex confirms that the conversation is unused.
+
+- The broker recognises an idle Codex prompt when the footer shows a display name such as
+  `GPT-6.3 Astra` in place of the model ID.
+
+- Strigoi recovery also recognises a worker that was stopped directly after its only reply
+  completed, not just one that ended with the broker.
+
+- `Ctrl+X` in Fleet's session tree keeps the stopped row selected in place until you move away.
+  Deleting it moves focus to a neighbouring row that was already visible.
+
+- Strigoi recovery recognises a worker that was stopped after its only reply completed, instead
+  of holding on it as interrupted. It requires the full retained history and never sends the
+  work again.
 
 - Broker notification recovery reuses a file-validated instruction projection instead of
   reparsing the entire mailbox journal for each controller. External writes and replacements

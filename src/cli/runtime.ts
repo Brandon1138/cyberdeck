@@ -32,7 +32,7 @@ export interface StartOptions {
   effort?: ReasoningEffort;
   role?: string;
   name?: string;
-  sandbox: "read-only" | "workspace-write";
+  sandbox?: "read-only" | "workspace-write";
   executor?: "host" | "orbstack-container";
   executionProfile?: string;
   approvalMode?: ApprovalMode;
@@ -89,11 +89,11 @@ export function addSessionOptions(command: Command, allowAttach: boolean): Comma
       .choices(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]))
     .option("--role <role>", "optional opaque user-defined role label")
     .option("--name <name>", "session name")
-    .addOption(new Option("--approval-mode <mode>", "provider permission/approval behavior")
+    .addOption(new Option("--approval-mode <mode>", "provider approval mode (Claude always uses native Auto)")
       .choices(["prompt", "auto"]))
     .addOption(new Option("--executor <executor>").choices(["host", "orbstack-container"]))
     .option("--execution-profile <profile>", "trusted execution profile")
-    .addOption(new Option("--sandbox <sandbox>").choices(["read-only", "workspace-write"]).default("read-only"));
+    .addOption(new Option("--sandbox <sandbox>", "defaults to workspace-write for Claude and read-only otherwise. Claude read-only requires OrbStack").choices(["read-only", "workspace-write"]));
   if (allowAttach) command.option("--attach", "attach a controlling client immediately");
   return command;
 }
@@ -278,14 +278,15 @@ export function sessionRequest(options: StartOptions, parentSessionId?: string) 
     provider: options.provider,
     cwd: options.cwd,
     detached: parentSessionId !== undefined || options.attach !== true,
-    sandbox: options.sandbox,
+    sandbox: options.sandbox ?? (options.provider === "claude" ? "workspace-write" : "read-only"),
     ...(options.executor === undefined ? {} : { executor: options.executor }),
     ...(options.executionProfile === undefined ? {} : { executionProfile: options.executionProfile }),
     ...(options.model === undefined ? {} : { model: options.model }),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
     ...(options.role === undefined ? {} : { role: options.role }),
     ...(options.name === undefined ? {} : { name: options.name }),
-    ...(options.approvalMode === undefined ? {} : { approvalMode: options.approvalMode }),
+    ...(options.provider === "claude" ? { approvalMode: "auto" as const }
+      : options.approvalMode === undefined ? {} : { approvalMode: options.approvalMode }),
     ...(parentSessionId === undefined ? {} : { parentSessionId }),
   };
 }

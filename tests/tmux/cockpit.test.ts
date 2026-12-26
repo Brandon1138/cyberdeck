@@ -79,7 +79,7 @@ describe("launchCockpit", () => {
       if (args[0] === "list-panes") {
         return {
           status: 0,
-          stdout: `%7\t/absolute/node /absolute/cli.js attach ${orchestratorSessionId} --cockpit-return detach\n`,
+          stdout: `%7 /absolute/node /absolute/cli.js attach ${orchestratorSessionId} --cockpit-return detach\n`,
         };
       }
       return { status: 0 };
@@ -94,7 +94,7 @@ describe("launchCockpit", () => {
     });
     expect(calls).toEqual([
       { command: "tmux", args: ["has-session", "-t", target] },
-      { command: "tmux", args: ["list-panes", "-t", target, "-F", "#{pane_id}\t#{pane_start_command}"] },
+      { command: "tmux", args: ["list-panes", "-t", target, "-F", "#{pane_id} #{pane_start_command}"] },
       { command: "tmux", args: ["select-pane", "-t", "%7"] },
       { command: "tmux", args: ["attach-session", "-t", target] },
     ]);
@@ -105,7 +105,7 @@ describe("launchCockpit", () => {
     const spawnSync = vi.fn<SpawnSyncLike>((command, args) => {
       calls.push({ command, args });
       if (args[0] === "list-panes") {
-        return { status: 0, stdout: "%0\t/absolute/node /absolute/cli.js dashboard\n" };
+        return { status: 0, stdout: "%0 /absolute/node /absolute/cli.js dashboard\n" };
       }
       return { status: 0 };
     });
@@ -138,8 +138,8 @@ describe("launchCockpit", () => {
         return {
           status: 0,
           stdout: [
-            "%0\t/absolute/node /absolute/cli.js dashboard",
-            `%1\t/absolute/node /absolute/cli.js attach ${otherSessionId} --cockpit-return detach`,
+            "%0 /absolute/node /absolute/cli.js dashboard",
+            `%1 /absolute/node /absolute/cli.js attach ${otherSessionId} --cockpit-return detach`,
           ].join("\n"),
         };
       }
@@ -365,7 +365,7 @@ describe("launchCockpit inside the window Fleet already occupies", () => {
     presentationCommand: "switch-client" as const,
     hostPaneId: hostPane,
   };
-  const paneFormat = "#{pane_id}\t#{pane_dead}\t#{pane_start_command}";
+  const paneFormat = "#{pane_id} #{pane_dead} #{pane_start_command}";
 
   function tmuxWith(panesByWindow: Record<string, string>, windowStatus = 0) {
     const calls: Array<{ command: string; args: string[] }> = [];
@@ -396,8 +396,8 @@ describe("launchCockpit inside the window Fleet already occupies", () => {
   it("splits Fleet's own pane instead of switching to a session named after a cwd", () => {
     const { calls, spawnSync } = tmuxWith({
       [hostWindow]: [
-        `${hostPane}\t0\t/absolute/node /absolute/cli.js`,
-        `%4\t0\t/absolute/node /absolute/cli.js attach ${otherSessionId}`,
+        `${hostPane} 0 /absolute/node /absolute/cli.js`,
+        `%4 0 /absolute/node /absolute/cli.js attach ${otherSessionId}`,
       ].join("\n"),
     });
 
@@ -423,9 +423,9 @@ describe("launchCockpit inside the window Fleet already occupies", () => {
   it("adds exactly one pane and emits no session, window, or terminating verb", () => {
     const { calls, spawnSync } = tmuxWith({
       [hostWindow]: [
-        `%1\t0\tvim`,
-        `${hostPane}\t0\t/absolute/node /absolute/cli.js`,
-        `%4\t0\t/absolute/node /absolute/cli.js attach ${otherSessionId}`,
+        `%1 0 vim`,
+        `${hostPane} 0 /absolute/node /absolute/cli.js`,
+        `%4 0 /absolute/node /absolute/cli.js attach ${otherSessionId}`,
       ].join("\n"),
     });
 
@@ -445,8 +445,8 @@ describe("launchCockpit inside the window Fleet already occupies", () => {
   it("focuses a live pane that already carries this orchestrator", () => {
     const { calls, spawnSync } = tmuxWith({
       [hostWindow]: [
-        `${hostPane}\t0\t/absolute/node /absolute/cli.js`,
-        `%9\t0\t/absolute/node /absolute/cli.js attach ${orchestratorSessionId}`,
+        `${hostPane} 0 /absolute/node /absolute/cli.js`,
+        `%9 0 /absolute/node /absolute/cli.js attach ${orchestratorSessionId}`,
       ].join("\n"),
     });
 
@@ -459,8 +459,8 @@ describe("launchCockpit inside the window Fleet already occupies", () => {
   it("refuses a dead pane still advertising this orchestrator", () => {
     const { calls, spawnSync } = tmuxWith({
       [hostWindow]: [
-        `${hostPane}\t0\t/absolute/node /absolute/cli.js`,
-        `%9\t1\t/absolute/node /absolute/cli.js attach ${orchestratorSessionId}`,
+        `${hostPane} 0 /absolute/node /absolute/cli.js`,
+        `%9 1 /absolute/node /absolute/cli.js attach ${orchestratorSessionId}`,
       ].join("\n"),
     });
 
@@ -473,8 +473,8 @@ describe("launchCockpit inside the window Fleet already occupies", () => {
 
   it("refuses a matching pane that lives in another window", () => {
     const { calls, spawnSync } = tmuxWith({
-      [hostWindow]: `${hostPane}\t0\t/absolute/node /absolute/cli.js`,
-      "@2": `%9\t0\t/absolute/node /absolute/cli.js attach ${orchestratorSessionId}`,
+      [hostWindow]: `${hostPane} 0 /absolute/node /absolute/cli.js`,
+      "@2": `%9 0 /absolute/node /absolute/cli.js attach ${orchestratorSessionId}`,
     });
 
     present(spawnSync);

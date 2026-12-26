@@ -43,7 +43,7 @@ export async function answerOrchestratorModal(
   if (!modal.answers.some(({ id }) => id === request.answer)) return { ...base, code: "MODAL_ANSWER_UNSUPPORTED", modal };
   const targetGeneration = target.generation;
   const policyInput = { cwd: target.cwd, kind: modal.kind, sessionId: target.id,
-    answer: request.answer, fingerprint: modal.fingerprint, evidence: modal.evidence };
+    provider: target.provider, answer: request.answer, fingerprint: modal.fingerprint, evidence: modal.evidence };
   const decision = await deps.policy?.evaluate(policyInput);
   if (decision?.allowed !== true) return { ...base, code: "MODAL_POLICY_DENIED", modal,
     detail: decision?.reason ?? "This broker has no modal answer policy configured" };
@@ -54,6 +54,12 @@ export async function answerOrchestratorModal(
     occurredAt: new Date().toISOString(), data: auditData });
   if (deps.bindings.withAuthority === undefined) return { ...base, code: "DENIED", detail: "Binding authority transaction unavailable" };
   const attempt = await deps.bindings.withAuthority(async () => {
+    if (modal.kind === "workspace-trust") {
+      const current = await deps.policy?.evaluate(policyInput);
+      if (!current?.allowed || current.root !== decision.root) {
+        return { code: "MODAL_POLICY_DENIED" as const, detail: "Repository or grant changed during modal authorization" };
+      }
+    }
     const currentBinding = await deps.bindings.findBySessionId(request.actorSessionId);
     const currentTargetBinding = await deps.bindings.findBySessionId(request.targetSessionId);
     let currentActor, currentTarget;
@@ -62,7 +68,7 @@ export async function answerOrchestratorModal(
     if (currentBinding === undefined || currentTargetBinding === undefined
       || currentActor.kind !== "orchestrator" || currentActor.executionState !== "active" || currentActor.exitCode !== null
       || currentTarget.kind !== "orchestrator" || currentTarget.executionState !== "active" || currentTarget.exitCode !== null
-      || currentTarget.cwd !== policyInput.cwd || currentTarget.generation !== targetGeneration
+      || currentTarget.cwd !== policyInput.cwd || currentTarget.provider !== policyInput.provider || currentTarget.generation !== targetGeneration
       || !grantAllows(currentBinding.grant, "thread.enqueue", currentTarget)) {
       return { code: "DENIED" as const, detail: "Actor or target authority changed during modal checks" };
     }

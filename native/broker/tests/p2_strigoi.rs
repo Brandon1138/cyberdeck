@@ -126,7 +126,14 @@ fn run(name: &str) {
                 Err(e) => json!({"error":{"code":e.code,"message":e.message}}),
             },
         };
-        let want = if let Some(e) = step.get("error") {
+        let want = if method == "agent.strigoi.checkpoint"
+            && step["error"]
+                == json!({"code":"INTERNAL_ERROR","message":"STRIGOI_MUTATION_CONFLICT"})
+        {
+            // Deliberate native RPC refinement of this specific TS error:
+            // distinguish reuse from a retryable unknown publication.
+            json!({"error":{"code":"STRIGOI_MUTATION_CONFLICT","message":"STRIGOI_MUTATION_CONFLICT"}})
+        } else if let Some(e) = step.get("error") {
             json!({"error":e})
         } else {
             json!({"result":step["result"]})

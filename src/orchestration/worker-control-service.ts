@@ -1,11 +1,14 @@
+import { recheckTrustGrant, type ModalAnswerPolicyPort } from "./worker-trust-grant.js";
+export type { ModalAnswerPolicyPort } from "./worker-trust-grant.js";
 import { refuseResidentWorkerControl } from "./strigoi-control.js";
 import { admitted, type StrigoiAdmission } from "./strigoi-admission.js";
 import { recoverResidentWorkers } from "./worker-resident-recovery.js";
 import { compactEvent } from "./worker-event-projection.js";
 import { randomUUID } from "node:crypto";
+import type { BrokerEvent } from "../domain/events.js";
 import { z } from "zod";
 import { grantAllows, type CapabilityGrant, type CyberdeckCapability } from "../domain/capability.js";
-import type { ModalKind, WorkerModalDescriptor } from "../domain/modal-descriptor.js";
+import type { WorkerModalDescriptor } from "../domain/modal-descriptor.js";
 import { orchestratorController, type OrchestratorBinding } from "../domain/orchestrator.js";
 import type { SessionRecord } from "../domain/session.js";
 import {
@@ -316,14 +319,6 @@ export class WorkerControlError extends Error {
   }
 }
 
-/**
- * The one gate over automated modal answers. `ModalAnswerPolicy` implements it from the operator's
- * grant ledger; absent (not composed), every `answer_modal` is refused as policy-denied.
- */
-export interface ModalAnswerPolicyPort {
-  evaluate(input: { cwd: string; kind: ModalKind; sessionId?: string; answer?: string | undefined }): Promise<{ allowed: boolean; reason: string }>;
-}
-
 export interface WorkerControlOptions {
   strigoi?: StrigoiAdmission;
   residentLiveness?: Pick<import("./orchestrator-session-liveness.js").OrchestratorSessionLiveness, "bindingSession">;
@@ -336,6 +331,7 @@ export interface WorkerControlOptions {
   orchestrators: OrchestratorBindingLookup;
   instructions?: Pick<InstructionQueue, "enqueue">;
   modalPolicy?: ModalAnswerPolicyPort;
+  audit?: { append(event: BrokerEvent): Promise<void> };
   now?: () => number;
   /** Minimum time a graceful worker stop must stay pending before force escalation is allowed. */
   forceStopGraceMs?: number;
@@ -1026,9 +1022,10 @@ export class WorkerControlService {
     }
     const policyTarget = { cwd: record.cwd, generation: record.generation };
     const policy = this.options.modalPolicy;
+    const policyInput = { cwd: record.cwd, provider: record.provider, kind: descriptor.kind, sessionId: record.id, answer: request.answer };
     const decision = policy === undefined
       ? { allowed: false, reason: "This broker has no modal answer policy configured" }
-      : await policy.evaluate({ cwd: record.cwd, kind: descriptor.kind, sessionId: record.id, answer: request.answer });
+      : await policy.evaluate(policyInput);
     if (!decision.allowed) {
       return { ...base, code: "MODAL_POLICY_DENIED", modal: descriptor, detail: decision.reason };
     }
@@ -1042,13 +1039,17 @@ export class WorkerControlService {
     }
     const authority = await this.authorize(latest, current.controller, request.reason, request.action);
     if (authority.rejection !== undefined) return { ...base, ...authority.rejection };
+    if (descriptor.kind === "workspace-trust" && ["claude", "codex"].includes(descriptor.provider)) {
+      const error = await recheckTrustGrant(this.options.audit, policy, policyInput, request, descriptor.fingerprint, decision.root);
+      if (error) return { ...base, ...error, modal: descriptor };
+    }
     const final = await this.requireController(request.actorSessionId);
     const held = this.options.coordination.getSubject(request.workerId);
     if (held?.lease.version !== latest.lease.version || held.lease.controller?.controllerId !== final.controller.controllerId) {
       return { ...base, code: "OWNERSHIP_LOST", detail: "Worker lease changed during modal authorization" };
     }
     const finalTarget = this.sessionRecord(request.workerId);
-    if (finalTarget === undefined || finalTarget.cwd !== policyTarget.cwd || finalTarget.generation !== policyTarget.generation
+    if (finalTarget === undefined || finalTarget.cwd !== policyTarget.cwd || finalTarget.provider !== policyInput.provider || finalTarget.generation !== policyTarget.generation
       || finalTarget.executionState !== "active" || finalTarget.exitCode !== null
       || !this.inGrant(held, final.binding.grant, "thread.enqueue")) {
       return { ...base, code: "DENIED", detail: "Input grant changed during modal authorization" };

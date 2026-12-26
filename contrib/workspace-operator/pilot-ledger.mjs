@@ -54,7 +54,7 @@ export function openLedger(path) {
       recorded_at INTEGER NOT NULL
     ) STRICT;
   `);
-  const stepRank = { accepted: 1, queued: 2, consumed: 3, replied: 4 };
+  const stepRank = { accepted: 1, launched: 2, queued: 3, consumed: 4, replied: 5 };
   const mergeStep = (current, next) => {
     if (!next) return current ?? null;
     if (!current) return next;
@@ -217,14 +217,18 @@ export function openLedger(path) {
         });
       });
     },
-    register(plan, phase) {
-      db.prepare("INSERT INTO pilot_sessions(alias,request,owner,plan,phase) VALUES (?,?,?,?,?)")
-        .run(plan.target,plan.id,plan.owner,JSON.stringify(plan),phase);
+    register(plan, phase, consent) {
+      db.prepare("INSERT INTO pilot_sessions(alias,request,owner,plan,phase,approval) VALUES (?,?,?,?,?,?)")
+        .run(plan.target,plan.id,plan.owner,JSON.stringify(plan),phase,consent?JSON.stringify(consent):null);
     },
     session(alias) {
       const row = db.prepare("SELECT * FROM pilot_sessions WHERE alias=?").get(alias);
       if (!row) return null;
       return {...JSON.parse(row.plan),phase:row.phase,sessionId:row.session,generation:row.generation};
+    },
+    launchConsent(requestId) {
+      const row=db.prepare("SELECT approval FROM pilot_sessions WHERE request=?").get(requestId);
+      return row?.approval ? JSON.parse(row.approval) : null;
     },
     aliases(owner) {
       return db.prepare("SELECT alias FROM pilot_sessions WHERE owner=? ORDER BY rowid DESC")
@@ -252,11 +256,21 @@ export function openLedger(path) {
         AND NOT EXISTS(SELECT 1 FROM events WHERE id=? AND final=1)`).run(id,id).changes===1;
     },
     authorize(id, approval) {
-      const r=db.prepare(`UPDATE pilot_sessions SET phase='starting',approval=?
-        WHERE request=? AND phase='approval'
-        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=pilot_sessions.request AND final=1)`)
-        .run(JSON.stringify(approval),id);
-      if (!r.changes) throw new Error("Missing or previously consumed approval request");
+      transaction(()=>{
+        const r=db.prepare(`UPDATE pilot_sessions SET phase='starting',approval=?
+          WHERE request=? AND phase='approval'
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=pilot_sessions.request AND final=1)`)
+          .run(JSON.stringify(approval),id);
+        if (!r.changes) throw new Error("Missing or previously consumed approval request");
+        // The exclusive relay owns paired launches. If it disappears before
+        // recording ready, recovery must never present the challenge again.
+        // An independent interactive approver can still be active on restart.
+        if (approval.source==="chatgpt-dot") {
+          const row=db.prepare("SELECT number,node FROM requests WHERE id=?").get(id);
+          upsertReceipt({issueNumber:row.number,issueId:row.node,requestId:id,
+            dispatchState:"claimed",outcome:"starting",updatedAt:Date.parse(approval.grantedAt)});
+        }
+      });
     },
     bind(id, sessionId, generation) {
       const r=db.prepare("UPDATE pilot_sessions SET session=?,generation=?,phase='bound' WHERE request=? AND phase='starting'")
@@ -272,12 +286,15 @@ export function openLedger(path) {
         return true;
       });
     },
-    append(id,status,text,close=false,expectedPhase) {
+    append(id,status,text,close=false,expectedPhase,directReceipt) {
       return transaction(() => {
         if (expectedPhase && db.prepare("SELECT phase FROM pilot_sessions WHERE request=?").get(id)?.phase!==expectedPhase)
           throw new Error("Request phase changed during review");
         const previous = db.prepare("SELECT packet,final FROM events WHERE id=? ORDER BY seq DESC LIMIT 1").get(id);
         const last = previous && JSON.parse(previous.packet);
+        // A ready launch can be observed by two concurrent collectors. Only
+        // the transaction that creates the sending packet can submit input.
+        if (status==="sending" && last && !["ready","started"].includes(last.status)) return null;
         if (last && last.status === status && last.text === text && !!previous.final === close) return last;
         if (previous?.final) throw new Error("Already answered");
         const packet = {id,seq:(last?.seq ?? 0)+1,status,text};
@@ -285,6 +302,11 @@ export function openLedger(path) {
           .run(id,packet.seq,JSON.stringify(packet),Number(close));
         if (close && status==="rejected")
           db.prepare("UPDATE pilot_sessions SET phase='rejected' WHERE request=? AND session IS NULL").run(id);
+        if (directReceipt) {
+          const row=db.prepare("SELECT number,node FROM requests WHERE id=?").get(id);
+          upsertReceipt({issueNumber:row.number,issueId:row.node,requestId:id,
+            outcome:status,...directReceipt});
+        }
         return packet;
       });
     },

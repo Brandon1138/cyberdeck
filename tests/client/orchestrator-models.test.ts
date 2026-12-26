@@ -256,7 +256,7 @@ describe("Cursor orchestrator discovery in Fleet", () => {
       orchestratorPicker: { step: "target", focus: { kind: "profile", modelIndex: 20 }, filter: "" },
     };
     const rendered = renderFleet(snapshot, state, { color: false, width: 80, height: 16 });
-    expect(rendered).toMatch(/of 4[0-9]/);
+    expect(rendered).toContain(`of ${state.workerModels.orchestratorChoices.length}`);
     expect(rendered).toContain("type to filter");
   });
 });

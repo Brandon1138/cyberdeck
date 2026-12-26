@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { folderDialog } from "./folder-dialog.js";
 import { antigravityReview } from "./antigravity-review.js";
 import { CURSOR_BUILD_PROMPT } from "./cursor-composer.js";
 import { z } from "zod";
@@ -325,6 +326,12 @@ export function describeBlockedModal(
   context: ModalDescriptionContext = {},
 ): WorkerModalDescriptor {
   const plain = plainTerminalText(tail);
+  const folder = folderDialog(provider, plain);
+  if (folder) {
+    const kind = "workspace-trust";
+    return { provider, kind, evidence: folder.evidence.slice(0, EVIDENCE_CHARS),
+      fingerprint: fingerprintOf(provider, kind, folder.evidence), answers: folder.answers };
+  }
   const review = provider === "antigravity" ? antigravityReview(plain) : undefined;
   if (review) {
     const kind = "permission-approval";

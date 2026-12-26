@@ -67,7 +67,7 @@ export class SessionRuntimeAssembly {
         watchers: new Map(),
         stopRequested: false,
         launchTail: Promise.resolve(),
-      }, !initial.completed && initial.cancelled !== true);
+      }, !initial.completed && !initial.cancelled && !initial.retired);
       this.catalog.sessions.set(record.id, runtime);
       writes.push(runtime.turns.restoreDurableCompletions());
       const rewritten = record.executionState !== original.executionState
@@ -170,15 +170,25 @@ export class SessionRuntimeAssembly {
         return admission === undefined ? apply() : admission(apply);
       };
       const replayBytes = this.catalog.replayBytesFor(record);
-      if (record.kind !== "orchestrator" && this.catalog.options.executions !== undefined) {
-        return await this.catalog.options.executions.start(record, spec, replayBytes, activate);
+      const runtime = record.kind !== "orchestrator" && this.catalog.options.executions !== undefined
+        ? await this.catalog.options.executions.start(record, spec, replayBytes, activate)
+        : await activate(async () => {
+          // A failure outside this call is not evidence that creation failed.
+          try { return this.catalog.options.sessionRuntimeFactory(spec, replayBytes); }
+          catch (error) { creationFailed?.(); throw error; }
+        });
+      if (adapter.verifyLaunch !== undefined) {
+        try {
+          await adapter.verifyLaunch({
+            snapshot: () => runtime.snapshot(),
+            wait: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+          });
+        } catch (error) {
+          runtime.kill();
+          throw error;
+        }
       }
-      return await activate(async () => {
-        // The synchronous factory contract returns an owned handle or fails creation. An
-        // admission/executor error outside this call is not evidence that creation failed.
-        try { return this.catalog.options.sessionRuntimeFactory(spec, replayBytes); }
-        catch (error) { creationFailed?.(); throw error; }
-      });
+      return runtime;
     } catch (error) {
       await this.cleanupLaunchArtifacts(record, "launch-failed");
       throw error;

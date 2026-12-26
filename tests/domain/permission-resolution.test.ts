@@ -85,42 +85,15 @@ describe("the cross-provider resolution parity table", () => {
       shortfalls: [],
       postLaunch: [],
     },
-    {
-      provider: "claude",
-      sandbox: "read-only",
-      approvalMode: "prompt",
-      args: ["--permission-mode", "plan"],
-      achieved: { writes: "denied", prompts: "interactive" },
-      shortfalls: [],
-      postLaunch: [],
-    },
-    {
-      provider: "claude",
-      sandbox: "read-only",
-      approvalMode: "auto",
-      args: ["--permission-mode", "plan"],
-      achieved: { writes: "denied", prompts: "interactive" },
-      shortfalls: ["APPROVAL_PROMPTS_REMAIN"],
-      postLaunch: [],
-    },
-    {
-      provider: "claude",
-      sandbox: "workspace-write",
-      approvalMode: "prompt",
-      args: ["--permission-mode", "manual"],
-      achieved: { writes: "workspace", prompts: "interactive" },
-      shortfalls: [],
-      postLaunch: [],
-    },
-    {
-      provider: "claude",
-      sandbox: "workspace-write",
-      approvalMode: "auto",
+    ...APPROVAL_MODES.map((approvalMode) => ({
+      provider: "claude" as const,
+      sandbox: "workspace-write" as const,
+      approvalMode,
       args: ["--permission-mode", "auto"],
-      achieved: { writes: "workspace", prompts: "never" },
+      achieved: { writes: "workspace" as const, prompts: "native-auto" as const },
       shortfalls: [],
       postLaunch: [],
-    },
+    })),
     {
       provider: "cursor",
       sandbox: "read-only",
@@ -200,7 +173,7 @@ describe("the cross-provider resolution parity table", () => {
         const result = resolveProviderPermissionPlan(provider, { sandbox, approvalMode: "auto" });
         if (!result.ok) continue;
         const { achieved, requested, shortfalls } = result.value;
-        if (achieved.prompts !== requested.prompts) {
+        if (achieved.prompts === "interactive" && achieved.prompts !== requested.prompts) {
           expect(shortfalls.map((shortfall) => shortfall.code)).toContain("APPROVAL_PROMPTS_REMAIN");
         }
       }
@@ -209,29 +182,17 @@ describe("the cross-provider resolution parity table", () => {
 });
 
 describe("the silent-widening regression", () => {
-  // MIK-70. `--permission-mode auto` was emitted for any `approvalMode: "auto"` request, so the
-  // stored request that reached Codex as `-s read-only -a never` reached Claude as a session that
-  // could write. Nothing anywhere recorded that the two had diverged.
-  it("keeps a read-only Claude request read-only even when it asks for automatic approval", () => {
-    const resolved = plan("claude", "read-only", "auto");
-    expect(resolved.args).toEqual(["--permission-mode", "plan"]);
-    expect(resolved.args).not.toContain("auto");
-    expect(resolved.achieved.writes).toBe("denied");
-  });
-
-  it("says out loud what the read-only Claude session gave up instead of widening", () => {
-    const resolved = plan("claude", "read-only", "auto");
-    expect(resolved.shortfalls).toHaveLength(1);
-    expect(resolved.shortfalls[0]?.code).toBe("APPROVAL_PROMPTS_REMAIN");
-    expect(resolved.shortfalls[0]?.message).toContain("plan");
-  });
-
-  it("resolves the identical stored request to the identical write boundary for Codex and Claude", () => {
-    const codex = plan("codex", "read-only", "auto");
-    const claude = plan("claude", "read-only", "auto");
-    expect(codex.args).toEqual(["-s", "read-only", "-a", "never"]);
-    expect(claude.achieved.writes).toBe(codex.achieved.writes);
-    expect(claude.requested).toEqual(codex.requested);
+  it.each(APPROVAL_MODES)("refuses host read-only with %s and preserves the guest mount boundary", (approvalMode) => {
+    const input = { sandbox: "read-only", approvalMode } as const;
+    expect(resolveProviderPermissionPlan("claude", input)).toMatchObject({
+      ok: false, code: "PROVIDER_SANDBOX_UNSUPPORTED", message: expect.stringContaining("read-only"),
+    });
+    expect(resolveProviderPermissionPlan("claude", { ...input, claudeReadOnlyMount: true })).toMatchObject({
+      ok: true, value: { args: ["--permission-mode", "auto"], achieved: { writes: "denied", prompts: "native-auto" } },
+    });
+    expect(resolveProviderPermissionPlan("claude", {
+      ...input, claudeReadOnlyMount: true, writableRoots: ["/extra"],
+    })).toMatchObject({ ok: false, code: "WRITABLE_ROOTS_REQUIRE_WORKSPACE_WRITE" });
   });
 
   it("withholds Cursor's /run-everything from a read-only session, which it does not bound", () => {
@@ -244,7 +205,9 @@ describe("the silent-widening regression", () => {
   it("never emits Claude's write-unbounded permission modes", () => {
     for (const sandbox of SANDBOXES) {
       for (const approvalMode of APPROVAL_MODES) {
-        const resolved = plan("claude", sandbox, approvalMode);
+        const result = resolveProviderPermissionPlan("claude", { sandbox, approvalMode, claudeReadOnlyMount: true });
+        if (!result.ok) throw new Error(result.message);
+        const resolved = result.value;
         expect(resolved.args).not.toContain("bypassPermissions");
         expect(resolved.args).not.toContain("dontAsk");
       }

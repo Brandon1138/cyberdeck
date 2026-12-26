@@ -125,10 +125,14 @@ export function historyExpanded(state: FleetState, cwd: string): boolean {
  * folders below hold workers only.
  */
 export function fleetListRows(snapshot: FleetSnapshot, state: FleetState): FleetListRow[] {
-  if (snapshot.currentLayout === "sessions") return prepared([snapshot, "currentSessionRows",
-    state.listView, state.projectFilter, state.revealedHistorySessionId, state.collapsedCwds,
-    state.expandedLifecycleCwds, state.replyWatermarks, state.lifecycleWatermarks],
-  () => currentSessionRows(snapshot, state));
+  if (snapshot.currentLayout === "sessions") {
+    const stopId = !threadFocusInert(state) && state.stopAcknowledgement?.sessionId === state.selectedSessionId
+      ? state.selectedSessionId : undefined;
+    return prepared([snapshot, "currentSessionRows", stopId,
+      state.listView, state.projectFilter, state.revealedHistorySessionId, state.collapsedCwds,
+      state.expandedLifecycleCwds, state.replyWatermarks, state.lifecycleWatermarks],
+    () => currentSessionRows(snapshot, state, stopId));
+  }
   return prepared([snapshot, state, "fleetListRows"], () => {
     const orcs = orchestratorThreads(snapshot.threads);
     // One assignment for the whole frame, so an Orc's row and its workers' rows cannot disagree.
@@ -373,6 +377,19 @@ export function sectionLabel(
 ): string {
   if (rollup === undefined || rollup.kind === "attached") return label;
   return `${label} (${threadCount} · all ${leaseCustodySummary(rollup)})`;
+}
+
+/** Only explicit deletion may pick a neighbour. Choose an ID visible on both sides
+ * of the refresh, so hidden history and newly arrived sessions cannot inherit focus. */
+export function visibleNeighborAfterDelete(before: FleetSnapshot, after: FleetSnapshot, state: FleetState, id: string): string | undefined {
+  const ids = (snapshot: FleetSnapshot) => fleetListRows(snapshot, state)
+    .flatMap(row => row.kind === "thread" ? [row.thread.record.id] : []);
+  const previous = ids(before);
+  const index = previous.indexOf(id);
+  if (index < 0) return undefined;
+  const remaining = new Set(ids(after));
+  return previous.slice(index + 1).find(other => remaining.has(other))
+    ?? previous.slice(0, index).reverse().find(other => remaining.has(other));
 }
 
 export function focusedListRowIndex(rows: readonly FleetListRow[], state: FleetState): number {

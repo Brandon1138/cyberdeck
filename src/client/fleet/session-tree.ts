@@ -21,9 +21,11 @@ export function visibleInLive(thread: FleetThread): boolean {
 }
 
 /** Only recorded native edges and current lease holders establish parentage. */
-export function sessionTree(snapshot: FleetSnapshot, liveOnly = false): SessionGroup[] {
-  return prepared([snapshot, "sessionTree", liveOnly], () => {
-    const threads = liveOnly ? snapshot.threads.filter(visibleInLive) : snapshot.threads;
+export function sessionTree(snapshot: FleetSnapshot, liveOnly = false, stopId?: string): SessionGroup[] {
+  return prepared([snapshot, "sessionTree", liveOnly, stopId], () => {
+    // Keep only the focused Ctrl+X target in its usual place for the delete
+    // confirmation. Its actual runtime status and the live counts stay unchanged.
+    const threads = liveOnly ? snapshot.threads.filter(t => t.record.id === stopId || visibleInLive(t)) : snapshot.threads;
     const nodes = new Map(threads.map(thread => [thread.record.id, { thread, children: [], members: [] } as SessionNode]));
     const controllers = new Map(threads.filter(t => t.record.kind === "orchestrator" && t.controllerId)
       .map(t => [t.controllerId!, t.record.id]));

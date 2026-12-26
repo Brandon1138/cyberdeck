@@ -307,7 +307,7 @@ describe("OrchestratorManager", () => {
     expect(result.warnings).toBeUndefined();
   });
 
-  it("starts a Claude orchestrator in persisted permissioned mode", async () => {
+  it("normalizes a legacy permissioned Claude preference to Auto", async () => {
     const start = activatingStart((request: object) => ({
       ...record,
       ...request,
@@ -334,11 +334,11 @@ describe("OrchestratorManager", () => {
 
     expect(start).toHaveBeenCalledWith(expect.objectContaining({
       provider: "claude",
-      approvalMode: "prompt",
+      approvalMode: "auto",
     }), undefined, expect.any(Function), undefined, undefined);
   });
 
-  it("keeps an explicit prompt mode ahead of persisted automatic permission policy", async () => {
+  it("normalizes explicit Claude prompt mode to native Auto", async () => {
     let launchArgs: string[] = [];
     const start = activatingStart((request: object) => {
       const session = {
@@ -371,9 +371,9 @@ describe("OrchestratorManager", () => {
 
     expect(start).toHaveBeenCalledWith(expect.objectContaining({
       provider: "claude",
-      approvalMode: "prompt",
+      approvalMode: "auto",
     }), undefined, expect.any(Function), undefined, undefined);
-    expect(launchArgs).toEqual(expect.arrayContaining(["--permission-mode", "manual"]));
+    expect(launchArgs).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
   });
 
   it("starts a Codex orchestrator with Remote Control and the reviewed approval preset", async () => {

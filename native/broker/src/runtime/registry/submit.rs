@@ -29,6 +29,18 @@ enum Render {
 }
 
 impl RuntimeSession {
+    // Keep the existing retryable wire reason, but do not describe an
+    // already completed Claude turn as a provider startup failure.
+    fn held_instruction(&self, reason: &'static str) -> InstructionDelivery {
+        let mut delivery = InstructionDelivery::held(reason);
+        if reason == "provider-starting"
+            && let Some(gap) = self.claude_prompt_gap()
+        {
+            delivery.detail = Some(gap);
+        }
+        delivery
+    }
+
     fn wake_hold(&self) -> Option<&'static str> {
         if self.native_activity.unwrap_or(self.activity) == ProviderTerminalActivity::Working
             || self.gate.observed_working
@@ -263,7 +275,7 @@ impl LiveRegistry {
             if reason == "provider-starting" && r.startup_timer.is_none() {
                 self.arm_startup(&session, &mut r)
             }
-            Ok((InstructionDelivery::held(reason), 0))
+            Ok((r.held_instruction(reason), 0))
         };
         let (a, adapter, wake) = match self.admit(&session, id, input)? {
             Ok(parts) => parts,
@@ -329,11 +341,11 @@ impl LiveRegistry {
         input: &Instruction,
         reason: &'static str,
     ) -> Result<InstructionDelivery> {
-        let result = InstructionDelivery::held(reason);
         let terminal = reason == "worker-terminal";
-        let mut data = json!({"instructionState":result.state,"holdReason":reason});
-        {
+        let (result, mut data) = {
             let mut r = session.lock();
+            let result = r.held_instruction(reason);
+            let mut data = json!({"instructionState":result.state,"holdReason":reason});
             if terminal {
                 data["executionState"] = r.record["executionState"].clone()
             } else {
@@ -343,7 +355,8 @@ impl LiveRegistry {
                 }
                 data["detail"] = result.detail.into();
             }
-        }
+            (result, data)
+        };
         data["source"] = input.source.into();
         if let Some(instruction_id) = &input.instruction_id {
             data["instructionId"] = instruction_id.clone().into()

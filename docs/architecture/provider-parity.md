@@ -19,9 +19,9 @@ and `docs/architecture/antigravity-adapter.md`.
 | --- | --- | --- | --- | --- |
 | Adapter | `src/providers/codex.ts:24` | `src/providers/claude.ts:13` | `src/providers/cursor/session-adapter.ts:49` | `src/providers/antigravity/session-adapter.ts:9` |
 | Executable | `codex` | `claude` | `agent` | `agy` |
-| Permission/approval flags | `-s <sandbox> -a never\|on-request` | `--permission-mode auto\|plan\|manual` | `--sandbox enabled` + `--mode plan\|ask` when read-only | `--mode auto --sandbox` interactive, `--mode plan --sandbox` headless |
+| Permission/approval flags | `-s <sandbox> -a never\|on-request` | `--permission-mode auto` | `--sandbox enabled` + `--mode plan\|ask` when read-only | `--mode auto --sandbox` interactive, `--mode plan --sandbox` headless |
 | Resolved by | `src/domain/permission-resolution.ts` for all four — see [the resolution table](#the-resolution-table) | ← | ← | ← |
-| `workspace-write` supported | yes | yes (`manual`) | yes (no `--mode`) | **no** — throws `ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED` (`antigravity/commands.ts:83-85`) |
+| `workspace-write` supported | yes | yes (`auto`) | yes (no `--mode`) | **no** — throws `ANTIGRAVITY_WORKSPACE_WRITE_UNSUPPORTED` (`antigravity/commands.ts:83-85`) |
 | Writable roots outside cwd | `--add-dir` | `--add-dir` | `--add-dir` | `--add-dir` (unreachable: read-only only) |
 | Cyberdeck MCP server injected | yes, when `session.kind` is set (`codex.ts:97-110`) | yes, when `session.kind` is set (`claude.ts:95-106`) | yes, when `session.kind` is set, through a session-scoped plugin directory (`cursor/mcp-hosting.ts`, `cursor/session-adapter.ts:117-131`) | **never** (`main.ts:137`) |
 | `providerInstructions` forwarded | `-c developer_instructions=` (`codex.ts:92-95`) | `--append-system-prompt` (`claude.ts:90-93`) | no flag exists; submitted as the first message (`cursor/session-adapter.ts:143-165`) | **silently dropped** (`antigravity/commands.ts:34-45`) |
@@ -35,11 +35,9 @@ and `docs/architecture/antigravity-adapter.md`.
 
 ## Permission / approval mode, and how it is resolved
 
-A stored permission request is two values: `session.sandbox`, a two-value enum
-(`src/domain/session.ts`), and `session.approvalMode`, which is optional and absent means `prompt`.
-Neither is inferred: the CLI defaults the sandbox to `read-only` (`src/cli.ts`), orchestrator
-sessions hardcode `read-only` (`src/orchestration/orchestrator-manager.ts`), and worker starts
-forward the requested value verbatim.
+The sandbox and approval mode are separate. New managed Claude workers default to
+`workspace-write`. Claude orchestrators use the same sandbox. An explicit sandbox persists
+across resume. All managed Claude sessions use native Auto, including legacy `prompt` requests.
 
 ### The two dimensions, named once
 
@@ -48,8 +46,8 @@ before any provider sees them (`src/domain/permission-resolution.ts`):
 
 | Dimension | Values | Question it answers |
 | --- | --- | --- |
-| `writes` | `denied` / `workspace` | May the session modify files at all? |
-| `prompts` | `interactive` / `never` | Does the session stop for a human before acting? |
+| `writes` | `denied` / `workspace` | May the session modify workspace files? |
+| `prompts` | `interactive` / `never` / `native-auto` | Who reviews actions? |
 
 `resolveProviderPermissionPlan(provider, request)` is the **only** place either dimension becomes
 provider-native argv. All four adapters call it, so the same stored request cannot mean different
@@ -59,7 +57,9 @@ which the request had explicitly refused, with nothing recording that the two ha
 
 ### The resolution table
 
-Every cell is asserted in `tests/domain/permission-resolution.test.ts`.
+This table records the resolution baseline covered by `tests/domain/permission-resolution.test.ts`.
+The [Auto-only requirement](claude-adapter.md#auto-only-operation) applies to both Claude roles.
+Host execution refuses an explicit read-only request before spawning Claude.
 
 | provider | sandbox | approvalMode | emitted flags | achieved | shortfall |
 | --- | --- | --- | --- | --- | --- |
@@ -67,10 +67,9 @@ Every cell is asserted in `tests/domain/permission-resolution.test.ts`.
 | `codex` | `read-only` | `auto` | `-s read-only -a never` | denied / never | MCP¹ |
 | `codex` | `workspace-write` | `prompt` | `-s workspace-write -a on-request` | workspace / interactive | — |
 | `codex` | `workspace-write` | `auto` | `-s workspace-write -a never` | workspace / never | MCP¹ |
-| `claude` | `read-only` | `prompt` | `--permission-mode plan` | denied / interactive | — |
-| `claude` | `read-only` | `auto` | `--permission-mode plan` | denied / **interactive** | `APPROVAL_PROMPTS_REMAIN` |
-| `claude` | `workspace-write` | `prompt` | `--permission-mode manual` | workspace / interactive | — |
-| `claude` | `workspace-write` | `auto` | `--permission-mode auto` | workspace / never | — |
+| `claude` | `read-only` host | any | **refused** `PROVIDER_SANDBOX_UNSUPPORTED` | — | — |
+| `claude` | `read-only` OrbStack worker | any | `--permission-mode auto` and read-only mount | denied / native-auto | — |
+| `claude` | `workspace-write` | any | `--permission-mode auto` | workspace / native-auto | — |
 | `cursor` | `read-only` | `prompt` | `--sandbox enabled --mode plan` | denied / interactive | — |
 | `cursor` | `read-only` | `auto` | `--sandbox enabled --mode plan` | denied / **interactive** | `APPROVAL_PROMPTS_REMAIN` |
 | `cursor` | `workspace-write` | `prompt` | `--sandbox enabled` | workspace / interactive | — |
@@ -85,8 +84,8 @@ Two invariants hold across the whole table and are asserted as such:
 
 - **`achieved.writes` always equals `requested.writes`.** A provider that cannot match the requested
   write boundary refuses; it never diverges. This is the anti-widening rule.
-- **`achieved.prompts` may fall back to `interactive`, and only in that direction**, and never
-  silently: every fallback carries a `PermissionShortfall`.
+- Claude reports `native-auto` for both legacy and current requests. Its reviewer can ask for input.
+  A fallback to `interactive` on other providers carries a `PermissionShortfall`.
 
 ### Shortfalls: denial is loud
 
@@ -95,16 +94,14 @@ returns them, `startWorker` and `OrchestratorManager.create` surface them as `wa
 result. There is no path where a request is quietly downgraded.
 
 - `APPROVAL_PROMPTS_REMAIN` — automatic approval was asked for and cannot be granted without
-  widening the write boundary. Claude's only write-denying mode is `plan`, which still asks before
-  leaving it; Cursor's `/run-everything` is not bounded by `--mode plan`, so it is withheld rather
-  than run inside a read-only session.
+  widening the write boundary. Cursor withholds `/run-everything` for read-only sessions.
 - `MCP_APPROVAL_PROMPTS_REMAIN` — see below.
 
-**Operational consequence for orchestrators.** Orchestrator sessions hardcode `sandbox: "read-only"`,
-so a Claude orchestrator configured `automatic` now launches `--permission-mode plan` and carries an
-`APPROVAL_PROMPTS_REMAIN` warning, where it previously launched `auto` and could write. The remedy is
-one of two operator decisions — configure Claude orchestrators to `permissioned`, or decide
-orchestrators should request `workspace-write` — not a resolution-layer change.
+**Claude acceptance.** Test the effective native mode independently of the sandbox. A warning
+followed by a Plan session fails unattended operation. Preserve the requested write boundary
+when enforcing Auto, including when a read-only request must be refused before launch.
+
+See [Managed Claude Auto](../claude-auto.md) for admission and resume checks.
 
 ### MCP approval is not covered by Codex's approval mode
 
@@ -143,8 +140,8 @@ outside cwd and does not exist yet; its `worktreePath` survives into `--add-dir`
   natively and applies both literally. Cyberdeck never emits
   `--dangerously-bypass-approvals-and-sandbox`, so the sandbox stays in force even when approvals are
   automatic.
-- **Claude** has one flag for both dimensions. `bypassPermissions` and `dontAsk` are deliberately
-  never emitted, asserted in `tests/domain/permission-resolution.test.ts`.
+- **Claude** uses native Auto. Its workspace read-only guarantee requires an independent mount.
+  Cyberdeck never emits `bypassPermissions` or `dontAsk`.
 - **Cursor** advertises only `plan` and `ask` as read-only modes, so `workspace-write` omits `--mode`
   and relies on the normal agent mode with the sandbox still explicit. `ask` is used for Scouts.
   `--force`, `--yolo`, `--auto-review`, `--trust`, and `--approve-mcps` are never emitted.

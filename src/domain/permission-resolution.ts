@@ -5,15 +5,14 @@ import type { ApprovalMode, ProviderId, Sandbox } from "./session.js";
  *
  * The two dimensions are deliberately separate because the providers conflate them in opposite
  * directions. Codex names the write boundary (`-s`) and the prompt boundary (`-a`) with two flags
- * and applies both literally. Claude has one flag for both, so `--permission-mode auto` answers the
- * prompt question by widening the write question — which is exactly how the same stored request
- * became `-s read-only -a never` for a Codex worker and an unrestricted Claude worker.
+ * and applies both literally. Claude's Auto is a native reviewer, with no independent host
+ * write boundary. A guest may rely on the executor's verified read-only workspace mount.
  */
 export interface EffectivePermission {
   /** Whether the session may modify files at all. */
   writes: "denied" | "workspace";
   /** Whether the session stops for a human approval before acting. */
-  prompts: "interactive" | "never";
+  prompts: "interactive" | "never" | "native-auto";
 }
 
 /**
@@ -33,7 +32,8 @@ export function resolveEffectivePermission(
 
 export function describeEffectivePermission(permission: EffectivePermission): string {
   const writes = permission.writes === "workspace" ? "may write its workspace" : "cannot write";
-  const prompts = permission.prompts === "never" ? "never asks" : "asks before acting";
+  const prompts = permission.prompts === "native-auto" ? "Claude Auto reviews actions"
+    : permission.prompts === "never" ? "never asks" : "asks before acting";
   return `${writes}, ${prompts}`;
 }
 
@@ -54,8 +54,8 @@ export interface ProviderPermissionPlan {
   requested: EffectivePermission;
   /**
    * What the emitted flags actually deliver. `writes` always equals `requested.writes` — a provider
-   * that cannot match the requested write boundary refuses instead of diverging. `prompts` may fall
-   * back to `interactive`, and only ever in that direction, always with a matching shortfall.
+   * that cannot match the requested write boundary refuses. Claude always reports native Auto,
+   * which can still ask the operator. Other providers may report interactive shortfalls.
    */
   achieved: EffectivePermission;
   /** Provider-native permission flags, in emission order. Contains nothing else. */
@@ -96,14 +96,13 @@ export interface ProviderPermissionRequest {
   cursorReadOnlyMode?: "plan" | "ask" | undefined;
   /** One-shot agy jobs stay in Plan. Interactive Auto still permits provider prompts. */
   antigravityHeadless?: boolean | undefined;
+  /** Supplied by the guest adapter or by the worker planner for the OrbStack executor only. */
+  claudeReadOnlyMount?: boolean | undefined;
 }
 
-/** Claude's `--permission-mode` values Cyberdeck is willing to emit. `bypassPermissions` and
- * `dontAsk` are not among them and never will be. */
-export const CLAUDE_PERMISSION_MODES = {
-  "read-only": "plan",
-  "workspace-write": { interactive: "manual", never: "auto" },
-} as const;
+export const CLAUDE_AUTO_ARGS = ["--permission-mode", "auto"] as const;
+export const CLAUDE_READ_ONLY_UNSUPPORTED =
+  "Claude Auto cannot enforce read-only on the host. Choose an OrbStack worker with a read-only workspace mount or a provider with a read-only sandbox.";
 
 const MCP_APPROVAL_AUTOMATIC: Record<ProviderId, boolean> = {
   // Worker launches still use the independent `-a never` flag, which does not provide automatic
@@ -167,6 +166,10 @@ export function resolveProviderPermissionPlan(
         + `${writableRoots.join(", ")}. A read-only sandbox cannot grant them; ask for `
         + "sandbox workspace-write, or drop the roots.",
     };
+  }
+
+  if (provider === "claude" && requested.writes === "denied" && !request.claudeReadOnlyMount) {
+    return { ok: false, code: "PROVIDER_SANDBOX_UNSUPPORTED", message: CLAUDE_READ_ONLY_UNSUPPORTED };
   }
 
   if (provider === "grok") {
@@ -295,36 +298,11 @@ function claudePlan(
   requested: EffectivePermission,
   writableRoots: readonly string[],
 ): ProviderPermissionPlan {
-  if (requested.writes === "denied") {
-    // `plan` is Claude's only mode that denies writes. It is therefore what a read-only request
-    // resolves to whatever the approval mode says: `auto` would answer the approval question by
-    // granting writes the request explicitly refused.
-    return {
-      provider: "claude",
-      requested,
-      achieved: { writes: "denied", prompts: "interactive" },
-      args: ["--permission-mode", CLAUDE_PERMISSION_MODES["read-only"]],
-      postLaunch: [],
-      shortfalls: requested.prompts === "never"
-        ? [{
-            code: "APPROVAL_PROMPTS_REMAIN",
-            message:
-              "Claude's only write-denying permission mode is `plan`, which still asks before "
-              + "leaving it. Automatic approval cannot be honored without widening the read-only "
-              + "sandbox this request asked for.",
-          }]
-        : [],
-    };
-  }
   return {
     provider: "claude",
     requested,
-    achieved: requested,
-    args: [
-      "--permission-mode",
-      CLAUDE_PERMISSION_MODES["workspace-write"][requested.prompts],
-      ...addDirArgs(writableRoots),
-    ],
+    achieved: { writes: requested.writes, prompts: "native-auto" },
+    args: [...CLAUDE_AUTO_ARGS, ...addDirArgs(writableRoots)],
     postLaunch: [],
     shortfalls: [],
   };

@@ -1,5 +1,5 @@
 use super::lines::{Version, version};
-use super::{FullReplay, Result, StoreError, ValidatedJournal, require, string, wire};
+use super::{JournalFold, Result, StoreError, ValidatedJournal, require, string, wire};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -115,9 +115,10 @@ impl Catalog {
         Ok(())
     }
 }
-fn catalog(file: Option<&std::fs::File>) -> Result<Catalog> {
-    let mut state = Catalog::default();
-    super::lines::visit_committed(file, |line, number| {
+struct CatalogFold;
+impl JournalFold for CatalogFold {
+    type State = Catalog;
+    fn fold(&self, state: &mut Catalog, line: &str, number: usize) -> Result<()> {
         state.lines = number;
         state.tail = state.tail.next(line.as_bytes());
         if wire::trim(line).is_empty() {
@@ -130,8 +131,7 @@ fn catalog(file: Option<&std::fs::File>) -> Result<Catalog> {
                 code: "Invalid session catalog record",
                 line: number,
             })
-    })?;
-    Ok(state)
+    }
 }
 
 fn encode(id: &str, at: &str, record: &Value) -> Result<Vec<u8>> {
@@ -220,7 +220,7 @@ impl Index {
 /// A single owner serializes all reads, appends, durability retries and
 /// compactions. Keep this store across requests under the registry writer lock.
 pub struct SessionStore {
-    journal: ValidatedJournal<FullReplay<Catalog>>,
+    journal: ValidatedJournal<CatalogFold>,
     index: Option<Index>,
     synced: Option<Version>,
     needs_sync: bool,
@@ -230,10 +230,7 @@ pub struct SessionStore {
 impl SessionStore {
     pub fn new(state: &Path) -> Self {
         Self {
-            journal: ValidatedJournal::new(
-                state.join("sessions/catalog.jsonl"),
-                FullReplay(catalog),
-            ),
+            journal: ValidatedJournal::new(state.join("sessions/catalog.jsonl"), CatalogFold),
             index: None,
             synced: None,
             needs_sync: false,
@@ -319,5 +316,25 @@ impl SessionStore {
 
     pub fn load(&mut self) -> Result<Vec<Value>> {
         self.run(|s| s.read(true))
+    }
+
+    pub(super) fn recheck_evidence(&self) -> Result<()> {
+        self.journal.recheck_cut()
+    }
+
+    /// Evidence does not build the writer's fingerprint index or claim a
+    /// current version. Still validate all rows including unselected chains.
+    pub(super) fn evidence(
+        &mut self,
+        ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<Value>> {
+        self.journal.read_cut(|catalog| {
+            catalog
+                .latest
+                .iter()
+                .filter(|(id, _)| ids.contains(*id))
+                .map(|(_, entry)| entry.record.clone())
+                .collect()
+        })
     }
 }

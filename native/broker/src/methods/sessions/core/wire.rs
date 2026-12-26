@@ -1,4 +1,5 @@
 //! Blocking-worker ports for the writable composition root.
+pub(crate) use super::workspace::trust_root;
 use super::*;
 
 pub(crate) fn granted(root: &Path, cwd: &str) -> bool {

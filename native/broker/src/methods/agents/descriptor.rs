@@ -3,11 +3,48 @@
 use super::live::*;
 use crate::runtime::{
     contract::RuntimeSession,
-    terminal::{antigravity_review, plain_terminal_lines, plain_terminal_text},
+    terminal::{antigravity_review, folder_dialog, plain_terminal_lines, plain_terminal_text},
 };
 use sha2::{Digest, Sha256};
 
 pub(super) fn describe(r: &RuntimeSession) -> Option<Value> {
+    let provider = r.provider();
+    if matches!(provider, "claude" | "codex") {
+        // Frame history can contain the *previous* cursor position, or even
+        // the previous dialog. A lost screen projection confers no authority.
+        let screen = r.replay.current_screen()?;
+        let mut d = descriptor(provider, &screen.text);
+        if d["kind"] == "workspace-trust" {
+            let cwd = text(&r.record["cwd"]);
+            let current = folder_dialog(provider, &screen.text);
+            let exact = match &current {
+                Some(dialog) => dialog.path == cwd && dialog.selected_trust.is_some(),
+                None => verified_legacy_target(provider, &screen.text, cwd),
+            };
+            if !exact
+                || r.trust_answered
+                || r.completed_turns != 0
+                || !r.readiness.pending()
+                || r.gate.observed_working
+                || r.stop_requested
+                || r.outgoing
+                || r.deleting
+            {
+                d["answers"] = json!([]);
+            }
+            // Same folder on a different worker, or after resume, is a
+            // different decision even if the provider drew identical rows.
+            let identity = format!(
+                "{}\0{}\0{}\0{}",
+                r.id(),
+                r.record["generation"].as_u64().unwrap_or(1),
+                cwd,
+                text(&d["fingerprint"])
+            );
+            d["fingerprint"] = hex::encode(Sha256::digest(identity))[..16].into();
+        }
+        return Some(d);
+    }
     let frame = r.replay.frame_text();
     let tail = r.replay.stripped_tail(4096);
     Some(descriptor(
@@ -18,6 +55,67 @@ pub(super) fn describe(r: &RuntimeSession) -> Option<Value> {
             &frame
         },
     ))
+}
+
+fn verified_legacy_target(provider: &str, screen: &str, cwd: &str) -> bool {
+    let rows = screen
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>();
+    if !cwd.starts_with('/') || rows.len() < 5 {
+        return false;
+    }
+    let label = |s: &str| {
+        s.trim_start_matches(['❯', '›', '>'])
+            .trim_start()
+            .to_owned()
+    };
+    let n = rows.len();
+    let selected = |row: &str| row.starts_with(['❯', '›', '>']);
+    if selected(rows[n - 3]) == selected(rows[n - 2]) {
+        return false;
+    }
+    match provider {
+        "claude" => {
+            let Some(start) = rows.iter().rposition(|s| *s == "Accessing workspace:") else {
+                return false;
+            };
+            start + 3 <= n - 3
+                && rows.get(start + 1) == Some(&cwd)
+                && !rows[start + 3..n - 3].iter().any(|row| {
+                    row.starts_with('/') || row.starts_with("Quick safety check:") || selected(row)
+                })
+                && rows
+                    .get(start + 2)
+                    .is_some_and(|s| s.starts_with("Quick safety check: Is this a project"))
+                && matches!(
+                    label(rows[n - 3]).as_str(),
+                    "No, exit" | "No, continue without these permissions"
+                )
+                && label(rows[n - 2]) == "Yes, I trust this folder"
+                && matches!(
+                    rows[n - 1],
+                    "Enter to confirm" | "Enter to confirm · Esc to cancel"
+                )
+        }
+        "codex" => {
+            let Some(start) = rows
+                .iter()
+                .rposition(|s| label(s).starts_with("You are in "))
+            else {
+                return false;
+            };
+            start < n - 3
+                && label(rows[start]).strip_prefix("You are in ") == Some(cwd)
+                && rows[start + 1..n - 3].join(" ")
+                    == "Do you trust the contents of this directory? Working with untrusted contents comes with higher risk of prompt injection. Trusting the directory allows project-local config, hooks, and exec policies to load."
+                && label(rows[n - 3]) == "1. Yes, continue"
+                && label(rows[n - 2]) == "2. No, quit"
+                && rows[n - 1].eq_ignore_ascii_case("Press enter to continue")
+        }
+        _ => false,
+    }
 }
 
 fn squeeze(s: &str) -> String {
@@ -242,6 +340,22 @@ fn heading(provider: &str, line: &str) -> Option<&'static str> {
 
 pub(super) fn descriptor(provider: &str, tail: &str) -> Value {
     let plain = plain_terminal_text(tail);
+    if let Some(dialog) = folder_dialog(provider, &plain) {
+        let options = if dialog.selected_trust.is_none() {
+            vec![]
+        } else if provider == "claude" {
+            vec![
+                option("trust", "Yes, I trust this folder"),
+                option("exit", dialog.decline),
+            ]
+        } else {
+            vec![
+                option("trust", "Trust and continue"),
+                option("decline", dialog.decline),
+            ]
+        };
+        return descriptor_value(provider, "workspace-trust", &dialog.evidence, options);
+    }
     if provider == "antigravity"
         && let Some((_, dialog, yes, no)) = antigravity_review(&plain)
     {

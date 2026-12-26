@@ -2,8 +2,12 @@ use super::managed::{completion, prefix};
 use super::{CaptureWorkerTurns, Path, Value, jsjson};
 use sha2::{Digest, Sha256};
 
-pub(super) fn verified(root: &Path, input: &CaptureWorkerTurns, path: &Path) -> Option<Value> {
-    let p: Value = serde_json::from_slice(&prefix(path, None, 2 * 1024 * 1024)?).ok()?;
+pub(super) fn verified(
+    root: &Path,
+    input: &CaptureWorkerTurns,
+    p: &Value,
+    peer: bool,
+) -> Option<Value> {
     let id = &input.session_id;
     let binding = root.join("grok/bindings").join(format!("{id}.json"));
     let bytes = prefix(&binding, None, 16_384)?;
@@ -12,7 +16,8 @@ pub(super) fn verified(root: &Path, input: &CaptureWorkerTurns, path: &Path) -> 
     let stopped = p["completedAt"].as_str()?;
     let text = p["text"].as_str()?;
     if b["id"] != *id
-        || b["kind"] != "worker"
+        || b["kind"] != if peer { "orchestrator" } else { "worker" }
+        || peer && text.trim().is_empty()
         || b["cwd"] != input.cwd
         || p["sessionId"] != *id
         || native.len() > 256
@@ -56,12 +61,12 @@ mod tests {
         };
         let dir = root.join("grok/bindings").join(format!("{id}.json.turns"));
         let path = root.join("grok/bindings").join(format!("{id}.json"));
-        let read = || observe(&root, &input, 0, false).unwrap();
+        let read = || observe(&root, &input, 0, false, None).unwrap();
         let empty = |v: &Value| {
             assert_eq!(v["nativeFallbackAllowed"], false);
             assert_eq!(v["turns"], json!([]));
         };
-        assert!(observe(&root, &input, 0, false).is_none());
+        assert!(observe(&root, &input, 0, false, None).is_none());
         fs::create_dir_all(&dir).unwrap();
         empty(&read());
         let binding = json!({"id":id,"nativeSessionId":"test.1", "cwd":input.cwd,"kind":"worker"})
@@ -80,8 +85,8 @@ mod tests {
             sample["nativeActivityEvidence"]["providerTurnId"],
             "test.1:1"
         );
-        empty(&observe(&root, &input, 0, true).unwrap());
-        empty(&observe(&root, &input, 1, false).unwrap());
+        empty(&observe(&root, &input, 0, true, None).unwrap());
+        empty(&observe(&root, &input, 1, false, None).unwrap());
         for (k, v) in [
             ("nativeSessionId", json!("different")),
             ("turn", json!(2)),

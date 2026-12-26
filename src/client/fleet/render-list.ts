@@ -238,7 +238,7 @@ export function renderFleetFooter(
           options.width,
         )
         : contextLine(
-          `▶ ${friendlyModel(profile.provider, profile.model)} · ${friendlyEffort(profile.effort ?? "provider-managed")} · ${selected?.record.sandbox ?? "read-only"}`,
+          `▶ ${friendlyModel(profile.provider, profile.model)} · ${friendlyEffort(profile.effort ?? "provider-managed")} · ${profile.provider === "claude" ? "workspace-write · Auto" : selected?.record.sandbox ?? "read-only"}`,
           shortPath(cwd, options.home),
           "ctrl+s change",
           options.width,

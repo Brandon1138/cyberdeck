@@ -1,11 +1,37 @@
 use super::actors::allows;
 use super::*;
+use std::cmp::Reverse;
 
 pub(super) struct Catalog {
     rows: IndexMap<String, Arc<Value>>,
+    thread_order: OnceLock<Vec<usize>>,
     pub(super) legacy: Arc<Vec<Value>>,
     turns: HashMap<String, Lazy<Turns>>,
     scout_completions: HashSet<String>,
+}
+
+impl Catalog {
+    // Keep catalog order for other readers. Build this index only once per
+    // immutable generation and share it across scopes, pages and views.
+    fn newest_threads(&self) -> impl Iterator<Item = &Value> {
+        let order = self.thread_order.get_or_init(|| {
+            let mut indices: Vec<_> = (0..self.rows.len()).collect();
+            indices.sort_by_cached_key(|&i| {
+                let row = &self.rows[i];
+                // Session timestamps are UTC. Preserve fractions smaller than
+                // a millisecond and treat .1Z, .100Z etc. as the same instant.
+                let utc = text(&row["createdAt"]).trim_end_matches('Z');
+                let created = if utc.contains('.') {
+                    utc.trim_end_matches('0').trim_end_matches('.')
+                } else {
+                    utc
+                };
+                (Reverse(created), text(&row["id"]))
+            });
+            indices
+        });
+        order.iter().map(|&i| self.rows[i].as_ref())
+    }
 }
 
 struct Turns {
@@ -46,6 +72,7 @@ impl Agents {
             }
             Ok(Catalog {
                 rows,
+                thread_order: OnceLock::new(),
                 legacy,
                 turns,
                 scout_completions,
@@ -123,7 +150,7 @@ impl Agents {
         let cursor = num(&p["cursor"]) as usize;
         let mut threads = Vec::new();
         let mut total = 0;
-        for r in self.catalog()?.values() {
+        for r in self.recovered()?.newest_threads() {
             if r["id"] == actor
                 || !(scope["kind"] == "fleet"
                     || (scope["kind"] == "workspace" && scope["cwd"] == r["cwd"]))

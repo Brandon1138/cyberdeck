@@ -270,6 +270,8 @@ export function transitionPermissionPicker(
   key: string,
 ): FleetTransition {
   const picker = state.permissionPicker!;
+  const provider = CONFIGURABLE_PERMISSION_PROVIDERS[picker.providerIndex]!;
+  const policies = permissionChoices(provider);
   if (key === "escape") {
     if (picker.step === "policy") {
       return {
@@ -306,7 +308,7 @@ export function transitionPermissionPicker(
             ...picker,
             policyIndex: boundedIndex(
               picker.policyIndex + delta,
-              PERMISSION_POLICIES.length,
+              policies.length,
             ),
           },
         notice: undefined,
@@ -314,7 +316,6 @@ export function transitionPermissionPicker(
     };
   }
   if (key !== "enter") return { state };
-  const provider = CONFIGURABLE_PERMISSION_PROVIDERS[picker.providerIndex]!;
   if (picker.step === "provider") {
     const currentPolicy = permissionPolicy(state, provider);
     return {
@@ -323,14 +324,14 @@ export function transitionPermissionPicker(
         permissionPicker: {
           ...picker,
           step: "policy",
-          policyIndex: PERMISSION_POLICIES.indexOf(currentPolicy),
+          policyIndex: policies.indexOf(currentPolicy),
         },
         notice: undefined,
       },
     };
   }
-  const policy = PERMISSION_POLICIES[picker.policyIndex]!;
-  const sandbox = permissionSandbox(state, snapshot);
+  const policy = policies[picker.policyIndex] ?? policies[0]!;
+  const sandbox = permissionSandbox(state, snapshot, provider);
   const resolved = resolveProviderPermission(provider, policy, sandbox);
   if (!resolved.ok) {
     return {
@@ -368,14 +369,13 @@ export function renderPermissionPicker(
   options: ResolvedFleetRenderOptions,
 ): string {
   const picker = state.permissionPicker!;
-  const sandbox = permissionSandbox(state, snapshot);
   const provider = CONFIGURABLE_PERMISSION_PROVIDERS[picker.providerIndex]!;
   const lines = [...renderHeader([], state, options), ""];
   if (picker.step === "provider") {
     lines.push("Provider permissions", "");
     lines.push(...CONFIGURABLE_PERMISSION_PROVIDERS.map((candidate, index) => {
       const policy = permissionPolicy(state, candidate);
-      const resolved = resolveProviderPermission(candidate, policy, sandbox);
+      const resolved = resolveProviderPermission(candidate, policy, permissionSandbox(state, snapshot, candidate));
       const nativeMode = resolved.ok ? resolved.value.nativeMode : "unsupported";
       return pickerRow(
         `${permissionProviderLabel(candidate)}  ${policy} · ${nativeMode}`,
@@ -385,7 +385,8 @@ export function renderPermissionPicker(
     }));
   } else {
     lines.push(`${permissionProviderLabel(provider)} permission policy`, "");
-    lines.push(...PERMISSION_POLICIES.map((policy, index) => {
+    const sandbox = permissionSandbox(state, snapshot, provider);
+    lines.push(...permissionChoices(provider).map((policy, index) => {
       const resolved = resolveProviderPermission(provider, policy, sandbox);
       const description = resolved.ok
         ? `${resolved.value.nativeMode}${resolved.value.launchArguments.length === 0
@@ -418,17 +419,24 @@ export function renderPermissionPicker(
   );
 }
 
+function permissionChoices(provider: ConfigurablePermissionProvider): readonly ProviderPermissionPolicy[] {
+  return provider === "claude" ? ["automatic"] : PERMISSION_POLICIES;
+}
+
 export function permissionPolicy(
   state: FleetState,
   provider: ConfigurablePermissionProvider,
 ): ProviderPermissionPolicy {
+  if (provider === "claude") return "automatic";
   return state.permissionPolicies[provider] ?? DEFAULT_PERMISSION_POLICIES[provider];
 }
 
 export function permissionSandbox(
   state: FleetState,
   snapshot: FleetSnapshot,
+  provider?: ConfigurablePermissionProvider,
 ): SessionRecord["sandbox"] {
+  if (provider === "claude") return "workspace-write";
   return snapshot.threads.find(({ record }) =>
     record.id === state.selectedSessionId)?.record.sandbox ?? "read-only";
 }

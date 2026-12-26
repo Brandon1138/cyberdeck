@@ -51,9 +51,29 @@ pub fn answer_worker_modal(
     let Some(choice) = answers.iter().find(|a| a["id"] == answer) else {
         return refuse("unsupported-answer");
     };
-    let Some(keys) =
-        modal_answer_key_sequence(provider, d["kind"].as_str().unwrap_or_default(), answer)
-    else {
+    let kind = d["kind"].as_str().unwrap_or_default();
+    let keys = if kind == "workspace-trust"
+        && let Some(dialog) = crate::runtime::terminal::folder_dialog(
+            provider,
+            d["evidence"].as_str().unwrap_or_default(),
+        ) {
+        // One locked write, derived exclusively from the re-read selection.
+        // The compact Claude menu has no documented digit shortcuts.
+        match (provider, dialog.selected_trust, answer) {
+            ("claude", Some(true), "trust")
+            | ("claude", Some(false), "exit")
+            | ("codex", Some(true), "trust")
+            | ("codex", Some(false), "decline") => Some(Bytes::from_static(b"\r")),
+            ("claude", Some(false), "trust") => Some(Bytes::from_static(b"\x1b[B\r")),
+            ("claude", Some(true), "exit") => Some(Bytes::from_static(b"\x1b[A\r")),
+            ("codex", Some(false), "trust") => Some(Bytes::from_static(b"k\r")),
+            ("codex", Some(true), "decline") => Some(Bytes::from_static(b"2")),
+            _ => None,
+        }
+    } else {
+        modal_answer_key_sequence(provider, kind, answer)
+    };
+    let Some(keys) = keys else {
         return refuse("unsupported-answer");
     };
     press(keys)?;

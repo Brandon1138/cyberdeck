@@ -8,6 +8,39 @@ enforce, and the dependency direction between layers. A1 defines only the contra
 validation + pure guards). It implements no job execution, adapter process, persistence, artifact
 storage, App Server transport, worktree mutation, scheduler, budget enforcement, or reconciliation.
 
+## Unattended operation
+
+The [autonomy manifesto](../../MANIFESTO.md) and [ADR 0002](../adr/0002-unattended-operation.md)
+govern this requirement. See the [open issues](autonomy-issues.md) for the current evidence.
+
+**Assume the operator is away from the computer.** Once the operator delegates work, Cyberdeck
+and the responsible agent must carry it through launch, execution, recovery and result delivery
+within the authority already granted. Any step that requires a person at the host to press a key,
+advance a routine dialog or repeat an instruction is an operational defect. Record it even when
+someone at the keyboard unblocks the run.
+
+For each transition, ask what happens with every local client detached.
+
+- If the decision is already covered, take the scoped action, record the result and continue.
+- If authority is missing or the choice genuinely belongs to the operator, preserve the work and
+  surface the decision remotely with its scope, consequences and safe choices. Resume the same
+  request once authorized. If a provider requires physical presence, disclose that limitation
+  before launch and mark the path unsupported for unattended use.
+- If the outcome is uncertain, reconcile the original request against durable evidence. Preserve
+  safety checks and pending work across recovery. The operator should never have to say
+  “continue” solely to advance an internal transition.
+
+On 2026-12-22, Strigoi acknowledged recovery but an Orc launch and four worker starts returned
+`STRIGOI_FROZEN` while the foreground turn was finishing. The same resident was ready on the next
+turn. Test this transition with the operator away. Preserve the request through the hold, recheck
+authority after recovery and continue eligible work without a second operator message.
+
+For the startup test, require evidence that the instruction ran exactly once and its result
+reached the controller, including after a reconnect. Process liveness and manual recovery
+cannot establish unattended readiness. See
+[provider startup and trust](provider-interactive-prompts.md#unattended-startup) and
+[Claude Auto mode](claude-adapter.md#auto-only-operation).
+
 ## Session is not job
 
 A **session** (`src/domain/session.ts`) is a live provider process and PTY. It has execution state

@@ -112,30 +112,43 @@ export function createQueue({ dbPath, dispatcherToken, macToken, clock = Date.no
   return server;
 }
 
-export function brokerRpc(socketPath) {
+export function brokerRpc(socketPath, connect = createConnection) {
   if (!isAbsolute(socketPath ?? "")) throw new Error("Use an absolute broker socket path");
   return (method, params, timeoutMs) => new Promise((resolve, reject) => {
-    const s = createConnection(socketPath);
+    const s = connect(socketPath);
     const chunks = []; let size = 0;
-    const finish = (ok, value) => {
+    // Keep the former pilot list client's bound for large Fleet catalogs.
+    const limit = (method==="session.list" ? 32 : 8) * 1024 * 1024;
+    let written = false;
+    const finish = (ok, value, brokerCode, stage) => {
       clearTimeout(timer); s.destroy();
-      if (ok) resolve(value); else reject(new Error("Broker response unavailable"));
+      if (ok) return resolve(value);
+      // Do not leak remote error messages, provider output or local paths.
+      reject(Object.assign(new Error("Broker response unavailable"), {
+        stage:stage ?? (written ? "response" : "connect"),
+        brokerCode,
+      }));
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
-    s.once("connect", () => s.write(JSON.stringify({ type:"request",id:1,method,params })+"\n"));
+    s.once("connect", () => {
+      written = true;
+      s.write(JSON.stringify({ type:"request",id:1,method,params })+"\n");
+    });
     s.once("error", () => finish(false));
     s.once("end", () => finish(false));
     s.on("data", (chunk) => {
       const end = chunk.indexOf(10);
       const part = end >= 0 ? chunk.subarray(0,end) : chunk;
       size += part.length;
-      if (size > 8 * 1024 * 1024) return finish(false);
+      if (size > limit) return finish(false,undefined,undefined,"protocol");
       chunks.push(part);
       if (end < 0) return;
       try {
         const row = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        finish(row.type === "response" && row.id === 1 && row.ok === true, row.result);
-      } catch { finish(false); }
+        if (row.type !== "response" || row.id !== 1 || typeof row.ok!=="boolean")
+          return finish(false,undefined,undefined,"protocol");
+        finish(row.ok,row.result,row.ok ? undefined : row.error?.code,"broker");
+      } catch { finish(false,undefined,undefined,"protocol"); }
     });
   });
 }

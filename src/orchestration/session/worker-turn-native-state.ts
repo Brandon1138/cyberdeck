@@ -6,6 +6,8 @@ import { StringDecoder } from "node:string_decoder";
 /** Carry the durable launch identity on every live and recovery source read. */
 export function nativeTurnIdentity(record: SessionRecord): Omit<CaptureWorkerTurns, "turnNumber" | "fallbackText" | "allowFallback"> {
   return { sessionId: record.id, provider: record.provider, cwd: record.cwd, createdAt: record.createdAt,
+    ...(record.kind === "orchestrator" && (record.provider === "antigravity" || record.provider === "grok")
+      ? { orchestratorGeneration: record.generation ?? 1 } : {}),
     initialInstructionId: record.initialInstructionId, codexMarkerRequired: record.codexActorMarker === true };
 }
 
@@ -252,7 +254,8 @@ export class NativeTurnActivity {
 
 export function hasNativeProvider(record: SessionRecord): boolean {
   return record.provider === "claude" || record.provider === "codex"
-    || (record.kind === "worker" && (record.provider === "antigravity" || record.provider === "grok"));
+    || ((record.kind === "worker" || record.kind === "orchestrator")
+      && (record.provider === "antigravity" || record.provider === "grok"));
 }
 
 export function supportsNativeTurnObservation(record: SessionRecord, suppressed: boolean): boolean {

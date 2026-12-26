@@ -69,12 +69,21 @@ impl InputScreen {
     pub fn text(&self) -> &str {
         self.snapshot().map_or("", |s| &s.text)
     }
+    // Keep diagnostics tied to the exact reasons a projection is unusable.
+    // Never return terminal text here (it can include a login or a draft).
+    pub(super) fn projection_gap(&self) -> Option<&'static str> {
+        if self.updating {
+            Some("A synchronized terminal redraw is still open.")
+        } else if self.restoring_blank || !self.reliable {
+            Some("Terminal layout is unconfirmed until a reliable redraw.")
+        } else if self.rows.iter().any(|r| r.uncertain) {
+            Some("Uncertain character widths prevent a reliable terminal projection.")
+        } else {
+            None
+        }
+    }
     pub fn snapshot(&self) -> Option<&RenderedTerminalScreen> {
-        if !self.reliable
-            || self.restoring_blank
-            || self.updating
-            || self.rows.iter().any(|r| r.uncertain)
-        {
+        if self.projection_gap().is_some() {
             return None;
         }
         Some(self.cached.get_or_init(|| {
@@ -204,6 +213,8 @@ impl InputScreen {
         }
         if p.starts_with(['?', '>']) || !mid.is_empty() {
             match (p, cmd) {
+                // XTVERSION asks about the terminal without touching the displayed cells.
+                (">0" | ">", b'q') if mid.is_empty() => {}
                 ("?5", b'W') if mid.is_empty() => {} // DECST8C matches our eight-column stops.
                 (_, b'p')
                     if mid == "$"

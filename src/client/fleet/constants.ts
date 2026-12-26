@@ -52,7 +52,7 @@ export const PULL_REQUEST_CELL_WIDTH = 7;
 export const FOLDER_THREAD_CAP = 5;
 export const DEFAULT_PERMISSION_POLICIES: Readonly<Record<ConfigurablePermissionProvider, ProviderPermissionPolicy>> = {
   codex: "permissioned",
-  claude: "permissioned",
+  claude: "automatic",
   cursor: "permissioned",
   antigravity: "permissioned",
   grok: "permissioned",

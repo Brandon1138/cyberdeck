@@ -128,7 +128,7 @@ export async function runHost(argv: string[]): Promise<void> {
         : message;
       instructions = null;
       const answer = await client.prompt(request);
-      if (!finished && recordAnswer) await recordAnswer(answer);
+      if (!finished && recordAnswer) await recordAnswer(answer, message);
       if (!finished) {
         const next = pending.shift();
         active = false;
@@ -169,6 +169,7 @@ export async function runHost(argv: string[]): Promise<void> {
     pendingBytes += decoded.length;
   }
   try {
+    if (config.initialInstructionId && (resume || !initial?.trim())) throw new Error("Missing Grok launch brief");
     const sessionId = await client.connect(config, resume);
     if (finished) return;
     if (!resume) await publishBinding(config, sessionId);

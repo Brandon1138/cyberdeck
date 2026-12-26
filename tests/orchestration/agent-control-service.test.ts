@@ -476,27 +476,37 @@ describe("AgentControlService", () => {
     expect(result.warnings?.join("\n")).toContain("MCP tool");
   });
 
-  it("says a read-only Claude worker keeps its approval prompts instead of widening its sandbox", async () => {
+  it("refuses Claude host read-only and preserves the independent guest boundary", async () => {
     const start = vi.fn(async (request) => ({ ...worker, ...request, id: WORKER }));
     const service = new AgentControlService(
-      { start } as never,
-      { findBySessionId: vi.fn(async () => binding) } as never,
-      {} as never,
+      { start } as never, { findBySessionId: vi.fn(async () => binding) } as never, {} as never,
     );
-
-    const result = await service.startWorker({
-      actorSessionId: ACTOR,
-      provider: "claude",
-      model: "opus",
-      approvalMode: "auto",
-      sandbox: "read-only",
-      cwd: "/repo/one",
-      prompt: "Inspect",
-    });
-    expect(result.warnings?.join("\n")).toContain("plan");
+    const request = { actorSessionId: ACTOR, provider: "claude", model: "opus", sandbox: "read-only",
+      cwd: "/repo/one", prompt: "Inspect" } as const;
+    for (const approvalMode of ["prompt", "auto"] as const) {
+      await expect(service.startWorker({ ...request, approvalMode }))
+        .rejects.toMatchObject({ code: "PROVIDER_SANDBOX_UNSUPPORTED", message: expect.stringContaining("read-only") });
+    }
+    expect(start).not.toHaveBeenCalled();
+    await service.startWorker({ ...request, executor: "orbstack-container", approvalMode: "prompt" });
     expect(start).toHaveBeenCalledWith(
-      expect.objectContaining({ sandbox: "read-only", approvalMode: "auto" }),
+      expect.objectContaining({ sandbox: "read-only", approvalMode: "auto", executor: "orbstack-container" }),
       "Inspect", undefined, undefined, expect.any(Function));
+  });
+
+  it("launches ordinary Claude workers with Auto even with a legacy provider preference", async () => {
+    const start = vi.fn(async (request) => ({ ...worker, ...request, id: WORKER }));
+    const service = new AgentControlService(
+      { start } as never, { findBySessionId: vi.fn(async () => binding) } as never, {} as never, undefined,
+      { providerPermissions: { list: async () => ({ claude: "permissioned" as const }) } },
+    );
+    for (const approvalMode of [undefined, "prompt", "auto"] as const) {
+      await service.startWorker({ actorSessionId: ACTOR, provider: "claude", model: "opus",
+        cwd: "/repo/one", prompt: "Implement", approvalMode });
+      expect(start).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sandbox: "workspace-write", approvalMode: "auto" }),
+        "Implement", undefined, undefined, expect.any(Function));
+    }
   });
 
   it("does not warn when the provider delivers everything the request asked for", async () => {
@@ -1709,6 +1719,7 @@ describe("AgentControlService", () => {
     const threads = Array.from({ length: 5 }, (_, index) => ({
       ...worker,
       id: crypto.randomUUID(),
+      createdAt: new Date(Date.parse(now) - index).toISOString(),
       name: `worker-${index}`,
       attentionState: "working" as const,
       latestPreview: "x".repeat(3_000),
@@ -1739,6 +1750,66 @@ describe("AgentControlService", () => {
     expect(record.latestPreview).toHaveLength(200);
     expect(record).not.toHaveProperty("launchRecord");
     expect(JSON.stringify(page).length).toBeLessThan(JSON.stringify(full).length);
+  });
+
+  it("lists eight new threads at offset zero when 799 visible threads become 807", async () => {
+    const records = Array.from({ length: 807 }, (_, index) => ({
+      ...worker,
+      id: `10000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      createdAt: new Date(Date.parse(now) - 807 + index).toISOString(),
+    }));
+    const registry = records.slice(0, 799);
+    const workerTruth = vi.fn();
+    const control = new AgentControlService(
+      { list: () => registry, workerTruth } as never,
+      { findBySessionId: async () => binding } as never,
+      {} as never,
+    );
+    const list = (cursor: number) => control.listThreads({ actorSessionId: ACTOR, cursor, limit: 16 });
+    const before = await list(0);
+    expect(before).toMatchObject({ total: 799, nextCursor: 16 });
+    registry.push(...records.slice(799));
+    const first = await list(0);
+    const tail = await list(799);
+    expect(first).toMatchObject({ view: "status", total: 807, returned: 16, nextCursor: 16 });
+    expect(first.threads.map(t => t.id)).toEqual(records.slice(-16).reverse().map(t => t.id));
+    expect(tail.threads.map(t => t.id)).toEqual(records.slice(0, 8).reverse().map(t => t.id));
+    expect(tail).not.toHaveProperty("nextCursor");
+    // Arrivals shift offsets. Resume can repeat IDs and miss the new arrivals.
+    const resumed = await list(before.nextCursor!);
+    expect(resumed.threads.slice(0, 8)).toEqual(before.threads.slice(8));
+    expect(workerTruth).toHaveBeenCalledTimes(16 + 16 + 8 + 16);
+    expect(registry).toEqual(records);
+  });
+
+  it.each(["status", "full"] as const)("lists scoped %s threads in stable creation order across tied pages", async view => {
+    const thread = (n: number, time: string) => ({
+      ...worker, id: `10000000-0000-4000-8000-00000000000${n}`, createdAt: `2026-07-22T11:00:${time}Z`,
+    });
+    const oldest = { ...thread(4, "00"), pinned: true, displayOrder: 0 };
+    const tied = [thread(1, "00.100"), thread(2, "00.100"), thread(3, "00.1")] as const;
+    const newest = thread(5, "00.1001");
+    const records = [
+      oldest, { ...worker, id: ACTOR }, tied[2], newest, { ...worker, cwd: "/elsewhere" }, tied[0], tied[1],
+    ];
+    const control = new AgentControlService(
+      { list: () => records } as never,
+      { findBySessionId: async () => binding } as never,
+      {} as never,
+    );
+    const list = (cursor: number) => control.listThreads({ actorSessionId: ACTOR, cursor, view, limit: 2 });
+    const expected = [newest, ...tied, oldest].map(t => t.id);
+    const seen: string[] = [];
+    for (const cursor of [0, 2, 4, 5, 99]) {
+      const page = await list(cursor);
+      records.reverse();
+      expect(await list(cursor)).toEqual(page);
+      expect(page).toMatchObject({ view, cursor, total: 5, returned: expected.slice(cursor, cursor + 2).length });
+      if (cursor < 4) expect(page.nextCursor).toBe(cursor + 2);
+      else expect(page).not.toHaveProperty("nextCursor");
+      seen.push(...page.threads.map(t => t.id));
+    }
+    expect(seen).toEqual(expected);
   });
 
   it("batch-starts workers and preserves independent validation errors", async () => {

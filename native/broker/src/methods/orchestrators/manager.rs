@@ -189,7 +189,7 @@ impl Live {
                 "cwd",
             ],
         );
-        self.approval(&mut req, true)?;
+        self.approval(&mut req)?;
         let sandbox = if matches!(provider, "cursor" | "antigravity" | "grok") {
             "read-only"
         } else {

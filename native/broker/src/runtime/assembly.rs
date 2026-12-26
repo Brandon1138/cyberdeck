@@ -6,6 +6,7 @@ use super::{
     registry::{Adapter, Effect, LiveSession, Stage},
     timestamp,
 };
+pub(crate) use recovery::{initial_receipt, managed_peer};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -126,11 +127,16 @@ impl SessionRuntimeAssembly {
                 replay_bytes: limit,
                 delegated,
             };
-            if delegated && let Some(executor) = &self.executions {
-                executor.start(record, plan.launch, limit, activate).await
+            let handle = if delegated && let Some(executor) = &self.executions {
+                executor.start(record, plan.launch, limit, activate).await?
             } else {
-                activate.host(record, plan.launch).await
+                activate.host(record, plan.launch).await?
+            };
+            if let Err(error) = adapter.verify_launch(handle.as_ref()).await {
+                let _ = handle.kill(None);
+                return Err(error);
             }
+            Ok(handle)
         }
         .await;
         if result.is_err() {

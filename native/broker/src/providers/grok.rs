@@ -146,8 +146,17 @@ impl GrokProviderAdapter {
         let (config, binding) = self.paths(s)?;
         let id = field(s, "id")?;
         let mcp = s["kind"].as_str().map(|_| self.mcp.server(id));
-        let body = json!({"id":id, "cwd":field(s, "cwd")?, "kind":s["kind"], "sandbox":s["sandbox"],
+        let mut body = json!({"id":id, "cwd":field(s, "cwd")?, "kind":s["kind"], "sandbox":s["sandbox"],
             "model":s["model"], "effort":s["effort"], "instructions":s["providerInstructions"], "binding":binding, "mcp":mcp, "reply":self.mcp.relay_server(s)});
+        if s["kind"] == "orchestrator" {
+            let generation = s["generation"].as_u64().unwrap_or(1);
+            body["generation"] = generation.into();
+            if generation == 1
+                && let Some(instruction) = s.get("initialInstructionId")
+            {
+                body["initialInstructionId"] = instruction.clone();
+            }
+        }
         blocking(move || {
             files::ensure_private_directory(config.parent().unwrap())?;
             files::write_atomic_private_file(&config, body.to_string())?;

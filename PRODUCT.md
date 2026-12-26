@@ -18,6 +18,11 @@ delegation, steering, stopping, deletion, and bounded orchestration explicit. Su
 can work primarily through one chosen orchestrator while retaining direct inspection and control of
 every worker thread.
 
+Design for the operator who has left the computer. Routine work within the existing grant must
+continue unattended. A genuine decision must be reachable remotely, including during startup
+and recovery. See the [autonomy manifesto](MANIFESTO.md) and
+[ADR 0002](docs/adr/0002-unattended-operation.md).
+
 ## Brand Personality
 
 Familiar, truthful, restrained.

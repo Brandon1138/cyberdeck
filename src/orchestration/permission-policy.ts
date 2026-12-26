@@ -1,10 +1,11 @@
+import { CLAUDE_AUTO_ARGS, CLAUDE_READ_ONLY_UNSUPPORTED } from "../domain/permission-resolution.js";
 import { z } from "zod";
 import type { ApprovalMode, ProviderId, Sandbox } from "../domain/session.js";
 
 export const ProviderPermissionPolicySchema = z.enum(["permissioned", "automatic"]);
 export type ProviderPermissionPolicy = z.infer<typeof ProviderPermissionPolicySchema>;
 
-/** Orchestrators need writable native modes; a Claude read-only request forces plan mode. */
+/** Orchestrators need writable native modes; Claude Auto has no host read-only boundary. */
 export function orchestratorSandbox(provider: ProviderId): Sandbox {
   return provider === "codex" || provider === "claude" ? "workspace-write" : "read-only";
 }
@@ -65,18 +66,17 @@ export function resolveProviderPermission(
   }
 
   if (provider === "claude") {
-    const automatic = policy === "automatic";
+    if (sandbox !== "workspace-write") {
+      return { ok: false, code: "PROVIDER_PERMISSION_POLICY_UNSUPPORTED", message: CLAUDE_READ_ONLY_UNSUPPORTED };
+    }
     return {
       ok: true,
       value: {
         provider,
-        policy,
-        nativeMode: automatic ? "auto mode" : "normal permissioned mode",
-        launchArguments: [
-          "--permission-mode",
-          automatic ? "auto" : sandbox === "read-only" ? "plan" : "manual",
-        ],
-        application: { kind: "approval-mode", value: automatic ? "auto" : "prompt" },
+        policy: "automatic",
+        nativeMode: "auto mode",
+        launchArguments: CLAUDE_AUTO_ARGS,
+        application: { kind: "approval-mode", value: "auto" },
       },
     };
   }

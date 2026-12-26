@@ -63,4 +63,19 @@ describe("Strigoi identity and durable state", () => {
   it("exports transport limits", () => {
     expect(Object.values(STRIGOI_LIMITS)).toEqual(expect.arrayContaining([32768, 262144, 64]));
   });
+  it("preserves native foreground follow-ups in the active transition and history without accepting launch data", () => {
+    const continuation = { id: "22222222-2222-4222-8222-222222222222", bindingHash: "a".repeat(64),
+      blocked: "both", status: "unknown", startedAt: state.updatedAt };
+    const foregroundAdoption = { receiptId: "review", nativeSessionId: "bound", providerTurnId: "turn",
+      startedAt: state.updatedAt, acknowledgedAt: state.updatedAt, completedAt: state.updatedAt, continuation };
+    const transition = { id: "t", expectedIncarnation: 0, reason: "runtime-recovery", phase: "complete", attempts: 1,
+      successor: { sessionId, incarnation: 1, generation: 1 }, foregroundAdoption };
+    const parsed = StrigoiStateSchema.parse({ ...state, transition, successionHistory: [{ ...transition, id: "prior" }] });
+    expect(parsed.transition?.foregroundAdoption).toEqual(foregroundAdoption);
+    expect(parsed.successionHistory?.[0]?.foregroundAdoption).toEqual(foregroundAdoption);
+    for (const invalid of [{ approval: "quoted" }, { prompt: "launch" }, { blocked: "anything" }, { status: "completed" }]) {
+      expect(StrigoiStateSchema.safeParse({ ...state, transition: { ...transition,
+        foregroundAdoption: { ...foregroundAdoption, continuation: { ...continuation, ...invalid } } } }).success).toBe(false);
+    }
+  });
 });

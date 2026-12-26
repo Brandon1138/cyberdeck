@@ -38,7 +38,11 @@ it.each(["claude", "codex"])("constructs guest-valid %s reporting paths and pres
     const hostFile = join(root, "credentials", session.id, guestFile.slice("/run/credentials/".length));
     expect(JSON.parse(await readFile(hostFile, "utf8")).mcpServers.cyberdeck.command).toBe("node");
   }
-  const hostSession = { ...session, executor: "host" as const };
+  if (provider === "claude") {
+    expect(() => adapter.buildLaunchSpec({ ...session, executor: "host" })).toThrow(/read-only/);
+    expect(spec.args).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
+  }
+  const hostSession = { ...session, executor: "host" as const, sandbox: "workspace-write" as const };
   expect(adapter.buildLaunchSpec(hostSession, "fixture instruction")).toEqual(host.buildLaunchSpec(hostSession, "fixture instruction"));
 });
 it("refuses unsupported native provider modes and extra host roots explicitly", () => {
@@ -86,10 +90,10 @@ it.each(["claude", "codex"])("frames container %s instructions as paste while re
   expect(adapter.submitInput("host", { ...session, executor: "host" })).toEqual(host.submitInput("host"));
 });
 
-it("allows routine Claude tools only for an automatically approved writable guest", () => {
+it("leaves all Claude guest tools under native Auto review", () => {
   const host = new ClaudeProviderAdapter(), adapter = new ContainerProviderAdapter(host, "/private/broker");
   const session = { ...record("claude"), sandbox: "workspace-write" as const, approvalMode: "auto" as const };
-  expect(adapter.buildLaunchSpec(session).args).toContain("--allowedTools");
+  expect(adapter.buildLaunchSpec(session).args).not.toContain("--allowedTools");
   expect(adapter.buildLaunchSpec({ ...session, executor: "host" }).args).not.toContain("--allowedTools");
   expect(adapter.buildLaunchSpec({ ...session, sandbox: "read-only" }).args).not.toContain("--allowedTools");
   expect(adapter.buildLaunchSpec({ ...session, approvalMode: "prompt" }).args).not.toContain("--allowedTools");

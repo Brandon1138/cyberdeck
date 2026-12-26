@@ -279,6 +279,7 @@ fn controls(root: &Path) -> (MethodRegistry, Arc<SessionIo>) {
         crate::store::SessionStore::new(root),
         Vec::new(),
         None,
+        root.join("unused.sock"),
     )
     .unwrap();
     let io = register(&mut reg, sessions);

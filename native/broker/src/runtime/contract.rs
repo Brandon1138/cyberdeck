@@ -117,6 +117,19 @@ pub trait ProviderSessionTerminal: Send + Sync {
 }
 pub trait SessionRuntime: ProviderSessionTerminal {
     fn pid(&self) -> u32;
+    /// Only the reserved resident proxy can surrender its authenticated transport.
+    fn release_resident(&self, _request: uuid::Uuid) -> Result<()> {
+        Err(RegistryError::new(
+            "STRIGOI_UNSUPPORTED",
+            "Runtime is broker-local",
+        ))
+    }
+    fn connected(&self) -> bool {
+        true
+    }
+    fn resident_supervisor(&self) -> Option<u32> {
+        None
+    }
     fn recovery_process_group(&self) -> Option<u32> {
         None
     }
@@ -158,6 +171,14 @@ pub trait ProviderSessionAdapter: Send + Sync {
         Box::pin(async { Ok(()) })
     }
     fn cleanup_launch<'a>(&'a self, _record: &'a SessionRecord) -> Task<'a> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Reject unsupported boundaries before provisioning or retiring an old generation.
+    fn validate_sandbox(&self, _record: &SessionRecord) -> Result<()> {
+        Ok(())
+    }
+    /// Observe the fresh process before publishing either a start or a resume.
+    fn verify_launch<'a>(&'a self, _terminal: &'a dyn ProviderSessionTerminal) -> Task<'a> {
         Box::pin(async { Ok(()) })
     }
     fn defer_initial_prompt(&self, _record: &SessionRecord) -> bool {

@@ -29,6 +29,9 @@ struct Retry {
     blocked_until: i64,
 }
 impl Lifecycle {
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
     // Only a scheduling hint. A stale idempotent CAS response may never
     // displace watches for a more recent incarnation.
     pub(super) fn observe(&self, state: &Value) {
@@ -105,6 +108,7 @@ pub(super) enum Next {
 impl Control {
     pub(super) fn permits(&self, epoch: u64) -> bool {
         self.lifecycle.running.load(Ordering::Acquire)
+            && !self.runtime.maintenance_held()
             && self.lifecycle.epoch.load(Ordering::Acquire) == epoch
     }
     pub(super) fn now(&self) -> i64 {
@@ -128,6 +132,13 @@ impl Control {
     pub(crate) fn start(self: &Arc<Self>) {
         if self.lifecycle.running.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if self.runtime.maintenance_held()
+            && let Ok(s) = self.read()
+            && s["desired"] != "enabled"
+        {
+            // Recover an interrupted operator stop before doing anything else.
+            let _ = self.runtime.stop_detached(&s);
         }
         self.deadlines.connect(self);
         if let Some(reg) = self.runtime.sessions() {
@@ -393,8 +404,9 @@ impl Control {
         if !opened {
             return Ok(Next::Wait);
         }
+        let next = self.continue_foreground(s, epoch)?;
         self.flush_resident()?;
-        Ok(Next::Idle)
+        Ok(next)
     }
     pub(super) fn passive_hold(&self, s: &Value, epoch: u64, kind: &str, detail: &str) -> Step {
         if s["hold"]["code"] != kind {

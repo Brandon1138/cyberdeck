@@ -294,22 +294,13 @@ impl StrigoiStore {
     // verifying all archived copies and protecting all pins, but only follow
     // links rooted in the resident or its actual ownership/audit history
     // when requiring fresh provider originals.
-    fn linked_sessions(
+    fn linked_evidence(
         &self,
         residents: &HashSet<String>,
         controller: Option<&str>,
-    ) -> Result<HashSet<String>> {
+    ) -> Result<(HashSet<String>, Value)> {
         let sources = self.sources()?;
-        let direct = self
-            .readers
-            .coordination
-            .read_evidence_for(residents, residents, controller)?;
         let mut linked = residents.clone();
-        for subject in list(&direct, "subjects") {
-            if let Some(id) = subject["resources"]["sessionId"].as_str() {
-                linked.insert(id.to_owned());
-            }
-        }
         let mut edges = HashMap::<String, Vec<String>>::new();
         for source in sources {
             let mut ids = list(&source, "sessionIds").iter().filter_map(Value::as_str);
@@ -325,15 +316,21 @@ impl StrigoiStore {
                     .push(first.to_owned());
             }
         }
-        let mut pending: Vec<_> = linked.iter().cloned().collect();
-        while let Some(id) = pending.pop() {
-            for next in edges.remove(&id).unwrap_or_default() {
-                if linked.insert(next.clone()) {
-                    pending.push(next);
+        let evidence = self
+            .readers
+            .coordination
+            .linked_evidence(&mut linked, residents, controller, |linked| {
+                let mut pending: Vec<_> = linked.iter().cloned().collect();
+                while let Some(id) = pending.pop() {
+                    for next in edges.remove(&id).unwrap_or_default() {
+                        if linked.insert(next.clone()) {
+                            pending.push(next);
+                        }
+                    }
                 }
-            }
-        }
-        Ok(linked)
+            })
+            .map_err(|e| errors::evidence_read("Worker coordination journal", e))?;
+        Ok((linked, evidence))
     }
 
     pub fn capture_sources(&self, controller: Option<&str>) -> Result<Vec<Value>> {
@@ -342,11 +339,7 @@ impl StrigoiStore {
             return Ok(Vec::new());
         }
         self.evidence_safety()?;
-        let mut ids = self.linked_sessions(&residents, controller)?;
-        let evidence = self
-            .readers
-            .coordination
-            .read_evidence_for(&ids, &residents, controller)?;
+        let (mut ids, evidence) = self.linked_evidence(&residents, controller)?;
         let mut by_subject = HashMap::new();
         for subject in list(&evidence, "subjects") {
             let id = string(subject, "subjectId")?;
@@ -364,12 +357,12 @@ impl StrigoiStore {
             )?;
             by_subject.insert(id, sessions);
         }
-        let instructions = self
-            .readers
-            .instructions
-            .lock()
-            .list(None)
-            .map_err(|e| errors::ordinary(errors::instruction_syntax(e)))?;
+        let instructions = self.readers.instructions.lock().evidence().map_err(|e| {
+            errors::evidence_read(
+                "Instruction journal",
+                errors::ordinary(errors::instruction_syntax(e)),
+            )
+        })?;
         for r in instructions {
             let sessions = instruction_session_ids(&r);
             if sessions.iter().any(|id| ids.contains(id)) {
@@ -405,34 +398,13 @@ impl StrigoiStore {
             self.capture("attention", string(&wait, "epoch")?, &wait, &sessions)?;
         }
         self.capture_workflows(&mut ids)?;
-        for session in self.sessions()? {
+        let (sessions, mut events) = self.session_events(&ids)?;
+        for session in sessions {
             let id = string(&session, "id")?;
-            if !ids.contains(id) {
-                continue;
-            }
             let sessions = [id.to_owned()];
             self.capture("artifact", &format!("session:{id}"), &session, &sessions)?;
-            let mut cursor = 0;
-            loop {
-                let page = jsjson::Document(self.transcript(|t| t.read(id, cursor, 1000))?);
-                for event in list(&page, "events") {
-                    let kind = if event["kind"] == "instruction" {
-                        "instruction"
-                    } else {
-                        "turn"
-                    };
-                    self.capture(
-                        kind,
-                        &format!("thread:{}", string(event, "id")?),
-                        event,
-                        &sessions,
-                    )?;
-                }
-                let next = number(&page, "nextCursor");
-                if next <= cursor || list(&page, "events").is_empty() {
-                    break;
-                }
-                cursor = next;
+            for event in events.remove(id).unwrap_or_default() {
+                self.capture_text(event.kind, &event.id, &event.body, &sessions)?;
             }
             if let Err(e) = self.env.capture_native(self, &session) {
                 if e.code() != "NATIVE_SOURCE_MISSING" {

@@ -310,6 +310,12 @@ impl Runtime for Live {
             Some((&self.core, &self.shared)),
         ))
     }
+    fn maintenance_held(&self) -> bool {
+        self.core.maintenance.lock().is_some()
+    }
+    fn stop_detached(&self, state: &Value) -> Result<()> {
+        self.core.stop_detached(state).map_err(rpc)
+    }
     fn owns(&self, id: &str) -> bool {
         self.core.registry().owns_process(id).unwrap_or(false)
     }
@@ -442,7 +448,15 @@ impl SessionStarter for Live {
         record: &dyn Fn(u64) -> Result<()>,
         activate: &Activation<'_>,
     ) -> Result<()> {
-        activation::start(&self.core, request, reservation, record, activate)
+        let current = self.control()?.read()?;
+        activation::start(
+            &self.core,
+            request,
+            reservation,
+            &current["transition"]["successor"],
+            record,
+            activate,
+        )
     }
 
     fn stop(&self, who: &Value) -> Result<()> {

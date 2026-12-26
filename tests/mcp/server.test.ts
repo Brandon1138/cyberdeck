@@ -1,5 +1,7 @@
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
+import { agentMethods } from "../../src/broker/server/agent-methods.js";
+import { AgentControlService, type ThreadListPage } from "../../src/orchestration/agent-control-service.js";
 import {
   handleMcpRequest,
   resolveLaunchConversationId,
@@ -133,6 +135,12 @@ describe("Cyberdeck MCP server", () => {
     expect(threadRead?.inputSchema.properties?.limit?.default).toBe(1);
     const workersStart = tools.find(({ name }) => name === "cyberdeck_workers_start");
     const workersWait = tools.find(({ name }) => name === "cyberdeck_workers_wait");
+    for (const schema of [workerStart?.inputSchema, workersStart?.inputSchema.properties?.workers?.items]) {
+      expect(schema?.oneOf?.[0]?.allOf).toContainEqual(expect.objectContaining({
+        if: { properties: { provider: { const: "claude" } }, required: ["provider"] },
+        then: expect.objectContaining({ properties: { approvalMode: { const: "auto" } } }),
+      }));
+    }
     expect(workersStart?.inputSchema.properties?.workers?.maxItems).toBe(64);
     expect(workersWait?.inputSchema.properties?.targets?.maxItems).toBe(64);
     expect(workersWait?.inputSchema.properties?.settleOnIntervention?.default).toBe(false);
@@ -464,6 +472,9 @@ describe("Cyberdeck MCP server", () => {
       }>;
     }).tools;
     const list = tools.find(({ name }) => name === "cyberdeck_threads_list");
+    expect(list?.description).toContain("createdAt descending, then session ID ascending");
+    expect(list?.description).toContain("zero-based offset");
+    expect(list?.description).toContain("match exact session IDs");
     expect(list?.inputSchema.properties?.view?.enum).toEqual(["status", "full"]);
     expect(list?.inputSchema.properties?.view?.default).toBe("status");
     expect(list?.inputSchema.properties?.limit?.maximum).toBe(200);
@@ -490,6 +501,46 @@ describe("Cyberdeck MCP server", () => {
       limit: 10,
       cursor: 20,
     });
+  });
+
+  it("walks the visible thread list through MCP and the broker without gaps or duplicates", async () => {
+    // Triples share a creation time, so ties span page boundaries. Names cannot identify a worker.
+    const expected = Array.from({ length: 807 }, (_, i) => ({
+      id: `10000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+      createdAt: new Date(Date.UTC(2026, 11, 15) - Math.floor(i / 3)).toISOString(),
+      name: "worker", provider: "codex", executionState: "active",
+    }));
+    const scope = { kind: "fleet" };
+    const binding = { scope, grant: { subjectSessionId: ACTOR, capabilities: ["thread.list"], scope } };
+    const agentControl = new AgentControlService(
+      { list: () => expected.toReversed(), workerTruth: () => undefined } as never,
+      { findBySessionId: async (id: string) => id === ACTOR ? binding : undefined } as never,
+      {} as never,
+    );
+    const ctx = context({
+      request: async <T,>(method: string, params: unknown) => {
+        expect(method).toBe("agent.thread.list");
+        const result = await agentMethods[method]!(
+          { options: { agentControl } } as never, {} as never, { params } as never,
+        );
+        return result as T;
+      },
+    });
+    const seen: string[] = [];
+    let cursor: number | undefined = 0;
+    do {
+      const response = await handleMcpRequest(ctx, {
+        jsonrpc: "2.0", id: cursor, method: "tools/call",
+        params: { name: "cyberdeck_threads_list", arguments: { cursor, limit: 200 } },
+      });
+      const page = payload(response) as unknown as ThreadListPage;
+      expect(page).toMatchObject({ view: "status", cursor, total: 807, returned: Math.min(200, 807 - cursor) });
+      expect(page.threads).toHaveLength(page.returned);
+      seen.push(...page.threads.map(t => t.id));
+      expect(page.nextCursor).toBe(seen.length < 807 ? seen.length : undefined);
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+    expect(seen).toEqual(expected.map(t => t.id));
   });
 
   it("routes missing post-restart reporting credentials to the authorized controller", async () => {

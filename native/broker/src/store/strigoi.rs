@@ -81,6 +81,17 @@ pub trait Environment: Send + Sync {
 thread_local! {
     // Deterministic evidence metadata for stores composed indirectly by the feed.
     pub(crate) static NEXT_WRITER_ENV: std::cell::RefCell<Option<Arc<dyn Environment>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static RESIDENT_SYNC_FAILURES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+fn sync_records(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if RESIDENT_SYNC_FAILURES.get() != 0 {
+        RESIDENT_SYNC_FAILURES.set(RESIDENT_SYNC_FAILURES.get() - 1);
+        return Err(StoreError::Io(std::io::Error::other(
+            "injected resident sync failure",
+        )));
+    }
+    files::sync_private_file(path)
 }
 pub struct System;
 impl Environment for System {}
@@ -88,6 +99,7 @@ impl Environment for System {}
 #[derive(Default)]
 struct Authority {
     serial: Arc<ReentrantMutex<()>>,
+    checkpoints: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     deleting: Mutex<HashSet<String>>,
     held: std::sync::atomic::AtomicBool,
     readers: std::sync::OnceLock<Arc<readers::Readers>>,
@@ -327,7 +339,7 @@ impl StrigoiStore {
         let ((active, value), token) = self
             .records
             .lock()
-            .read_snapshot(|s| (s.state["activeBinding"].clone(), select(s)))
+            .read_reconciled(|s| (s.state["activeBinding"].clone(), select(s)))
             .map_err(|e| {
                 if e.code() == "STRIGOI_CORRUPT_STATE" {
                     e
@@ -356,9 +368,14 @@ impl StrigoiStore {
     pub fn pins(&self) -> Result<IndexSet<String>> {
         self.with_authority(|| Ok(self.snapshot(|s| s.pins.clone())?.0))
     }
-    fn sync(&self) -> Result<()> {
-        files::sync_private_file(self.records.lock().path())
-            .map_err(|_| diagnostic("STRIGOI_IO_ERROR", "Resident journal sync failed"))?;
+    fn sync(&self, snapshot: &super::JournalSnapshot) -> Result<()> {
+        {
+            let log = self.records.lock();
+            log.assert_current(snapshot)?;
+            sync_records(log.path())
+                .map_err(|_| diagnostic("STRIGOI_IO_ERROR", "Resident journal sync failed"))?;
+            log.assert_current(snapshot)?;
+        }
         // A visible receipt may be the result of a failed directory sync.
         // Confirming the retry is then the first durable publication.
         (self.pins_changed)();
@@ -366,13 +383,67 @@ impl StrigoiStore {
     }
     pub fn confirm_mutation(&self, id: &str) -> Result<()> {
         self.with_authority(|| {
-            if !self.snapshot(|s| s.mutations.contains_key(id))?.0 {
+            let (found, snapshot) = self.snapshot(|s| s.mutations.contains_key(id))?;
+            if !found {
                 return Err(diagnostic(
                     "STRIGOI_MUTATION_CONFLICT",
                     "Unknown resident mutation",
                 ));
             }
-            self.sync()
+            self.sync(&snapshot)
+        })
+    }
+    /// Serialize only identical mutation IDs across handles for this root.
+    /// Never wait for another capture while holding resident authority.
+    pub(crate) fn checkpoint_gate(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut active = self.owner.checkpoints.lock();
+        active.retain(|_, gate| gate.strong_count() > 0);
+        let slot = active.entry(id.into()).or_default();
+        let gate = slot.upgrade().unwrap_or_default();
+        *slot = Arc::downgrade(&gate);
+        gate
+    }
+
+    /// A client may have lost the reply after the append or the directory
+    /// sync. Require the exact receipt from the original mutation, still
+    /// referenced by current state. Never substitute a later latestPacket.
+    pub(crate) fn checkpoint_receipt(&self, id: &str, hash: &str) -> Result<Option<Value>> {
+        self.with_authority(|| {
+            let (packet, snapshot) = self.snapshot(|s| -> Result<_> {
+                let conflict =
+                    || diagnostic("STRIGOI_MUTATION_CONFLICT", "STRIGOI_MUTATION_CONFLICT");
+                let invalid = || diagnostic("STRIGOI_CORRUPT_STATE", "Invalid checkpoint receipt");
+                let mut receipts = list(&s.state, "continuityReceipts")
+                    .iter()
+                    .filter(|r| r["mutationId"] == id);
+                let current = receipts.next();
+                let Some((_, original)) = s.mutations.get(id) else {
+                    if current.is_some() {
+                        return Err(invalid());
+                    }
+                    return Ok(None);
+                };
+                let mut prior = list(original, "continuityReceipts")
+                    .iter()
+                    .filter(|r| r["mutationId"] == id);
+                let receipt = prior.next().ok_or_else(conflict)?;
+                if receipt.get("adoption").is_some() || receipt["requestHash"] != hash {
+                    return Err(conflict());
+                }
+                if prior.next().is_some()
+                    || receipts.next().is_some()
+                    || Some(receipt) != current
+                    || original["latestPacket"] != receipt["packet"]
+                {
+                    return Err(invalid());
+                }
+                Ok(Some(receipt["packet"].clone()))
+            })?;
+            let packet = packet?;
+            if packet.is_some() {
+                self.sync(&snapshot)?;
+            }
+            Ok(packet)
         })
     }
     pub fn compare_and_swap(&self, expected: u64, id: &str, next: &Value) -> Result<Value> {
@@ -415,7 +486,7 @@ impl StrigoiStore {
                         "Resident mutation ID reused",
                     ));
                 }
-                self.sync()?;
+                self.sync(&snapshot)?;
                 return Ok(state);
             }
             if number(&state, "revision") != expected {
@@ -458,7 +529,7 @@ impl StrigoiStore {
                     "state": next
                 });
                 log.append(&record, Some(&snapshot))?;
-                files::sync_private_file(log.path())
+                sync_records(log.path())
             })();
             match result {
                 Ok(()) if tail.is_empty() => {

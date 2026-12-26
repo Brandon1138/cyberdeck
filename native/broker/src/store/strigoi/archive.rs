@@ -1,4 +1,7 @@
-use super::super::{FullReplay, JournalSnapshot};
+use super::super::{
+    FullReplay, JournalSnapshot,
+    lines::{Version, version},
+};
 use super::*;
 use std::io::{Read, Write};
 
@@ -134,6 +137,7 @@ struct Head {
     count: usize,
     sha256: String,
     snapshot: JournalSnapshot,
+    anchored: bool,
 }
 struct Loaded<T> {
     base: Option<T>,
@@ -145,6 +149,7 @@ pub(super) struct Archive {
     base: ValidatedJournal<FullReplay<Option<Index>>>,
     journal: ValidatedJournal<Chain>,
     published_hash: Option<String>,
+    confirmed: Option<(Version, Version)>,
 }
 impl Archive {
     pub(super) fn new(dir: &Path) -> Self {
@@ -153,6 +158,7 @@ impl Archive {
             base: ValidatedJournal::new(dir.join("sources.json"), FullReplay(baseline)),
             journal: ValidatedJournal::new(dir.join("sources.jsonl"), Chain),
             published_hash: None,
+            confirmed: None,
         }
     }
     fn load<T>(&mut self, select: impl Fn(&Index) -> T) -> Result<Loaded<T>> {
@@ -185,7 +191,7 @@ impl Archive {
         if body.is_none() {
             return Err(missing());
         }
-        let (validated, snapshot) = self.journal.read_snapshot(|i| {
+        let (validated, snapshot) = self.journal.read_reconciled(|i| {
             let h = jsjson::document(&String::from_utf8_lossy(&head)).ok()?;
             let n = jsjson::js_number_to_index(&h["count"])? as usize;
             if !strict(&h, 2)
@@ -203,12 +209,13 @@ impl Archive {
                 select(i),
                 i.hashes.len(),
                 i.hashes.last().cloned().unwrap_or_else(empty),
+                n == i.hashes.len(),
             ))
         })?;
         if snapshot.version().is_none() {
             return Err(missing());
         }
-        let (increment, count, sha256) = validated.ok_or_else(corrupt)?;
+        let (increment, count, sha256, anchored) = validated.ok_or_else(corrupt)?;
         if base.is_none() {
             return Err(missing());
         }
@@ -219,6 +226,7 @@ impl Archive {
                 count,
                 sha256,
                 snapshot,
+                anchored,
             }),
         })
     }
@@ -234,9 +242,31 @@ impl Archive {
             || self.journal.assert_current(&h.snapshot),
         )
     }
-    fn confirm(&self, h: &Head) -> Result<()> {
+    fn confirm(&mut self, h: &Head) -> Result<()> {
+        self.confirmed = None;
         files::sync_private_file(self.journal.path())?;
-        self.write_head(h)
+        self.write_head(h)?;
+        self.confirmed = h
+            .snapshot
+            .version()
+            .zip(version(&self.dir.join("sources.jsonl.head"))?);
+        Ok(())
+    }
+
+    // Fresh captures often rediscover thousands of already-archived rows.
+    // Only skip another fsync/rename for the very same confirmed files.
+    // A restart, stale head, changed inode/ctime or uncertain sync forces
+    // confirmation again, even if the last hash is unchanged.
+    fn confirm_duplicate(&mut self, h: &Head) -> Result<()> {
+        if h.anchored
+            && self.published_hash.as_ref() == Some(&h.sha256)
+            && let Some((journal, head)) = self.confirmed
+            && h.snapshot.version() == Some(journal)
+            && version(&self.dir.join("sources.jsonl.head"))? == Some(head)
+        {
+            return self.journal.assert_current(&h.snapshot);
+        }
+        self.confirm(h)
     }
     fn initialize(&mut self) -> Result<Head> {
         self.sync_base()?;
@@ -262,6 +292,7 @@ impl Archive {
             count: 0,
             sha256: empty(),
             snapshot,
+            anchored: false,
         };
         self.confirm(&head)?;
         files::write_atomic_private_file(&self.dir.join("sources.json.initialized"), "2\n")?;
@@ -357,7 +388,16 @@ impl StrigoiStore {
             Some(s) => jsjson::node_utf8(s).to_string(),
             None => jsjson::stringify(value)?,
         };
-        let revision = wire::digest(&text);
+        self.capture_text(kind, id, &text, ids)
+    }
+    pub(super) fn capture_text(
+        &self,
+        kind: &str,
+        id: &str,
+        text: &str,
+        ids: &[String],
+    ) -> Result<()> {
+        let revision = wire::digest(text);
         let key = (kind.to_owned(), id.to_owned(), revision.clone());
         let exists = self.with_authority(|| -> Result<bool> {
             self.assert_retainable(ids)?;
@@ -368,7 +408,7 @@ impl StrigoiStore {
                     archive.sync_base()?;
                 }
                 if let Some(h) = loaded.head {
-                    archive.confirm(&h)?;
+                    archive.confirm_duplicate(&h)?;
                     self.publish_head(archive, h.sha256);
                 }
                 return Ok(true);
@@ -378,7 +418,7 @@ impl StrigoiStore {
         if exists {
             return Ok(());
         }
-        let copies = self.copy_source(kind, id, &revision, &text, ids)?;
+        let copies = self.copy_source(kind, id, &revision, text, ids)?;
         self.with_authority(|| {
             self.assert_retainable(ids)?;
             let mut archive = self.archive.lock();

@@ -2,6 +2,7 @@
 //! nonblocking writer. Reads never wait for clients or allocate a replay snapshot.
 mod pipe;
 mod pty;
+pub mod resident;
 
 use super::contract::*;
 use bytes::Bytes;
@@ -250,7 +251,7 @@ pub async fn create_session_runtime(
 /// Only for a caller already on a blocking worker, under final launch authority.
 pub(crate) fn spawn_host(spec: &ProviderLaunchSpec, replay_bytes: usize) -> Result<RuntimeHandle> {
     match spec.transport {
-        Transport::Pty => pty::spawn(spec, replay_bytes),
+        Transport::Pty => Ok(pty::spawn(spec, replay_bytes)?),
         Transport::Pipe => pipe::spawn(spec, replay_bytes),
     }
 }

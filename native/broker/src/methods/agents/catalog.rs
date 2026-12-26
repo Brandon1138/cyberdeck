@@ -33,10 +33,10 @@ fn listing(runner: &dyn CommandRunner, provider: &str, orc: bool) -> Value {
     if provider == "antigravity" {
         return AntigravityModelProbe(runner).list(provider);
     }
-    if orc && cfg!(test) {
+    if orc && provider == "codex" && cfg!(test) {
         return json!({"unavailable":"isolated Codex home unavailable in fixture"});
     }
-    if orc {
+    if orc && provider == "codex" {
         let source = providers::source_environment();
         let dir = source
             .get("CODEX_HOME")
@@ -149,26 +149,20 @@ impl Catalog {
         #[cfg(test)]
         let runner = self.mock.clone().unwrap_or_else(|| Arc::new(NoCommands));
         let entries = std::thread::scope(|scope| {
-            array(&CONTRACT["workers"])
-                .iter()
-                .filter(|e| {
-                    !orc || matches!(
-                        text(&e["provider"]),
-                        "codex" | "cursor" | "antigravity" | "grok"
-                    )
-                })
+            let entries = array(&CONTRACT["workers"]).iter().filter(|e| {
+                !orc || array(&CONTRACT["orchestrators"])
+                    .iter()
+                    .any(|o| o["provider"] == e["provider"])
+            });
+            entries
+                .clone()
                 .map(|entry| {
                     let runner = runner.clone();
                     scope.spawn(move || listing(&*runner, text(&entry["provider"]), orc))
                 })
                 .collect::<Vec<_>>()
                 .into_iter()
-                .zip(array(&CONTRACT["workers"]).iter().filter(|e| {
-                    !orc || matches!(
-                        text(&e["provider"]),
-                        "codex" | "cursor" | "antigravity" | "grok"
-                    )
-                }))
+                .zip(entries)
                 .map(|(task, entry)| {
                     resolve(
                         entry.clone(),
@@ -399,6 +393,9 @@ fn injected_model_probes_are_cached_and_isolated() {
     };
     let all = worker.all(false);
     assert!(Arc::ptr_eq(&all, &worker.all(false)));
+    let claude = all.iter().find(|c| c["provider"] == "claude").unwrap();
+    assert_eq!(claude["approvalModes"], json!(["auto"]));
+    assert!(claude["notes"][0].as_str().unwrap().contains("read-only"));
     let cursor = all.iter().find(|c| c["provider"] == "cursor").unwrap();
     assert_eq!(cursor["source"], "provider-query");
     assert_eq!(cursor["models"], json!(["custom-model"]));
@@ -420,7 +417,13 @@ fn injected_model_probes_are_cached_and_isolated() {
     assert_eq!(grok["models"], json!(["alpha", "beta:1"]));
     assert_eq!(grok["approvalModes"], json!(["prompt"]));
     assert_eq!(grok["source"], "provider-query");
-    assert_eq!(orc.all(true).len(), 4);
+    let haiku = json!({"provider":"claude","model":"haiku","effort":"low","approvalMode":"auto"});
+    orc.validate_peer(&haiku).expect("Haiku Low Fleet Orc");
+    assert!(
+        orc.validate_peer(&json!({"provider":"claude","model":"haiku","effort":"ultra"}))
+            .is_err()
+    );
+    assert_eq!(orc.all(true).len(), 5);
     let request = json!({"provider":"grok","model":"alpha","approvalMode":"prompt"});
     assert!(worker.validate_worker(&request).is_ok());
     assert!(

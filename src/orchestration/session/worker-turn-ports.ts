@@ -91,6 +91,8 @@ export interface CaptureWorkerTurns {
   allowFallback?: boolean;
   /** Launch receipts require exact native attribution before any first-turn capture. */
   initialInstructionId?: string | undefined;
+  /** Managed Antigravity/Grok results must come from this orchestrator launch. */
+  orchestratorGeneration?: number;
   /** Marker-injected Codex launches cannot adopt legacy markerless rollouts. */
   codexMarkerRequired?: boolean;
   /** Engine-owned fresh passive launch gate; authorizes only an exact empty native runtime read. */

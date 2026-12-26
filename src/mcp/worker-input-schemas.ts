@@ -3,6 +3,15 @@ export const managedCursorPermissionsSchema = {
   then: { properties: { approvalMode: { const: "auto" }, sandbox: { const: "workspace-write" } } },
 };
 
+export const managedClaudePermissionsSchema = {
+  if: { properties: { provider: { const: "claude" } }, required: ["provider"] },
+  then: {
+    properties: { approvalMode: { const: "auto" } },
+    if: { properties: { executor: { const: "host" } }, required: ["executor"] },
+    then: { properties: { sandbox: { const: "workspace-write" } } },
+  },
+};
+
 export function workerBudgetInputSchema(): Record<string, unknown> {
   return {
     type: "object",

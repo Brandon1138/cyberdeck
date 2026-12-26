@@ -66,17 +66,25 @@ fn claude_footer(s: &str) -> bool {
 }
 fn codex_model(s: &str, strict: bool) -> bool {
     let mut parts = s.split_whitespace();
-    let (Some(model), Some(effort), Some("·")) = (parts.next(), parts.next(), parts.next()) else {
+    let allowed = |s: &str| !s.is_empty() && s.chars().all(|c| word(c) || ".-".contains(c));
+    // Codex prints an ID (gpt-5.6-sol) or a display name (GPT-6.3 Astra).
+    let head: Vec<_> = parts.by_ref().take(5).take_while(|s| *s != "·").collect();
+    let [model, name @ .., effort] = head.as_slice() else {
         return false;
     };
-    let allowed = |s: &str| !s.is_empty() && s.chars().all(|c| word(c) || ".-".contains(c));
+    if name.len() > 2
+        || !name.iter().all(|s| allowed(s))
+        || s.split_whitespace().nth(head.len()) != Some("·")
+    {
+        return false;
+    }
     (model.strip_prefix("gpt-").is_some_and(allowed)
         || model
             .strip_prefix('o')
             .and_then(|v| v.strip_prefix(['1', '3', '4']))
             .is_some_and(|t| t.is_empty() || t.strip_prefix('-').is_some_and(allowed)))
         && matches!(
-            effort,
+            *effort,
             "minimal"
                 | "low"
                 | "medium"
@@ -249,8 +257,19 @@ pub fn frame_composer_state(provider: &str, frame: &str, modal_open: bool) -> Co
         }
         return empty;
     }
-    if !modal_open && let Some(s) = bare(provider, &lines) {
-        return read(s);
+    let prompt = if modal_open {
+        None
+    } else {
+        bare(provider, &lines)
+    };
+    if let Some(s) = prompt {
+        let draft = read(s);
+        // A blank Claude prompt can coexist with queued text. Preserve
+        // actual draft content for verification, then check queue hints
+        // before declaring the field empty.
+        if provider != "claude" || draft.occupied {
+            return draft;
+        }
     }
     let scan = || lines.iter().rev().take(200).map(|s| s.trim());
     if matches!(provider, "codex" | "claude") {
@@ -284,6 +303,9 @@ pub fn frame_composer_state(provider: &str, frame: &str, modal_open: bool) -> Co
                 ..empty
             };
         }
+    }
+    if prompt.is_some() {
+        return empty;
     }
     if let Some(s) = scan().find_map(|s| boxed(s, false)) {
         return read(s);

@@ -170,6 +170,13 @@ pub(crate) fn antigravity_review(text: &str) -> Option<(usize, &str, &'static st
 }
 /// Return a byte index internally, translating to stream coordinates only for consumers.
 pub(super) fn blocked_byte(provider: &str, text: &str) -> Option<usize> {
+    if let Some(dialog) = folder_dialog(provider, text) {
+        // A selected menu row can otherwise be mistaken for a draft.
+        return text[..dialog.end]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i);
+    }
     if provider == "antigravity"
         && let Some((at, ..)) = antigravity_review(text)
     {

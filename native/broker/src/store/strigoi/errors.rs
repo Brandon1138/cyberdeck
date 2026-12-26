@@ -5,6 +5,18 @@ use super::super::bindings::node;
 use super::*;
 use std::io::Read;
 
+/// Keep exhausted read races separate from invalid rows and ambiguous writes.
+/// Name the projection without exposing an absolute state or provider path.
+pub(super) fn evidence_read(source: &str, error: StoreError) -> StoreError {
+    match error {
+        StoreError::Changed(_) => diagnostic(
+            "JOURNAL_CHANGED",
+            format!("{source} changed during evidence validation"),
+        ),
+        error => error,
+    }
+}
+
 pub(super) fn ordinary(error: StoreError) -> StoreError {
     match error {
         StoreError::Diagnostic {

@@ -20,7 +20,7 @@ export class ContainerProviderAdapter implements ProviderAdapter {
   }
   private adapter(session: SessionRecord, write = false, nativeSessionId?: string): ProviderAdapter {
     const mcp = { nodePath: "node", cliPath: "/opt/cyberdeck/mcp.mjs" };
-    return this.id === "claude" ? new ClaudeProviderAdapter({ sourceEnvironment: {}, mcp, ...(nativeSessionId ? { nativeSessionId } : {}),
+    return this.id === "claude" ? new ClaudeProviderAdapter({ sourceEnvironment: {}, mcp, guestWorkspaceMount: true, ...(nativeSessionId ? { nativeSessionId } : {}),
       directory: write ? join(this.root, "credentials", session.id, "launch") : "/run/credentials/launch",
       mcpAllowlist: { allowlistPath: join(this.root, "no-ambient-mcp.json"), operatorConfigPath: join(this.root, "no-ambient-provider-config.json") },
     }) : new CodexProviderAdapter({ sourceEnvironment: {}, mcp, ...(nativeSessionId ? { nativeSessionId } : {}),
@@ -35,11 +35,6 @@ export class ContainerProviderAdapter implements ProviderAdapter {
   private clean(spec: ProviderLaunchSpec): ProviderLaunchSpec {
     const keys = ["TERM", "DISABLE_UPDATES", "ENABLE_TOOL_SEARCH", "CYBERDECK_PROCESS_ROLE", "CYBERDECK_WORKER_MODE", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"];
     if (spec.executable === "claude") {
-      if (spec.args[spec.args.indexOf("--permission-mode") + 1] === "auto") {
-        // The writable container enforces filesystem/network scope. Approve only routine tools;
-        // unknown tools, login and trust prompts retain their existing operator boundary.
-        spec.args.unshift("--allowedTools", "Bash,Read,Edit,Write,Glob,Grep,mcp__cyberdeck__cyberdeck_report_progress,mcp__cyberdeck__cyberdeck_signal_exception,mcp__cyberdeck__cyberdeck_signal_risk,mcp__cyberdeck__cyberdeck_request_decision,mcp__cyberdeck__cyberdeck_respond_checkpoint");
-      }
       // Baked guest helper writes only provider-owned state. Host attribution validates the file.
       const end = spec.args.indexOf("--");
       spec.args.splice(end < 0 ? spec.args.length : end, 0, "--settings", JSON.stringify({ hooks: {
@@ -70,6 +65,7 @@ export class ContainerProviderAdapter implements ProviderAdapter {
   async prepareLaunch(session: SessionRecord, spec: ProviderLaunchSpec): Promise<void> {
     if (session.executor !== "orbstack-container") { await this.host.prepareLaunch?.(session, spec); return; }
     await this.adapter(session, true).prepareLaunch?.(this.guest(session), spec);
+    if (this.id === "claude") session.approvalMode = "auto";
   }
   async cleanupLaunch(session: SessionRecord): Promise<void> {
     if (session.executor !== "orbstack-container") await this.host.cleanupLaunch?.(session);
@@ -81,6 +77,14 @@ export class ContainerProviderAdapter implements ProviderAdapter {
     return this.host.submitInput?.(text) ?? Buffer.from(`${text}\n`);
   }
   submitKey(): Buffer { return this.host.submitKey?.() ?? Buffer.from("\r"); }
+  validateSandbox(session: Pick<SessionRecord, "sandbox" | "executor" | "kind">): void {
+    // The guest builder and executor validate the actual mount.
+    if (session.executor === "orbstack-container" && session.kind !== "orchestrator") return;
+    this.host.validateSandbox?.(session);
+  }
+  async verifyLaunch(terminal: Parameters<NonNullable<ProviderAdapter["verifyLaunch"]>>[0]): Promise<void> {
+    await this.host.verifyLaunch?.(terminal);
+  }
   deferInitialPrompt(session: SessionRecord): boolean { return this.host.deferInitialPrompt?.(session) ?? false; }
   async initializeSession(session: SessionRecord, terminal: Parameters<NonNullable<ProviderAdapter["initializeSession"]>>[1]): Promise<void> {
     await this.host.initializeSession?.(session, terminal);

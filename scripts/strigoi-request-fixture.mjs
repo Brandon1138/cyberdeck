@@ -1,0 +1,22 @@
+// Called only by the synthetic PTY provider in prove-strigoi-cli.mjs.
+import assert from "node:assert/strict";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, join } from "node:path";
+import { register } from "tsx/esm/api";
+const root = realpathSync(process.cwd());
+assert.match(basename(root), /^cd-proof-[a-zA-Z0-9]+$/);
+const [requestId, sessionId] = process.argv.slice(2);
+const home = join(root, "home"), state = join(root, "state"), socket = join(root, "broker.sock");
+assert.equal(home, process.env.HOME);
+assert.equal(socket, process.env.CYBERDECK_BROKER_SOCKET);
+assert.ok(lstatSync(socket).isSocket() && lstatSync(join(root, "alive")).isFile());
+const unregister = register();
+const { LocalMaintenance } = await import("../src/cli/strigoi-maintenance-local.ts");
+const { readResidentRequest } = await import("../src/cli/strigoi-maintenance-resident.ts");
+await unregister();
+const caller = await readResidentRequest(sessionId, requestId);
+const host = new LocalMaintenance({ home, state, root, socket }, requestId, caller);
+const report = await host.run("rebuild-and-restart");
+assert.equal(report.outcome, "completed", JSON.stringify(report));
+assert.deepEqual(await host.run("rebuild-and-restart"), report);
+console.log(JSON.stringify(report));

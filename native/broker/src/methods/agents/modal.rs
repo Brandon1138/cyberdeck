@@ -38,7 +38,16 @@ impl Live {
             ));
         };
         let root = root.to_string_lossy();
-        Ok((!self.modal_granted(&root)?).then(||format!("No operator modal-answer grant covers {root}; grant one with `cyberdeck modal-answers on --root {root}`")))
+        if kind == "workspace-trust"
+            && answer == "trust"
+            && matches!(text(&r["provider"]), "claude" | "codex")
+            && (r["executor"] == "orbstack-container"
+                || crate::methods::sessions::core::wire::trust_root(text(&r["cwd"])).as_deref()
+                    != Some(root.as_ref()))
+        {
+            return Ok(Some("Folder trust requires the exact private checkout with no local provider settings or hooks. Inspect this folder as the operator.".into()));
+        }
+        Ok((!self.modal_granted(&root)?).then(||format!("No operator modal-answer grant covers {root}. The operator can review it with `cyberdeck modal-answers status --root <primary-repository>`.")))
     }
 
     pub(crate) fn answer_worker(&self, p: &Value, auth: &Value) -> MethodResult {
@@ -136,6 +145,12 @@ impl Live {
         let mut data = json!({"actorSessionId":actor,"targetSessionId":id,"fingerprint":p["fingerprint"],"answer":answer,"kind":d["kind"],"reason":p["reason"]});
         if peer {
             self.audit("orchestrator.modal_answer.requested", id, data.clone())?;
+        } else if d["kind"] == "workspace-trust" {
+            let mut request = data.clone();
+            request["provider"] = r["provider"].clone();
+            request["cwd"] = r["cwd"].clone();
+            request["method"] = "answer_modal".into();
+            self.audit("workspace.trust.requested", id, request)?;
         }
         let attempt = OrchestratorStore::with_binding_authority(&self.shared.ctx.state_dir, || {
             if let Some(auth) = auth {
@@ -171,6 +186,13 @@ impl Live {
                 } else {
                     "Input grant changed during modal authorization"
                 });
+            }
+            // A revocation or checkout change during authorization or audit
+            // must win. The registry then re-reads the live selection under lock.
+            if d["kind"] == "workspace-trust"
+                && let Some(detail) = self.policy_denial(&r, d, answer)?
+            {
+                return fail("MODAL_POLICY_DENIED", &detail, Some(d));
             }
             match block(
                 self.core

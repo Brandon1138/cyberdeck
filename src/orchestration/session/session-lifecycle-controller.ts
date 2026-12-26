@@ -199,6 +199,8 @@ export class SessionLifecycleController {
       await this.assembly.retryInitialInstructionRecovery(runtime);
     }
 
+    const adapter = this.catalog.requireAdapter(runtime.record.provider);
+    adapter.validateSandbox?.(runtime.record);
     // The outgoing runtime stops speaking for this session here, before anything is awaited. A kill is
     // acknowledged asynchronously, so its exit would otherwise land in the middle of the respawn
     // and tear down the session it was replaced by — rewriting executionState, dropping the new
@@ -232,7 +234,6 @@ export class SessionLifecycleController {
     // that orphan running alongside the replacement, so it is killed before the respawn.
     if (runtime.record.executionState === "errored") previousRuntime?.kill();
 
-    const adapter = this.catalog.requireAdapter(runtime.record.provider);
     const record = cloneRecord(runtime.record);
     record.generation = (record.generation ?? 1) + 1;
     const resumeSpec = adapter.buildResumeSpec(record);
@@ -254,6 +255,7 @@ export class SessionLifecycleController {
     runtime.record.recoveryProcessGroup = record.executor !== "orbstack-container" ? sessionRuntime.recoveryProcessGroup : undefined;
     delete runtime.record.retirementObservation;
     runtime.record.generation = record.generation;
+    if (record.approvalMode !== undefined) runtime.record.approvalMode = record.approvalMode;
     if (record.codexActorMarker !== undefined) runtime.record.codexActorMarker = record.codexActorMarker;
     if (record.execution !== undefined) runtime.record.execution = record.execution;
     runtime.record.executionState = "active";

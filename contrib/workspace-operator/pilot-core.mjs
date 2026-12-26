@@ -3,16 +3,24 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { nameOK } from "./pilot-catalog.mjs";
-import { isDecision } from "./pilot-dot.mjs";
+import { isDecision, launchFields, uuid } from "./pilot-dot.mjs";
+import { brokerDeck } from "./pilot-broker.mjs";
 
 const execute = promisify(execFile);
 const lifetime = 15 * 60_000;
 const prefix = "501 pilot ";
-export const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+export { uuid };
 export const alias = /^[a-z][a-z0-9-]{0,30}$/;
 const clean = value => typeof value === "string" && value.trim().length > 0 &&
   value.length <= 3000 && value.isWellFormed() &&
   !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value);
+
+function validHandle(cmd) {
+  const h=cmd.handle;
+  return h && Object.keys(h).sort().join()==="generation,launchId,sessionId,target" &&
+    h.target===cmd.target && nameOK(cmd.target) && Number.isSafeInteger(h.generation) && h.generation>0 &&
+    [h.launchId,h.sessionId].every(id=>typeof id==="string" && uuid.test(id));
+}
 
 export function readCommand(issue, config, now = Date.now()) {
   if (!issue || issue.authorId !== config.ownerId || !Number.isSafeInteger(issue.number) || issue.number < 1 ||
@@ -35,12 +43,13 @@ export function readCommand(issue, config, now = Date.now()) {
     if (Object.hasOwn(cmd,"search") && (typeof cmd.search!=="string" || !/^[a-zA-Z0-9._-]{1,100}$/.test(cmd.search))) return null;
     return cmd;
   }
-  if (cmd.action === "status" && keys === "action,id,kind,target" && nameOK(cmd.target)) return cmd;
+  if (cmd.action === "status" && nameOK(cmd.target) && (keys==="action,id,kind,target" ||
+      (keys==="action,handle,id,kind,target" && validHandle(cmd)))) return cmd;
   if (cmd.action === "result" && keys === "action,id,kind,requestId" &&
       typeof cmd.requestId === "string" && uuid.test(cmd.requestId) && cmd.requestId !== cmd.id) return cmd;
   if (["start-worker","start-orc"].includes(cmd.action)) {
     if (Date.parse(issue.createdAt) < (config.direct?.armedAt ?? Infinity) ||
-        !["action,id,kind,model,provider,target,text,workspace","action,effort,id,kind,model,provider,target,text,workspace"].includes(keys) ||
+        !launchFields(cmd) || (cmd.approval==="paired" && created<(config.direct?.dot?.armedAt??Infinity)) ||
         ![cmd.provider,cmd.workspace,cmd.target].every(nameOK) || !clean(cmd.text) ||
         typeof cmd.model!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(cmd.model) ||
         (Object.hasOwn(cmd,"effort") && !nameOK(cmd.effort))) return null;
@@ -54,7 +63,9 @@ export function readCommand(issue, config, now = Date.now()) {
       (cmd.action === "request-orc" && cmd.target !== "strigoi")) return null;
   const withIntent = Object.hasOwn(cmd, "intent");
   if (withIntent && (cmd.action !== "message" || cmd.target !== "strigoi" || !["relay","prompt"].includes(cmd.intent))) return null;
-  const shape = withIntent ? keys.replace(",intent,", ",") : keys;
+  const withHandle = Object.hasOwn(cmd,"handle");
+  if (withHandle && (cmd.action!=="message" || !validHandle(cmd))) return null;
+  const shape = withIntent ? keys.replace(",intent,", ",") : withHandle ? keys.replace(",handle,", ",") : keys;
   if (shape === "action,id,kind,target,text") return cmd;
   if (shape === "action,id,inReplyTo,kind,target,text" && typeof cmd.inReplyTo === "string" &&
       uuid.test(cmd.inReplyTo) && cmd.inReplyTo !== cmd.id) return cmd;
@@ -131,7 +142,9 @@ export function diagnoseCommand(issue, config, now = Date.now()) {
     return finish("invalid-in-reply-to", cmd.id, true);
   if (["start-worker","start-orc"].includes(cmd.action)) {
     if (created < (config.direct?.armedAt ?? Infinity)) return finish("predates-direct-armed-at", cmd.id, false);
-    if (!["action,id,kind,model,provider,target,text,workspace","action,effort,id,kind,model,provider,target,text,workspace"].includes(keys))
+    if (cmd.approval==="paired" && created<(config.direct?.dot?.armedAt??Infinity))
+      return finish("paired-review-unavailable",cmd.id,true);
+    if (!launchFields(cmd))
       return finish("invalid-action-or-fields", cmd.id, true);
     if (!nameOK(cmd.target)) return finish("invalid-target", cmd.id, true);
     if (!nameOK(cmd.workspace)) return finish("invalid-workspace", cmd.id, true);
@@ -196,7 +209,7 @@ export function failReply(ledger, id, raw, code = "FAILED", at = Date.now()) {
   return packet;
 }
 
-export function createDeck({ cyberdeckPath, targets, run = execute }) {
+export function createDeck({ cyberdeckPath, targets, direct, run = execute },transport) {
   // The program and peer IDs come exclusively from owner-only local settings.
   async function cli(args) {
     const { stdout } = await run(cyberdeckPath, args, {
@@ -248,19 +261,9 @@ export function createDeck({ cyberdeckPath, targets, run = execute }) {
     });
   }
   return {
-    async rows() {
-      const value = JSON.parse(await cli(["list","--json"]));
-      const rows = Array.isArray(value) ? value : value.sessions;
-      if (!Array.isArray(rows)) throw new Error("Unexpected Fleet response");
-      return rows;
-    },
-    async launchWorker(plan) {
-      const args=["start","--provider",plan.provider,"--model",plan.model,
-        "--cwd",plan.cwd,"--name",plan.name,"--sandbox",plan.sandbox,"--approval-mode",plan.approvalMode];
-      if (plan.effort) args.push("--effort",plan.effort);
-      return cli(args);
-    },
-    promptSession,
+    // Keep resident and manually pinned routes separate. All direct-session
+    // operations use the same local socket, with no CLI fallback or autostart.
+    ...(direct ? brokerDeck(direct.brokerSocket,transport) : {promptSession}),
     async status() {
       const out = [["strigoi", await resident().catch(() => "unknown")]];
       if (Object.keys(targets).length) out.push(...await peers().catch(() =>
@@ -370,7 +373,7 @@ export function createRelay({
     ledger.append(cmd.id, "held", reason);
   }
 
-  async function admit(issue) {
+  async function admit(issue,discoveryBatch) {
     if (!isPilotCandidate(issue, config)) return;
     const now = clock();
     const cmd = readCommand(issue, config, now);
@@ -441,9 +444,9 @@ export function createRelay({
         lastProvenStep: "accepted",
         outcome: "accepted",
         reason: null,
-        dispatchState: "sent",
+        dispatchState: "none",
       });
-      try { await direct.dispatch(cmd, issue); }
+      try { await direct.dispatch(cmd, issue, discoveryBatch); }
       catch {
         if (!ledger.get(cmd.id).events.at(-1)?.close) {
           const text = "Unconfirmed operation. Check this ID before any retry.";
@@ -454,7 +457,7 @@ export function createRelay({
       }
       return;
     }
-    if (["start-worker","start-orc","models","result","dot-decision"].includes(cmd.action) ||
+    if (cmd.handle || ["start-worker","start-orc","models","result","dot-decision"].includes(cmd.action) ||
         (cmd.action==="status" && cmd.target)) {
       if (!await verifyIssue(issue, cmd.id)) return;
       const reserved = reserveSafely(issue, cmd);
@@ -651,8 +654,9 @@ export function createRelay({
     }
     await flush();
     if (direct) await direct.collect();
+    const discoveryBatch=new Map();
     for (const issue of issues) {
-      try { await admit(issue); } catch { warn("pickup",issue.number); }
+      try { await admit(issue,discoveryBatch); } catch { warn("pickup",issue.number); }
     }
     checkMissingAcks();
     await flush();

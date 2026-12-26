@@ -35,13 +35,23 @@ impl CodexWorkspaceTrust {
         cwd: &Path,
         canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
     ) -> Result<PathBuf> {
+        self.trust_guarded(cwd, canonicalize, |_| Ok(true))
+    }
+
+    pub(crate) fn trust_guarded(
+        &self,
+        cwd: &Path,
+        canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+        authorize: impl FnOnce(&Path) -> Result<bool>,
+    ) -> Result<PathBuf> {
         let _guard = self.tail.lock();
         let canonical = canonicalize(cwd).map_err(|e| ProviderError::io_at(e, "realpath", cwd))?;
         let path = canonical.to_string_lossy();
         let source = files::optional(fs::read(&self.config_path))
             .map_err(|e| ProviderError::io_at(e, "open", &self.config_path))?
             .unwrap_or_default();
-        let source = String::from_utf8_lossy(&source);
+        let original = source;
+        let source = String::from_utf8_lossy(&original);
         let mut quoted = String::from("\"");
         for ch in path.chars() {
             match ch {
@@ -63,6 +73,14 @@ impl CodexWorkspaceTrust {
             s.starts_with(&basic) || s.starts_with(&literal)
         }) {
             return Ok(canonical);
+        }
+        if !authorize(&canonical)? {
+            return Ok(canonical);
+        }
+        if files::optional(fs::read(&self.config_path))?.unwrap_or_default() != original {
+            return Err(ProviderError::new(
+                "Codex settings changed during trust authorization",
+            ));
         }
         if let Some(dir) = self.config_path.parent() {
             fs::create_dir_all(dir)?;

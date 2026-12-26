@@ -15,6 +15,7 @@ import { activityInstructionStore } from "../orchestration/activity-instruction-
 import { enforceJobExecutionPolicy } from "../orchestration/job-execution-policy.js";
 import type { WorkerExecutionPolicy } from "../domain/worker-execution.js";
 import { randomUUID } from "node:crypto";
+import { grantGatedTrust } from "../orchestration/workspace-trust-policy.js";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ControlPlaneRuntime } from "../control-plane/runtime.js";
@@ -233,10 +234,6 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
   const codexTrust = new CodexWorkspaceTrust({
     configPath: resolve(codexOrchestratorHome.sourceDirectory, "config.toml"),
   });
-  const grantGatedTrust = (writer: { trust(cwd: string): Promise<string> }) =>
-    async (cwd: string): Promise<void> => {
-      if (await modalAnswerPolicy.allowsWorkspaceTrust(cwd)) await writer.trust(cwd);
-    };
   const recoveredSessions = await retainStartupThreads(
     {
       ...await evidence.startup(transcripts, sessionStore),
@@ -250,9 +247,11 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
   let workerEvents: WorkerEventChannel;
   const executionRuntime = await brokerExecutionRuntime({ stateDirectory, config, activity,
     allowsWorkspaceTrust: (source) => modalAnswerPolicy.allowsWorkspaceTrust(source),
-    adapters: { codex: new CodexProviderAdapter({ mcp, codexConversations, workspaceTrust: grantGatedTrust(codexTrust),
+    adapters: { codex: new CodexProviderAdapter({ mcp, codexConversations,
+      workspaceTrust: grantGatedTrust("codex", codexTrust.configPath, codexTrust, modalAnswerPolicy, journal),
       orchestratorHome: codexOrchestratorHome }),
-      claude: new ClaudeProviderAdapter({ mcp, stateDirectory, workspaceTrust: grantGatedTrust(claudeTrust) }),
+      claude: new ClaudeProviderAdapter({ mcp, stateDirectory,
+        workspaceTrust: grantGatedTrust("claude", claudeTrust.settingsPath, claudeTrust, modalAnswerPolicy, journal) }),
       ...hostAdapters(mcp, stateDirectory) },
     lookupSession: (id) => { try { return registry?.get(id); } catch { return undefined; } },
     submitEvent: (input) => workerEvents.submit(input),
@@ -347,6 +346,7 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
       audit: journal,
       notifications: notificationInbox,
       providerPermissions,
+      defaultExecutor: config.workerExecution?.defaultExecutor,
       workerCoordination: workerCoordination.service,
       scoutEgress,
       workspaceProbe: new GitWorkspaceProbe(),
@@ -366,7 +366,7 @@ async function startBroker(socketPath: string, stateDirectory: string, release: 
   instructions.start();
   await instructions.recoverLaunchInstructions(async (id) => {
     const ledger = await transcripts.readCompletionLedger(id);
-    return { canonicalTurns: ledger.canonicalTurns, cancelled: initialInstructionReceipt(ledger).cancelled,
+    return { ledger, canonicalTurns: ledger.canonicalTurns, cancelled: initialInstructionReceipt(ledger).cancelled,
       pending: registry.initialInstructionRecoveryFailure(id) };
   });
   await notificationFeed.start(instructions);

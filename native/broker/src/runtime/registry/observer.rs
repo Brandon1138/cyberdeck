@@ -45,6 +45,35 @@ impl LiveRegistry {
         Ok(())
     }
 
+    /// Atomically withdraw every local path to this handle before the
+    /// supervisor processes the release. Never manufacture an exit here.
+    pub(crate) fn withdraw_resident(&self, id: &str, supervisor: u32) -> Result<RuntimeHandle> {
+        let session = self.session(id)?;
+        let mut r = session.lock();
+        if !r.active()
+            || r.stop_requested
+            || r.resuming
+            || r.deleting
+            || r.controller.is_some()
+            || !r.watchers.is_empty()
+            || r.human_submissions != 0
+            || r.admitting
+            || r.outgoing
+            || r.runtime()?.resident_supervisor() != Some(supervisor)
+        {
+            return Err(RegistryError::new(
+                "SESSION_BUSY",
+                "Resident is changing or attached",
+            ));
+        }
+        r.cancel_timers();
+        r.subscription = None;
+        r.outgoing = true;
+        r.epoch += 1;
+        r.revision += 1;
+        Ok(r.handle.take().expect("checked above"))
+    }
+
     pub fn adopt(self: &Arc<Self>, id: &str, handle: RuntimeHandle) -> Result<u64> {
         let session = self.session(id)?;
         let mut r = session.lock();
@@ -58,6 +87,7 @@ impl LiveRegistry {
             r.outcome_preserved = false;
         }
         r.epoch += 1;
+        r.trust_answered = false;
         r.outgoing = false;
         r.revision += 1;
         r.admitting = false;
@@ -88,11 +118,28 @@ impl LiveRegistry {
                 RuntimeEvent::Exit(exit) => reg.begin_exit(&s, binding.clone(), exit),
                 RuntimeEvent::Failed(error) => {
                     let listeners = {
-                        let r = s.lock();
+                        let mut r = s.lock();
                         if !binding.owns(&r) {
                             return;
                         }
-                        r.listeners()
+                        let listeners = r.listeners();
+                        if r.handle
+                            .as_ref()
+                            .is_some_and(|h| h.resident_supervisor().is_some() && !h.connected())
+                        {
+                            // Transport failure never authorizes a successor.
+                            reg.effects.resident_link_lost(r.id());
+                            r.cancel_timers();
+                            r.subscription = None;
+                            r.handle = None;
+                            r.outgoing = true;
+                            r.epoch += 1;
+                            r.revision += 1;
+                            r.controller = None;
+                            r.watchers.clear();
+                            r.attachment_state();
+                        }
+                        listeners
                     };
                     for sink in listeners {
                         sink(RuntimeEvent::Failed(error.clone()))

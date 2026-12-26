@@ -95,14 +95,14 @@ const CLAUDE_ROWS: readonly ProviderCapabilityRow[] = [
   {
     provider: "claude",
     capability: "read-only-permission-mapping",
-    evidence: "help-advertised",
-    reason: "read-only maps to --permission-mode plan, which help documents but no live run confirms",
+    evidence: "fixture-proven",
+    reason: "host read-only is refused before spawn. OrbStack workers require an independently verified read-only workspace mount",
   },
   {
     provider: "claude",
     capability: "workspace-write-permission-mapping",
-    evidence: "help-advertised",
-    reason: "workspace-write maps to --permission-mode manual; bypassPermissions and dontAsk are never emitted",
+    evidence: "fixture-proven",
+    reason: "native --permission-mode auto only. Launch and resume require the Auto footer on a ready composer",
   },
   {
     provider: "claude",

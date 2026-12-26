@@ -2,7 +2,7 @@
 // Exact selections only. The broker still validates availability at launch.
 import { readFileSync, realpathSync, lstatSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
-import { pairedKey } from "./pilot-dot.mjs";
+import { launchProtocol, pairedKey } from "./pilot-dot.mjs";
 
 const providers = ["codex","claude","antigravity","cursor","grok"];
 const id = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(value);
@@ -53,9 +53,11 @@ function enabled(p, model) {
   return efforts(p,model).length > 0;
 }
 
-const launchPolicy = (p,orc=false) => ({approvalMode:"prompt",
+const launchPolicy = (p,orc=false) => ({approvalMode:p.provider==="claude"?"auto":"prompt",
   sandbox:["grok","antigravity"].includes(p.provider) || (orc && p.provider==="cursor")?"read-only":"workspace-write"});
-const policies = p => ({...launchPolicy(p),orc:true,orcSandbox:launchPolicy(p,true).sandbox});
+const policies = p => ({...launchPolicy(p),worker:p.provider==="cursor" || p.approvalModes.includes(launchPolicy(p).approvalMode),
+  orc:p.provider==="cursor" || p.approvalModes.includes(launchPolicy(p,true).approvalMode),orcSandbox:launchPolicy(p,true).sandbox,
+  orcApprovalMode:launchPolicy(p,true).approvalMode});
 
 export function selection(settings,cmd) {
   const p = settings.catalog.find(x=>x.provider===cmd.provider);
@@ -65,10 +67,101 @@ export function selection(settings,cmd) {
     (p.provider==="antigravity" && !p.efforts.some(e=>cmd.model.endsWith("-"+e)));
   if (Object.hasOwn(cmd,"effort") ? !allowed.includes(cmd.effort) : !optional) return null;
   // The catalog's Cursor auto setting concerns orchestrator-delegated jobs.
-  // A top-level operator session uses the normal interactive approval mode.
+  // A top-level Cursor session uses the normal interactive approval mode.
   const policy=launchPolicy(p,cmd.action==="start-orc");
   if (p.provider!=="cursor" && !p.approvalModes.includes(policy.approvalMode)) return null;
   return {provider:p.provider,model:cmd.model,effort:cmd.effort,...policy};
+}
+
+// An owner-reviewed export limits authorization. It is not proof that the
+// executable still serves that provider. Never translate a Cursor pin to Grok.
+const dynamic = provider => provider==="cursor" || provider==="grok";
+// Older brokers accept the legacy Claude aliases but omit Claude from
+// orchestrator.capabilities. They cannot create a Haiku peer.
+function haikuPeer(rows) {
+  const found=rows.filter(p=>p?.provider==="claude");
+  return found.length===1 && listOfIds(found[0].models) && found[0].models.includes("haiku")
+    && listOfIds(found[0].approvalModes) && found[0].approvalModes.includes("auto");
+}
+function intersect(pin,rows) {
+  const found=rows.filter(r=>r?.provider===pin.provider);
+  const live=found.length===1 && found[0];
+  if (!live || live.source!=="provider-query" || !listOfIds(live.models) ||
+      !listOfIds(live.efforts) || !listOfIds(live.approvalModes) ||
+      (pin.provider==="grok" && !live.approvalModes.includes("prompt")))
+    return {...pin,models:[],source:"unavailable",observedAt:undefined};
+  const models=pin.models.filter(m=>live.models.includes(m));
+  const modelEfforts=Object.fromEntries(models.map(m=>{
+    const levels=live.modelEfforts?.[m];
+    return [m,efforts(pin,m).filter(e=>listOfIds(levels) && levels.includes(e) && live.efforts.includes(e))];
+  }));
+  return {...pin,models,modelEfforts,source:"provider-query",observedAt:live.observedAt};
+}
+
+export async function selectionProblem(settings,deck,cmd) {
+  if (cmd.action==="start-orc" && cmd.provider==="claude" && cmd.model==="haiku") {
+    try { return haikuPeer(await deck.capabilities(true))?undefined:"ORCHESTRATOR_SELECTION_UNSUPPORTED"; }
+    catch { return "CAPABILITY_QUERY_FAILED"; }
+  }
+  if (!dynamic(cmd.provider)) return;
+  const pin=settings.catalog.find(p=>p.provider===cmd.provider);
+  if (!pin) return "PROVIDER_NOT_REVIEWED";
+  let live;
+  try { live=intersect(pin,await deck.capabilities(cmd.action==="start-orc")); }
+  catch { return "CAPABILITY_QUERY_FAILED"; }
+  if (live.source!=="provider-query") return cmd.provider==="cursor"?"CURSOR_LISTING_UNAVAILABLE":"GROK_LISTING_UNAVAILABLE";
+  if (!live.models.includes(cmd.model)) return "MODEL_NOT_ADVERTISED";
+  if (!selection({catalog:[live]},cmd)) return "EFFORT_NOT_SUPPORTED";
+}
+
+export async function discovery(settings,deck,cmd,batch=new Map()) {
+  if (!settings.catalog.some(p=>(dynamic(p.provider) || p.provider==="claude") && (!cmd.provider || cmd.provider===p.provider)))
+    return describe(settings,cmd);
+  // Model pages in one queue poll can share a snapshot. Selection checks at
+  // review and launch deliberately use the live deck, never this map.
+  const [workers,orcs]=await Promise.all([false,true].map(async orc=>{
+    if (!batch.has(orc)) {
+      try { batch.set(orc,await deck.capabilities(orc)); } catch { batch.set(orc,[]); }
+    }
+    return batch.get(orc);
+  }));
+  const pairs=new Map(settings.catalog.filter(p=>dynamic(p.provider)).map(pin=>
+    [pin.provider,[intersect(pin,workers),intersect(pin,orcs)]]));
+  const catalog=settings.catalog.map(pin=>{
+    const pair=pairs.get(pin.provider);
+    if (!pair) return pin;
+    const [w,o]=pair;
+    const primary=w.models.length?w:o;
+    const models=[...new Set([...w.models,...o.models])];
+    return {...primary,models};
+  });
+  const view=describe({...settings,catalog},cmd);
+  for (const summary of view.providers??[view]) {
+    if (summary.provider==="claude" && !haikuPeer(orcs)) {
+      const local=catalog.find(p=>p.provider==="claude");
+      if (local.models.includes("haiku")) {
+        summary.orcUnavailable=["haiku"];
+        summary.orc=summary.orc && local.models.some(m=>m!=="haiku" && enabled(local,m));
+        if (Array.isArray(summary.models)) for (const item of summary.models) {
+          if (item.model==="haiku") { item.worker=summary.worker; item.orc=false; }
+        }
+      }
+    }
+    const pair=pairs.get(summary.provider);
+    if (!pair) continue;
+    const [w,o]=pair;
+    summary.worker=summary.worker && w.models.some(m=>enabled(w,m));
+    summary.orc=summary.orc && o.models.some(m=>enabled(o,m));
+    if (!summary.worker && !summary.orc) summary.reason="NO_VERIFIED_MODELS";
+    if (Array.isArray(summary.models)) for (const item of summary.models) {
+      item.worker=w.models.includes(item.model);
+      item.orc=o.models.includes(item.model);
+      item.efforts=item.worker?efforts(w,item.model):[];
+      const orcEfforts=item.orc?efforts(o,item.model):[];
+      if (item.efforts.join()!==orcEfforts.join()) item.orcEfforts=orcEfforts;
+    }
+  }
+  return view;
 }
 
 export function describe(settings, cmd) {
@@ -77,7 +170,11 @@ export function describe(settings, cmd) {
     contact:{action:"message",target:"strigoi",intent:{relay:"acknowledge only",prompt:"request work"},
       receipt:"Wait for reply. A queued or forwarded request may still be waiting for the current resident."},
     dispatch:{worker:"start-worker",orc:"start-orc",steer:"message",fields:["target","workspace","provider","model","text"],
-      followUp:"Keep the same target. Use the original request ID as inReplyTo and a fresh id for the new message."},
+      followUp:"Keep the target and handle. Use the original request ID as inReplyTo and a fresh id for each message."},
+    ...(settings.dot?{pairedReview:{protocol:launchProtocol,approval:"paired",conversationId:"originating chat UUID v4",
+      actions:["start-worker","start-orc"],input:["command","approval","quote","channel","conversationId"],
+      channels:["text","voice-transcript"],helper:"pilot-dot.mjs decide",
+      confirmation:"Show this complete plan. Sign only the operator's exact yes/no in the same authenticated chat. A transcript alone cannot identify the operator."}}:{}),
     orcReview:settings.dot ? {
       protocol:"cyberdeck-dot-orc-v1",channel:"paired-dot",
       confirmation:"Show the entire request and approval in the originating chat. Ask the operator for yes or no for this one Orc. Never use a quote from the queue.",

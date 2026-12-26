@@ -143,6 +143,12 @@ impl SessionIo {
         bytes: Bytes,
     ) -> MethodResult {
         let id = text(&params["sessionId"]);
+        if method != "session.detach" && self.core.maintenance.lock().as_deref() == Some(id) {
+            return Err(RpcError::new(
+                "STRIGOI_FROZEN",
+                "Resident transport is detached",
+            ));
+        }
         let registry = self.core.registry();
         let client = peer.id();
         match method {

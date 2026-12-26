@@ -45,7 +45,8 @@ export function startTransition(
       },
     };
   }
-  const sandbox = selected?.sandbox ?? "read-only";
+  // This is a new worker. The highlighted thread can belong to a different provider.
+  const sandbox = profile.provider === "claude" ? "workspace-write" : selected?.sandbox ?? "read-only";
   const policy = state.permissionPolicies[profile.provider] ?? "permissioned";
   const permission = resolveProviderPermission(profile.provider, policy, sandbox);
   if (!permission.ok) {

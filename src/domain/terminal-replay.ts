@@ -2,6 +2,7 @@ import { terminalOutput } from "./terminal-output.js";
 import { antigravityReview } from "./antigravity-review.js";
 import { CURSOR_BUILD_PROMPT, cursorComposerActivity, cursorFooterStart, isCursorWorkingLine } from "./cursor-composer.js";
 import { startupDialogPosition } from "./startup-dialog-activity.js";
+import { folderDialog } from "./folder-dialog.js";
 import type { ProviderId } from "./session.js";
 import { InputScreen, type RenderedTerminalScreen } from "./terminal-screen.js";
 
@@ -172,7 +173,7 @@ function currentComposerPosition(provider: ProviderId, screen: RenderedTerminalS
     }
     if (/^[─━═╭╮╰╯┌┐└┘]+$/u.test(line)) continue;
     if (/^\? for shortcuts\b/iu.test(line)
-        || (provider === "codex" && /^(?:\d+% context left|tab to queue|← for agents|(?:gpt-[\w.-]+|o[134](?:-[\w.-]+)?)\s+(?:minimal|low|medium|high|xhigh|max|ultra|persistent|default)\s+·)/iu.test(line))
+        || (provider === "codex" && /^(?:\d+% context left|tab to queue|← for agents|(?:gpt-[\w.-]+|o[134](?:-[\w.-]+)?)(?:\s+[\w.-]+){0,2}\s+(?:minimal|low|medium|high|xhigh|max|ultra|persistent|default)\s+·)/iu.test(line))
         || (provider === "claude" && /^(?:[⏵⏸]+\s*)?(?:bypass permissions on|accept edits on|plan mode on|auto mode on)\b.*shift\+tab|^tab to queue message$/iu.test(line))) { footer = true; continue; }
     return -1;
   }
@@ -328,6 +329,8 @@ export function lastTerminalTitle(replay: string): string | undefined {
  * printed.
  */
 export function blockedPromptIndexInTail(provider: ProviderId, tail: string): number {
+  const folder = folderDialog(provider, tail);
+  if (folder) return folder.end - 1;
   if (provider === "antigravity") {
     const review = antigravityReview(tail);
     if (review) return review.index;

@@ -126,6 +126,187 @@ fn runtime_launch_checkpoint_and_threshold_bytes() {
     }
 }
 
+fn stopped_history(id: &str, exit_code: i32) -> (Value, Vec<Value>) {
+    let at = "2026-12-16T00:00:02.000Z";
+    let event = |cursor: u64, kind: &str, source: &str, data: Value| {
+        json!({
+            "id":format!("20000000-0000-4000-8000-{cursor:012}"),
+            "sessionId":id, "cursor":cursor, "occurredAt":at, "kind":kind,
+            "source":source, "text":"test", "data":data
+        })
+    };
+    let mut history = vec![
+        event(1, "prompt", "human", json!({"initial":true})),
+        event(
+            2,
+            "lifecycle",
+            "broker",
+            json!({"provider":"claude","executionState":"active"}),
+        ),
+        event(
+            3,
+            "turn",
+            "provider",
+            json!({"turnNumber":1,"transport":"provider-native",
+            "semanticTurnId":"claude:test","semantic":true,"provider":"claude","providerOccurredAt":at}),
+        ),
+    ];
+    if exit_code == 143 {
+        history.push(event(
+            4,
+            "lifecycle",
+            "broker",
+            json!({"provider":"claude","completionTarget":1}),
+        ));
+    }
+    history.push(event(
+        5,
+        "lifecycle",
+        "broker",
+        json!({"phase":"requested"}),
+    ));
+    history.push(event(
+        6,
+        "lifecycle",
+        "broker",
+        json!({"exitCode":exit_code,"signal":0}),
+    ));
+    let ledger = json!({"sessionId":id,"completedTurns":1,"canonicalTurns":1,"turns":[history[2]],
+        "instructionTargets":[],"lastNativeTurn":history[2],"providerOccurredThrough":at});
+    (ledger, history)
+}
+
+#[test]
+fn stopped_worker_recovery_rejects_lost_or_ambiguous_evidence() {
+    let row = json!({"id":"22222222-2222-4222-8222-222222222222","provider":"claude","exitCode":0});
+    let (ledger, events) = stopped_history(text(&row["id"]), 0);
+    let accepts = |l: &Value, e: &[Value]| recovery::retained_first_reply(&row, l, e);
+    assert!(accepts(&ledger, &events));
+    for path in [
+        "/turns/0/id",
+        "/turns/0/sessionId",
+        "/turns/0/data/turnNumber",
+        "/completedTurns",
+        "/canonicalTurns",
+        "/instructionTargets",
+    ] {
+        let mut bad = ledger.clone();
+        *bad.pointer_mut(path).unwrap() = Value::Null;
+        assert!(!accepts(&bad, &events), "{path}");
+    }
+    let mut follow_up = ledger.clone();
+    follow_up["instructionTargets"] = json!([{"expectedTurn":2}]);
+    assert!(!accepts(&follow_up, &events));
+    for index in 0..events.len() {
+        let mut truncated = events.clone();
+        truncated.remove(index);
+        assert!(!accepts(&ledger, &truncated), "missing record {index}");
+    }
+    let mut cancelled = ledger.clone();
+    let mut turns = events.clone();
+    cancelled["turns"][0]["data"]["outcome"] = "cancelled".into();
+    turns[2]["data"]["outcome"] = "cancelled".into();
+    assert!(!accepts(&cancelled, &turns));
+    for (index, field, value) in [
+        (2, "text", json!("  ")),
+        (2, "source", json!("terminal")),
+        (3, "data", json!({"phase":"unknown"})),
+        (4, "data", json!({"exitCode":1})),
+    ] {
+        let mut changed = events.clone();
+        changed[index][field] = value;
+        assert!(!accepts(&ledger, &changed), "{field}");
+    }
+    let mut later = events.clone();
+    later.push(events[0].clone());
+    assert!(!accepts(&ledger, &later));
+}
+
+#[test]
+fn stopped_worker_recovery_requires_exact_retained_completion() {
+    for attention in ["done", "stopped"] {
+        for exit_code in [0, 143] {
+            assert_stopped_worker_recovery(exit_code, attention);
+        }
+    }
+}
+
+fn assert_stopped_worker_recovery(exit_code: i32, attention: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let clock = Arc::new(Clock::default());
+    let mut service = Service::startup(root.path());
+    service.hooks = Box::new(clock.clone());
+    let f = jsjson::parse(FIXTURE).unwrap();
+    let mut r = f["record"].clone();
+    let mut b = f["binding"].clone();
+    b["kind"] = "resident".into();
+    let id = text(&r["id"]).to_owned();
+    r["generation"] = 1.into();
+    r["role"] = "worker".into();
+    launch_with(&service, &r, &b, None).unwrap();
+    let prior = service
+        .run(vec![], |cx| Ok(cx.subject(&id).unwrap()))
+        .unwrap();
+    service.local.lock().credentials.clear();
+    clock.seconds.store(31, Ordering::Relaxed);
+    r["executionState"] = "cancelled".into();
+    r["attentionState"] = attention.into();
+    let journal = root
+        .path()
+        .join("orchestration/worker-coordination-v1.jsonl");
+    let recover = |row: &Value, snapshot: &Value| {
+        service
+            .run(vec![Arc::new(row.clone())], |cx| {
+                cx.recover_member(&b, snapshot, &|| Ok(()))
+            })
+            .unwrap()
+    };
+    let before = fs::read(&journal).unwrap();
+    let (ledger, history) = stopped_history(&id, exit_code);
+    let dir = root.path().join("threads/turn-ledgers");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{id}.json")),
+        jsjson::stringify(&ledger).unwrap(),
+    )
+    .unwrap();
+    let events = history
+        .iter()
+        .map(|e| jsjson::stringify(e).unwrap() + "\n")
+        .collect::<String>();
+    fs::write(
+        root.path().join("threads/semantic-transcript.jsonl"),
+        events,
+    )
+    .unwrap();
+    r["exitCode"] = exit_code.into();
+    let stopped = recover(&r, &prior);
+    assert!(stopped.is_null(), "expected no unfinished work: {stopped}");
+    assert!(recover(&r, &prior).is_null());
+    for (field, value) in [
+        ("executionState", json!("exited")),
+        ("attentionState", json!("interrupted")),
+        ("attentionState", json!("stopping")),
+        ("attentionState", json!("needs-input")),
+        ("generation", json!(2)),
+        ("exitCode", json!(-1)),
+        ("exitCode", json!(null)),
+    ] {
+        let mut uncertain = r.clone();
+        uncertain[field] = value;
+        assert_eq!(
+            recover(&uncertain, &prior)["code"],
+            "worker-interrupted",
+            "{field}"
+        );
+    }
+    let mut newer = prior.clone();
+    newer["lease"]["version"] = 999.into();
+    assert_eq!(recover(&r, &newer)["code"], "worker-ownership-changed");
+    assert_eq!(fs::read(journal).unwrap(), before);
+    assert!(service.local.lock().credentials.is_empty());
+}
+
 #[test]
 fn sealed_recovery_fences_stale_effects_and_keeps_tokens_ephemeral() {
     let root = tempfile::tempdir().unwrap();

@@ -14,6 +14,7 @@ mod observation;
 mod plan;
 mod preview;
 mod readiness;
+mod resident;
 mod scout;
 mod stream;
 #[cfg(test)]
@@ -102,6 +103,8 @@ pub struct SessionCore {
     admission: Mutex<launch::Admission>,
     operations: RwLock<()>,
     closing: AtomicBool,
+    pub(crate) resident_socket: PathBuf,
+    pub(crate) maintenance: Mutex<Option<String>>,
     nvim: OnceLock<Arc<nvim::NvimBindingService>>,
     observer: Mutex<Option<Subscription>>,
     idle: tokio::sync::Notify,
@@ -165,6 +168,7 @@ impl SessionCore {
         sessions: Arc<Sessions>,
         writers: Arc<Writers>,
         ceiling: Option<u64>,
+        resident_socket: PathBuf,
     ) -> Result<Arc<Self>> {
         let config = sessions.shared.config().map_err(store_err)?;
         let home = std::env::var_os("HOME")
@@ -193,6 +197,8 @@ impl SessionCore {
                 admission: Default::default(),
                 operations: Default::default(),
                 closing: AtomicBool::new(false),
+                resident_socket,
+                maintenance: Default::default(),
                 nvim: OnceLock::new(),
                 observer: Default::default(),
                 idle: Default::default(),
@@ -266,6 +272,7 @@ pub(crate) fn register(
     catalog: SessionStore,
     records: Vec<Value>,
     ceiling: Option<u64>,
+    resident_socket: PathBuf,
 ) -> std::result::Result<(), BrokerError> {
     let bridge = Arc::new(bridge::LiveFeed::default());
     let feed = crate::methods::agents::register_runtime(
@@ -275,9 +282,14 @@ pub(crate) fn register(
     );
     registry.feed = Some(feed.clone());
     let writers = Arc::new(Writers::new(catalog, Some(feed)));
-    let core = SessionCore::new(sessions.clone(), writers.clone(), ceiling)
+    let core = SessionCore::new(sessions.clone(), writers.clone(), ceiling, resident_socket)
         .map_err(std::io::Error::other)?;
-    complete(core.assembly.recover(records)).map_err(std::io::Error::other)?;
+    let resident = core.recover_resident();
+    complete(
+        core.assembly
+            .recover_preserving(records, resident.as_deref()),
+    )
+    .map_err(std::io::Error::other)?;
     let _ = bridge.owner.set(Arc::downgrade(&core));
     core.observe();
     core.nvim();

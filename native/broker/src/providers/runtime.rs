@@ -102,6 +102,34 @@ macro_rules! native_plans {
 }
 impl ProviderSessionAdapter for ClaudeProviderAdapter {
     native_plans!("claude");
+    fn validate_sandbox(&self, record: &Value) -> Result<()> {
+        super::permissions::claude_mode(record["sandbox"].as_str().unwrap_or("read-only"), false)
+            .map(|_| ())
+            .map_err(|e| RegistryError::new(e.code(), e.to_string()))
+    }
+    fn verify_launch<'a>(&'a self, terminal: &'a dyn ProviderSessionTerminal) -> Task<'a> {
+        Box::pin(super::claude::verify_auto::verify(terminal))
+    }
+    fn defer_initial_prompt(&self, _: &Value) -> bool {
+        true
+    }
+    fn submit_input_to_terminal<'a>(
+        &'a self,
+        message: &'a str,
+        record: &'a Value,
+        terminal: &'a dyn ProviderSessionTerminal,
+    ) -> Task<'a> {
+        Box::pin(async move {
+            if message.contains('\x1b') {
+                return Err(RegistryError::new(
+                    "INVALID_REQUEST",
+                    "Claude initial prompt contains terminal escapes",
+                ));
+            }
+            self.verify_launch(terminal).await?;
+            terminal.write(self.submit_input(&format!("\x1b[200~{message}\x1b[201~"), record)?)
+        })
+    }
     fn cleanup_launch<'a>(&'a self, record: &'a Value) -> Task<'a> {
         let files = super::SessionLaunchFiles(self.launch_files.0.clone());
         let id = record["id"].as_str().unwrap_or_default().to_owned();
@@ -280,6 +308,115 @@ fn distribution() -> PathBuf {
     }
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist")
 }
+/// The writers call this inside their serialized read/modify/write, only
+/// when an exact entry would actually change. A request is not a receipt.
+fn host_trust(
+    state: &Path,
+    provider: &str,
+    cwd: &str,
+    settings: &Path,
+    allows: &dyn Fn(&str) -> bool,
+    write: impl FnOnce(&mut dyn FnMut(&Path) -> super::Result<bool>) -> super::Result<()>,
+) -> super::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let safe_file = || match settings.symlink_metadata() {
+        Ok(meta) => {
+            meta.is_file() && meta.nlink() == 1 && meta.uid() == nix::unistd::getuid().as_raw()
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !allows(cwd) || !safe_file() {
+        return Ok(());
+    }
+    let request = uuid::Uuid::new_v4().to_string();
+    let journal = crate::store::Journal::new(state);
+    let event = |kind: &str, status: &str| {
+        journal.append(&serde_json::json!({
+        "id": uuid::Uuid::new_v4(), "type":kind, "occurredAt":crate::runtime::timestamp(),
+        "data":{"requestId":request,"cwd":cwd,"provider":provider,"method":"provision","status":status}
+    }))
+    };
+    let mut requested = false;
+    let mut approved = false;
+    let result = write(&mut |path| {
+        if path.to_str() != Some(cwd) || requested {
+            return Ok(false);
+        }
+        event("workspace.trust.requested", "requested")?;
+        requested = true;
+        approved = allows(cwd) && safe_file();
+        Ok(approved)
+    });
+    if requested {
+        event(
+            "workspace.trust.result",
+            if result.is_err() {
+                "uncertain"
+            } else if approved {
+                "written"
+            } else {
+                "refused"
+            },
+        )?;
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn compact_trust_provision_is_checked_and_journaled_once() {
+    use std::{cell::Cell, fs};
+    for provider in ["claude", "codex"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let path = state.join("settings.fixture");
+        let repo = fs::canonicalize(state).unwrap().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let cwd = repo.to_str().unwrap();
+        let claude = ClaudeWorkspaceTrust::new(path.clone());
+        let codex = CodexWorkspaceTrust::new(path.clone());
+        let run = |allows: &dyn Fn(&str) -> bool| {
+            host_trust(state, provider, cwd, &path, allows, |guard| {
+                if provider == "claude" {
+                    claude
+                        .trust_guarded(cwd, |p| Ok(p.into()), |p| guard(Path::new(p)))
+                        .map(drop)
+                } else {
+                    codex
+                        .trust_guarded(&repo, Path::canonicalize, |p| Ok(guard(p)?))
+                        .map(drop)
+                        .map_err(store_error)
+                }
+            })
+        };
+        run(&|_| false).unwrap();
+        assert!(!path.exists());
+        let events = state.join("events.jsonl");
+        assert!(!events.exists());
+        fs::create_dir(&events).unwrap();
+        assert!(run(&|_| true).is_err());
+        fs::remove_dir(&events).unwrap();
+        assert!(!path.exists());
+        let revoked = Cell::new(false);
+        run(&|_| !revoked.replace(true)).unwrap();
+        assert!(!path.exists());
+        for _ in 0..2 {
+            run(&|dir| dir == cwd).unwrap();
+        }
+        let body = fs::read_to_string(path).unwrap();
+        assert_eq!(body.matches(cwd).count(), 1);
+        assert!(body.contains(if provider == "claude" {
+            "\"hasTrustDialogAccepted\": true"
+        } else {
+            "trust_level = \"trusted\""
+        }));
+        let journal = fs::read_to_string(events).unwrap();
+        assert_eq!(journal.matches("workspace.trust.requested").count(), 2);
+        assert_eq!(journal.matches("\"status\":\"refused\"").count(), 1);
+        assert_eq!(journal.matches("\"status\":\"written\"").count(), 1);
+    }
+}
+
 pub fn register_providers(
     registry: &RegistryHandle,
     root: &Path,
@@ -314,13 +451,27 @@ pub fn register_providers(
     claude.mcp = Some(mcp.clone());
     claude.state_directory = state_directory.clone();
     let grant = allows.clone();
+    let state = root.to_owned();
     claude.workspace_trust = Some(Arc::new(move |cwd| {
-        if grant(cwd) {
-            claude_trust.trust(cwd)?;
-        }
-        Ok(())
+        host_trust(
+            &state,
+            "claude",
+            cwd,
+            &claude_trust.settings_path,
+            &*grant,
+            |authorize| {
+                claude_trust
+                    .trust_guarded(
+                        cwd,
+                        |p| Ok(Path::new(p).canonicalize()?.to_string_lossy().into_owned()),
+                        |p| authorize(Path::new(p)),
+                    )
+                    .map(drop)
+            },
+        )
     }));
     registry.register_adapter(Arc::new(claude));
+    let state = root.to_owned();
     registry.register_adapter(Arc::new(CodexProviderAdapter {
         source: source.clone(),
         home: home.into(),
@@ -339,10 +490,19 @@ pub fn register_providers(
         },
         orchestrator_home: Some(isolated),
         workspace_trust: Some(Arc::new(move |cwd| {
-            if allows(cwd) {
-                codex_trust.trust(Path::new(cwd)).map_err(store_error)?;
-            }
-            Ok(())
+            host_trust(
+                &state,
+                "codex",
+                cwd,
+                &codex_trust.config_path,
+                &*allows,
+                |authorize| {
+                    codex_trust
+                        .trust_guarded(Path::new(cwd), Path::canonicalize, |p| Ok(authorize(p)?))
+                        .map(drop)
+                        .map_err(store_error)
+                },
+            )
         })),
         read_instructions: Arc::new(|cwd, env| {
             tokio::runtime::Handle::current()

@@ -56,20 +56,35 @@ pub(super) fn native_activity(
             && when <= at(&a["occurredAt"])
             && (latest != target || when == at(&a["occurredAt"]))
     };
-    let time = if let Some(t) = obs.turns.iter().find(|t| t.provider_turn_id == target) {
+    let mut matching = obs.turns.iter().filter(|t| t.provider_turn_id == target);
+    let time = if let Some(t) = matching.next() {
         let timestamp = json!(t.provider_occurred_at);
-        if t.transport != "provider-native" || !exact(t.data.as_ref()?, &timestamp) {
+        if matching.next().is_some()
+            || t.transport != "provider-native"
+            || !exact(t.data.as_ref()?, &timestamp)
+        {
             return None;
         }
         timestamp
     } else {
         let stored = ledger()?;
         let key = format!("codex:{target}");
-        let d = &array(&stored["turns"])
+        let mut matches = array(&stored["turns"])
             .iter()
             .chain(stored.get("lastNativeTurn"))
-            .find(|e| e["data"]["semanticTurnId"] == key)?["data"];
-        if d["transport"] != "provider-native" || !exact(d, &d["providerOccurredAt"]) {
+            .filter(|e| e["data"]["semanticTurnId"] == key)
+            .map(|e| &e["data"]);
+        let d = matches.next()?;
+        // lastNativeTurn may repeat the canonical row. Conflicting evidence
+        // for the same semantic turn never authorizes a follow-up.
+        if d["transport"] != "provider-native"
+            || !exact(d, &d["providerOccurredAt"])
+            || matches.any(|other| {
+                other["providerOccurredAt"] != d["providerOccurredAt"]
+                    || other["transport"] != "provider-native"
+                    || !exact(other, &other["providerOccurredAt"])
+            })
+        {
             return None;
         }
         d["providerOccurredAt"].clone()
@@ -80,7 +95,7 @@ pub(super) fn native_activity(
         "task_complete"
     };
     Some(json!({"kind":kind,"nativeSessionId":native,
-        "providerTurnId":target,"occurredAt":time}))
+        "providerTurnId":target,"occurredAt":time,"latest":latest == target}))
 }
 
 impl Control {
@@ -113,7 +128,7 @@ impl Control {
         )
     }
 
-    fn foreground_receipt(&self, s: &Value) -> Result<bool> {
+    pub(super) fn foreground_receipt(&self, s: &Value) -> Result<bool> {
         let t = &s["transition"];
         let proof = &t["foregroundAdoption"];
         let id = text(&proof["receiptId"]);
@@ -218,6 +233,11 @@ mod tests {
             "two"
         );
         assert_eq!(resolve(&obs).unwrap()["providerTurnId"], "one");
+        assert_eq!(resolve(&obs).unwrap()["latest"], false);
+        let mut duplicated = obs.clone();
+        duplicated.turns.push(obs.turns[0].clone());
+        duplicated.turns[1].data.as_mut().unwrap()["outcome"] = "cancelled".into();
+        assert!(resolve(&duplicated).is_none());
         // A contradictory native record is definitive, even with a positive ledger.
         for (field, value) in [
             ("nativeTimestampKnown", json!(false)),
@@ -230,8 +250,18 @@ mod tests {
         }
         obs.turns.clear();
         assert_eq!(resolve(&obs).unwrap()["occurredAt"], stamp);
+        let mut conflicting = stored().unwrap();
+        conflicting["lastNativeTurn"] = conflicting["turns"][0].clone();
+        assert!(
+            native_activity(&obs, &created, Some(&proof), || Some(conflicting.clone())).is_some()
+        );
+        conflicting["lastNativeTurn"]["data"]["outcome"] = "cancelled".into();
+        assert!(native_activity(&obs, &created, Some(&proof), || Some(conflicting)).is_none());
         assert!(native_activity(&obs, &created, Some(&proof), || None).is_none());
         obs.native_activity = Some("idle".into());
+        obs.native_activity_evidence = Some(json!({"kind":"task_complete","nativeSessionId":"n",
+            "providerTurnId":"one","occurredAt":stamp}));
+        assert_eq!(resolve(&obs).unwrap()["latest"], true);
         obs.native_activity_evidence = Some(json!({"kind":"turn_aborted","nativeSessionId":"n",
             "providerTurnId":"one","occurredAt":stamp}));
         assert!(resolve(&obs).is_none());

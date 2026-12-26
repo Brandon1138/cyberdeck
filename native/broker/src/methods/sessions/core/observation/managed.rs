@@ -1,4 +1,5 @@
 use super::{CaptureWorkerTurns, Path, Value, json};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -58,40 +59,96 @@ pub(super) fn completion(
     }))
 }
 
+pub(super) struct Peer {
+    pub generation: u64,
+    pub brief: Option<String>,
+}
+
+pub(super) fn pending(input: &CaptureWorkerTurns) -> Value {
+    json!({"sessionId":input.session_id,"provider":input.provider,"turnNumber":input.turn_number,
+        "turns":[], "nativeActivity":"unknown","nativeFallbackAllowed":false})
+}
+
+pub(super) fn trim_request(s: &str) -> &str {
+    s.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}')
+}
+
+fn verified(
+    root: &Path,
+    input: &CaptureWorkerTurns,
+    path: &Path,
+    peer: Option<&Peer>,
+) -> Option<Value> {
+    let p: Value = match input.provider.as_str() {
+        "antigravity" => read_json(path)?,
+        "grok" => serde_json::from_slice(&prefix(path, None, 2 * 1024 * 1024)?).ok()?,
+        _ => return None,
+    };
+    let brief = peer.and_then(|peer| peer.brief.as_deref());
+    if let Some(peer) = peer {
+        if p["provider"] != input.provider || p["generation"] != peer.generation {
+            return None;
+        }
+        if let Some(message) = brief {
+            let request = if input.provider == "antigravity" {
+                trim_request(message)
+            } else {
+                message
+            };
+            if p["instructionId"] != *input.initial_instruction_id.as_ref()?
+                || p["requestSha256"] != hex::encode(Sha256::digest(request.as_bytes()))
+            {
+                return None;
+            }
+        } else if p.get("instructionId").is_some() || p.get("requestSha256").is_some() {
+            return None;
+        }
+    } else if p.get("generation").is_some() || p.get("provider").is_some() {
+        return None;
+    }
+    let mut observation = match input.provider.as_str() {
+        "antigravity" => super::antigravity::verified(root, input, &p, brief)?,
+        "grok" => super::grok::verified(root, input, &p, peer.is_some())?,
+        _ => return None,
+    };
+    if let Some(peer) = peer {
+        let data = &mut observation["turns"][0]["data"];
+        data["generation"] = peer.generation.into();
+        if brief.is_some() {
+            data["instructionId"] = p["instructionId"].clone();
+        }
+    }
+    Some(observation)
+}
+
 pub(super) fn observe(
     root: &Path,
     input: &CaptureWorkerTurns,
     completed: u64,
     claimed: bool,
+    peer: Option<&Peer>,
 ) -> Option<Value> {
     let id = &input.session_id;
     if !uuid(id) {
-        return None;
+        return peer.map(|_| pending(input));
     }
     let dir = match input.provider.as_str() {
         "antigravity" => root.join("threads/antigravity-results").join(id),
         "grok" => root.join("grok/bindings").join(format!("{id}.json.turns")),
         _ => return None,
     };
-    if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+    if peer.is_none()
+        && fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
         return None;
     }
     let n = input.turn_number;
     if !claimed && completed.checked_add(1) == Some(n) {
         let path = dir.join(format!("{n}.json"));
-        let answer = match input.provider.as_str() {
-            "antigravity" => {
-                read_json(&path).and_then(|p| super::antigravity::verified(root, input, &p))
-            }
-            "grok" => super::grok::verified(root, input, &path),
-            _ => None,
-        };
+        let answer = verified(root, input, &path, peer);
         if answer.is_some() {
             return answer;
         }
     }
-    Some(
-        json!({"sessionId":id,"provider":input.provider,"turnNumber":n,"turns":[],
-        "nativeActivity":"unknown","nativeFallbackAllowed":false}),
-    )
+    Some(pending(input))
 }

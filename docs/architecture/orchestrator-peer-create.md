@@ -94,8 +94,11 @@ Result:
 
 `brief.delivery` reports the instruction receipt's current state: `queued`, `rendered`,
 `submitted`, `acknowledged`, or `completed`, with `instructionId` and `expectedTurn: 1`.
-For Claude and Codex, the initial prompt is persisted during activation before spawn and is never
-retyped by recovery. Early messages remain behind that receipt until the native first turn completes.
+The launch receipt is persisted before spawn. Claude holds the first brief until a fresh
+Auto composer is verified. Recovery never retypes the brief. Antigravity and Grok require
+the matching native session, generation, instruction and first turn for completion. Terminal
+text and spinner redraws cannot supply that evidence. Early follow-ups stay behind the receipt
+until the native first turn completes.
 Cursor retains verified queue delivery and its explicitly attributed terminal fallback. Mutation retries
 read the same receipt, including after restart. Recovery checks native first-turn evidence before
 classifying an unresolved launch receipt and never regresses completed receipts. If a provider log
@@ -107,17 +110,20 @@ receipt, whose delivery is unknown. No brief means `not-requested`. `remoteContr
 Control, Codex peers their remote app-server, and Cursor peers have no phone surface at all.
 
 Claude orchestrators default to `workspace-write` with native `--permission-mode auto`.
-Explicit operator permission preferences remain authoritative. A clean provider exit before the
-initial native turn records `startup-exit`, including the exit evidence, instead of implying task
-completion. An unrecognized input surface beyond `workerStallSeconds` surfaces startup attention
-with bounded screen evidence while instructions remain held.
+The [Auto-only requirement](claude-adapter.md#auto-only-operation) also covers resume and workers.
+A clean provider exit before the initial native turn records `startup-exit`, including the exit
+evidence, instead of implying task completion. An unrecognized input surface beyond
+`workerStallSeconds` surfaces startup attention with bounded screen evidence while instructions
+remain held.
 
 `cyberdeck_orchestrator_inspect` includes `target.truth.modal`, exit code, and termination details.
 `cyberdeck_orchestrator_answer_modal` accepts that exact fingerprint and one enumerated answer id,
 using the existing `thread.enqueue` scope and the common repository modal policy. The broker
 rechecks the prompt at press time and audits the actor and choice; no worker lease is invented for
-a peer. Current Claude and Codex folder dialogs enumerate only source-verified answers. Codex hook
-review offers only `continue-without-hooks`: the repository grant never trusts new or changed hooks.
+a peer. Recognized Claude and Codex folder dialogs enumerate only source-verified answers.
+See [unattended startup](provider-interactive-prompts.md#unattended-startup) for missed prompts
+and the acceptance test with no local client. Codex hook review offers only
+`continue-without-hooks`. The repository grant never trusts new or changed hooks.
 The operator can inspect and grant one repository with `cyberdeck modal-answers status --root <repo>`
 and `cyberdeck modal-answers on --root <repo>`; linked worktrees share their primary repository grant.
 Fingerprints cover the rendered dialog. The descriptor API also supports native hook identities,
