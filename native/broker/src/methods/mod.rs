@@ -6,6 +6,7 @@ pub mod control;
 pub mod fleet_projects;
 pub(crate) mod health;
 pub mod leases;
+pub(crate) mod matters;
 pub mod notify;
 pub mod orchestrators;
 pub mod session_io;

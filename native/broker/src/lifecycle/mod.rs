@@ -128,6 +128,11 @@ impl Startup {
                 watch::start(recovered, core, &feed).map_err(rpc)?;
             }
             feed.recover_pending_instructions().map_err(rpc)?;
+            if let Some(matters) = &methods.matters
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                crate::methods::matters::start(matters, &handle);
+            }
         }
         runtime(RuntimeStep::AttachBindings);
         if let Some(feed) = &methods.feed {
@@ -158,6 +163,10 @@ impl Startup {
         )
     }
     pub fn shutdown(&self, reason: ShutdownReason) -> Result<(), BrokerError> {
+        // Nothing may queue a message once the feed starts stopping.
+        if let Some(matters) = &self.methods.matters {
+            matters.stop();
+        }
         // Budget watcher closes before the feed stops (rt-agents ordering).
         let feed = self.methods.feed.as_ref().map(|feed| {
             watch::close(feed);
@@ -190,10 +199,14 @@ impl Startup {
             lock,
         } = self;
         let feed = methods.feed.clone();
+        let matters = methods.matters.clone();
         let sessions = methods.sessions();
         let execution = methods.execution();
         let drain = async |reason: &'static str| -> Result<(), BrokerError> {
             // Complete every cleanup step even if a prior journal operation fails.
+            if let Some(matters) = matters.clone() {
+                let _ = crate::server::writers::spawn(move || matters.stop()).await;
+            }
             let stopped = if let Some(feed) = feed.clone() {
                 crate::server::writers::spawn(move || {
                     watch::close(&feed);

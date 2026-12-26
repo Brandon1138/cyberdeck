@@ -11,6 +11,7 @@ name = "cyberdeck-broker"
 path = "src/main.rs"
 
 [dependencies]
+cyberdeck-matter = { path = "../matter" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

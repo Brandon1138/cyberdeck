@@ -368,6 +368,7 @@ dependencies = [
  "bytes",
  "clap",
  "criterion",
+ "cyberdeck-matter",
  "futures",
  "hex",
  "icu_collator",
@@ -409,6 +410,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "cyberdeck-matter"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
