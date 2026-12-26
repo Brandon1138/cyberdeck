@@ -23,6 +23,16 @@ and persisted schemas remain under active alpha development.
 
 ### Fixed
 
+- A new Codex Strigoi or Orc no longer waits for someone to type before it accepts automated
+  instructions. Codex spins its title while it loads tools, and the broker held a turn open for
+  that. It now releases the turn once Codex confirms that the conversation is unused.
+
+- The broker recognises an idle Codex prompt when the footer shows a display name such as
+  `GPT-6.3 Astra` in place of the model ID.
+
+- Strigoi recovery also recognises a worker that was stopped directly after its only reply
+  completed, not just one that ended with the broker.
+
 - `Ctrl+X` in Fleet's session tree keeps the stopped row selected in place until you move away.
   Deleting it moves focus to a neighbouring row that was already visible.
 
