@@ -1,7 +1,21 @@
 import type { FleetProjectionReply } from "../../domain/fleet-projection.js";
-import type { FleetSnapshot, InteractiveFleetTransport } from "./state.js";
+import type { FleetSnapshot, FleetTransport, InteractiveFleetTransport } from "./state.js";
 import { collectFleetSnapshot } from "./transport.js";
 import { callerDeadline } from "../../orchestration/caller-deadline.js";
+
+function requestProjection(client: FleetTransport, version?: string) {
+  return client.requestWithDeadline === undefined
+    ? client.request<FleetProjectionReply>("fleet.snapshot", { version })
+    : client.requestWithDeadline<FleetProjectionReply>("fleet.snapshot", { version }, 5_000);
+}
+
+/** A flat session.list would drop the tree between the action and the next feed update. */
+export async function collectAfterSessionChange(client: FleetTransport, current: FleetSnapshot): Promise<FleetSnapshot> {
+  if (current.currentLayout !== "sessions") return collectFleetSnapshot(client);
+  const reply = await callerDeadline(requestProjection(client), 5_000, "Fleet refresh");
+  if (reply?.kind !== "full") throw new Error("Expected a full Fleet snapshot after the session change");
+  return reply.snapshot;
+}
 
 /** One outstanding refresh and one pending invalidation, independently of visual frame wakeups. */
 export class FleetSnapshotFeed {
@@ -126,9 +140,7 @@ export class FleetSnapshotFeed {
     const pendingCheck = this.version !== undefined && this.validateAt !== undefined && performance.now() < this.validateAt
       ? this.validateAt : Infinity;
     let reply: FleetProjectionReply;
-    try { reply = await (this.client.requestWithDeadline === undefined
-      ? this.client.request<FleetProjectionReply>("fleet.snapshot", { version: this.version })
-      : this.client.requestWithDeadline<FleetProjectionReply>("fleet.snapshot", { version: this.version }, 5_000)); }
+    try { reply = await requestProjection(this.client, this.version); }
     catch (error) {
       if (this.disposed || generation !== this.generation) return;
       if (!(typeof error === "object" && error !== null && "code" in error && error.code === "METHOD_NOT_FOUND")) throw error;

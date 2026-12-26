@@ -8,7 +8,8 @@ import type { WorkerHandoffResult } from "../../orchestration/worker-handoff-ser
 import { draftWithImageReference } from "../clipboard-image.js";
 import { completeDirectoryPath } from "../path-completion.js";
 import { RpcError } from "../rpc-client.js";
-import { orderedThreads } from "./list-rows.js";
+import { orderedThreads, visibleNeighborAfterDelete } from "./list-rows.js";
+import { collectAfterSessionChange } from "./snapshot-feed.js";
 import { composerCwd } from "./model-labels.js";
 import { handoffNotice } from "./picker-handoff.js";
 import { existingOrchestrators, orchestratorFocusAt } from "./orchestrator-targets.js";
@@ -71,16 +72,9 @@ export async function executeFleetAction(
       return { ...await executeStrigoiAction(context), nvimLayoutHookInstalled };
     } else if (action?.type === "stop") {
       await client.request("session.stopOne", { sessionId: action.sessionId });
-      state = {
-        ...state,
-        notice: "Stopping thread",
-        noticeTone: "warning",
-      };
+      snapshot = await collectAfterSessionChange(client, snapshot);
     } else if (action?.type === "delete") {
-      const selectedIndex = Math.max(
-        0,
-        orderedThreads(snapshot).findIndex(({ record }) => record.id === action.sessionId),
-      );
+      const before = snapshot;
       // Deleting the focused row is the one moment the picker's focus cannot survive as an id.
       // Its position in the pre-delete list is read here so focus can land on the neighbour the
       // row leaves behind, and is turned straight back into an id below.
@@ -91,12 +85,22 @@ export async function executeFleetAction(
         ? existingOrchestrators(snapshot).findIndex((record) => record.id === action.sessionId)
         : -1;
       await client.request("session.delete", { sessionId: action.sessionId });
-      snapshot = await collectFleetSnapshot(client);
-      const remaining = orderedThreads(snapshot);
+      snapshot = await collectAfterSessionChange(client, before);
+      const inTree = before.currentLayout === "sessions" && picker === undefined;
+      let selectedSessionId: string | undefined;
+      if (inTree) {
+        selectedSessionId = visibleNeighborAfterDelete(before, snapshot, state, action.sessionId);
+      } else {
+        const index = Math.max(0, orderedThreads(before).findIndex(t => t.record.id === action.sessionId));
+        const remaining = orderedThreads(snapshot);
+        selectedSessionId = remaining[index]?.record.id ?? remaining[index - 1]?.record.id;
+      }
       const remainingExisting = existingOrchestrators(snapshot);
       state = {
         ...state,
-        selectedSessionId: remaining[selectedIndex]?.record.id ?? remaining[selectedIndex - 1]?.record.id,
+        selectedSessionId,
+        ...(inTree ? { stopAcknowledgement: undefined, deleteConfirmation: undefined,
+          focusedViewControl: selectedSessionId === undefined ? state.listView ?? "live" : undefined } : {}),
         notice: "Deleted thread",
         noticeTone: "neutral",
         ...(picker?.step === "target" && pickerIndex >= 0
@@ -418,6 +422,7 @@ export async function executeFleetAction(
       && action.type !== "permission-policy"
       && action.type !== "folder-disposition"
       && action.type !== "nvim-layout"
+      && action.type !== "stop"
       && action.type !== "delete"
       && action.type !== "open-worktree"
       && action.type !== "open-checkout"
