@@ -156,8 +156,48 @@ impl History {
         self.cursor.seal(snapshot, digest);
     }
 
-    fn fold(&mut self, row: &Value) -> Result<()> {
-        for mut s in super::rows(&row["subjects"]).iter().cloned() {
+    // SQLite validates transaction IDs before delivering each row. During
+    // writer startup its decision state already folds every custody revision.
+    // Keep all order-sensitive history here, then copy custody only once.
+    pub(crate) fn sql_startup_row(&mut self, row: &Value) -> Result<()> {
+        self.history_row(row)
+    }
+
+    pub(crate) fn sql_finish(
+        &mut self,
+        state: &crate::store::coordination_write::State,
+    ) -> Result<()> {
+        if !self.subjects.is_empty() || !self.live.is_empty() || !self.handoffs.is_empty() {
+            return Err(StoreError::Invalid("Expected an empty custody projection"));
+        }
+        // State uses IndexMap::insert. Revisions keep the first insertion
+        // position, including multiple assignments in one transaction.
+        self.latest(
+            state.subjects.values(),
+            state.liveness.values(),
+            state.handoffs.values(),
+        );
+        Ok(())
+    }
+
+    // Standalone replays and post-commit updates do not have the writer's
+    // final state. Always fold the complete transaction for those readers.
+    pub(in crate::projection) fn fold(&mut self, row: &Value) -> Result<()> {
+        self.latest(
+            super::rows(&row["subjects"]).iter(),
+            super::rows(&row["liveness"]).iter(),
+            super::rows(&row["handoffs"]).iter(),
+        );
+        self.history_row(row)
+    }
+
+    fn latest<'a>(
+        &mut self,
+        subjects: impl Iterator<Item = &'a Value>,
+        liveness: impl Iterator<Item = &'a Value>,
+        handoffs: impl Iterator<Item = &'a Value>,
+    ) {
+        for mut s in subjects.cloned() {
             retain(
                 &mut s,
                 &[
@@ -183,7 +223,7 @@ impl History {
                 s,
             );
         }
-        for item in super::rows(&row["liveness"]).iter().cloned() {
+        for item in liveness.cloned() {
             upsert(
                 &mut self.live,
                 &mut self.state.liveness,
@@ -191,7 +231,7 @@ impl History {
                 item,
             );
         }
-        for mut item in super::rows(&row["handoffs"]).iter().cloned() {
+        for mut item in handoffs.cloned() {
             if item["state"] != "pending" {
                 retain(
                     &mut item,
@@ -219,6 +259,9 @@ impl History {
                 item,
             );
         }
+    }
+
+    fn history_row(&mut self, row: &Value) -> Result<()> {
         for c in super::rows(&row["checkpoints"]) {
             let sql = if c["state"] == "pending" {
                 "INSERT OR IGNORE INTO pending VALUES (?,?)"

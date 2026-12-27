@@ -336,3 +336,58 @@ fn threshold_doubles_and_skips_irreducible_history_or_poor_savings() {
     assert_eq!(fs::read(&path).unwrap(), CRASH);
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
+
+#[test]
+fn sqlite_receipt_address_failure_holds_the_batch_and_registry() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    files::ensure_private_directory(root)?;
+    sqlite::transition(root, "activate")?;
+    let registry = shared(root);
+    let mut input = envelope(1);
+    input["receipts"] = json!([{"mutationId":"key","operation":"register","recordedAt":WHEN,
+        "result":{"version":1}}]);
+    let canonical = wire::parse("coordination", &input)?;
+    registry.coordination.locked(root, &registry, |j| {
+        j.append(input)?;
+        let expected = wire::stringify(&canonical["receipts"][0])?;
+        assert_eq!(j.receipt_bytes("key")?.unwrap(), expected);
+        assert!(j.receipt_bytes("absent")?.is_none());
+        assert!(j.state().receipts.is_empty());
+        // Wrong in-memory address on an otherwise unchanged generation.
+        j.current
+            .sql_receipts
+            .index(&mut Document(canonical.clone()), 1, [0; 32])?;
+        assert!(j.receipt_bytes("key").is_err());
+        assert!(!j.can_continue());
+        assert!(j.receipt_bytes("absent").is_err());
+        assert!(j.append(envelope(2)).is_err());
+        Ok(())
+    })?;
+    assert!(
+        registry
+            .coordination
+            .locked(root, &registry, |_| Ok(()))
+            .is_err()
+    );
+    assert!(
+        registry
+            .publication
+            .get()
+            .unwrap()
+            .check_cache(&registry)
+            .is_err()
+    );
+    drop(registry);
+    let restarted = shared(root);
+    restarted.coordination.startup(&restarted)?;
+    restarted.coordination.locked(root, &restarted, |j| {
+        assert_eq!(j.current.lines, 1);
+        assert_eq!(
+            j.receipt_bytes("key")?.unwrap(),
+            wire::stringify(&canonical["receipts"][0])?
+        );
+        j.append(envelope(2))
+    })?;
+    Ok(())
+}

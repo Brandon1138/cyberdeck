@@ -1,5 +1,6 @@
 //! History is canonical. The projections are pointers into that history,
 //! never separately writable copies of a decision or receipt.
+mod decode;
 use crate::{
     jsjson::Document,
     store::{self, Result, StoreError, replay::Log, require, seen_ids::SeenIds, string},
@@ -222,15 +223,21 @@ pub(super) fn validate(
     id: Uuid,
     tip: Tip,
     mut visit: impl FnMut(&str, usize, Document) -> Result<()>,
-) -> Result<()> {
+) -> Result<SeenIds> {
+    #[cfg(test)]
+    let mut phases = phases::Profile::new();
     let status: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
     require(status == "ok")?;
+    #[cfg(test)]
+    phases.mark("integrity");
     require(
         db.prepare("PRAGMA foreign_key_check")?
             .query([])?
             .next()?
             .is_none(),
     )?;
+    #[cfg(test)]
+    phases.mark("foreign_keys");
     // Each head's exact first and last occurrence must exist (FKs). No
     // revision may lie outside that closed interval or lack its head.
     let invalid: bool = db.query_row(
@@ -246,6 +253,8 @@ pub(super) fn validate(
         |r| r.get(0),
     )?;
     require(!invalid)?;
+    #[cfg(test)]
+    phases.mark("heads");
     let (imported, boundary): (usize, [u8; 32]) = db.query_row(
         "SELECT imported,boundary FROM migration WHERE version=1",
         [],
@@ -256,20 +265,17 @@ pub(super) fn validate(
     let mut history = db.prepare("SELECT seq,id,line,chain FROM history ORDER BY seq")?;
     let mut occurrences =
         db.prepare("SELECT seq,kind,pos,id,secondary FROM occurrences ORDER BY seq,kind,pos")?;
-    let mut rows = history.query([])?;
+    let rows = history.query([])?;
     let mut items = occurrences.query([])?;
     let mut seen = SeenIds::default();
-    while let Some(data) = rows.next()? {
+    decode::scan(path, rows, tip.seq, |data, row| {
         let n = current.seq + 1;
-        require(data.get::<_, usize>(0)? == n)?;
-        let raw = data.get_ref(2)?.as_blob().map_err(|_| store::corrupt())?;
-        require(!raw.contains(&b'\n'))?;
-        let line = std::str::from_utf8(raw).map_err(|_| store::corrupt())?;
-        let row = Document(Log::Coordination(path).record(line, n, &mut seen)?);
-        current.advance(&row, raw);
+        require(data.seq == n)?;
+        Log::Coordination(path).remember(&row, n, &mut seen)?;
+        current.advance(&row, data.line.as_bytes());
         require(
-            data.get::<_, String>(1)? == string(&row, "transactionId")?
-                && data.get::<_, [u8; 32]>(3)? == current.chain
+            data.id == string(&row, "transactionId")?
+                && data.chain == current.chain
                 && (n != imported || current.chain == boundary),
         )?;
         // Bounded memory. Consume one occurrence in lockstep with each
@@ -278,13 +284,57 @@ pub(super) fn validate(
             let item = items.next()?.ok_or_else(store::corrupt)?;
             require(
                 item.get::<_, usize>(0)? == n
-                    && item.get::<_, String>(1)? == kind
+                    && item.get_ref(1)?.as_str().map_err(|_| store::corrupt())? == kind
                     && item.get::<_, usize>(2)? == pos
-                    && item.get::<_, String>(3)? == key
-                    && item.get::<_, String>(4)? == secondary,
+                    && item.get_ref(3)?.as_str().map_err(|_| store::corrupt())? == key
+                    && item.get_ref(4)?.as_str().map_err(|_| store::corrupt())? == secondary,
             )
         })?;
-        visit(line, n, row)?;
+        #[cfg(test)]
+        phases.mark("history");
+        visit(&data.line, n, row)?;
+        #[cfg(test)]
+        phases.mark("materialize");
+        Ok(())
+    })?;
+    require(current == tip && items.next()?.is_none())?;
+    #[cfg(test)]
+    phases.finish(tip.seq);
+    Ok(seen)
+}
+
+#[cfg(test)]
+mod phases {
+    use std::{collections::BTreeMap, time::Instant};
+
+    // Only for attributing elapsed time in the isolated storage benchmark.
+    // A scan is never optional, including scans outside the startup timer.
+    pub(super) struct Profile {
+        last: Option<Instant>,
+        ns: BTreeMap<&'static str, u64>,
     }
-    require(current == tip && items.next()?.is_none())
+
+    impl Profile {
+        pub fn new() -> Self {
+            Self {
+                last: (std::env::var("CD_BENCH_PHASES").as_deref() == Ok("1")).then(Instant::now),
+                ns: BTreeMap::new(),
+            }
+        }
+        pub fn mark(&mut self, phase: &'static str) {
+            if let Some(last) = &mut self.last {
+                let now = Instant::now();
+                *self.ns.entry(phase).or_default() += now.duration_since(*last).as_nanos() as u64;
+                *last = now;
+            }
+        }
+        pub fn finish(self, rows: usize) {
+            if self.last.is_some() {
+                eprintln!(
+                    "BROKER_PHASE_NS {}",
+                    serde_json::json!({"rows": rows,"ns": self.ns})
+                );
+            }
+        }
+    }
 }

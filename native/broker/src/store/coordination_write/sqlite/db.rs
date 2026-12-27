@@ -3,7 +3,9 @@
 //! validated tip. On *any* failed append discard the decision, caches and
 //! connection, reopen under those locks and reconcile before retrying.
 mod private;
+mod receipts;
 mod schema;
+pub(crate) use receipts::Receipts;
 
 use crate::{
     jsjson::Document,
@@ -43,6 +45,11 @@ impl Database {
         let before = private::create(path)?;
         let (mut db, opened) = private::connect(path, false)?;
         stable(before == opened)?;
+        // Only a fresh, empty generation. Existing v1 stores retain their
+        // original page size, including the 4 KiB generations.
+        const PAGE: i64 = 8192;
+        db.pragma_update(None, "page_size", PAGE)?;
+        stable(db.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))? == PAGE)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         schema::initialize(&tx)?;
         let mut tip = Tip::empty(id);
@@ -151,15 +158,22 @@ impl Database {
         &self,
         visit: impl FnMut(&str, usize, Document) -> Result<()>,
     ) -> Result<()> {
+        self.validate_with_ids(visit).map(drop)
+    }
+
+    pub(in crate::store::coordination_write) fn validate_with_ids(
+        &self,
+        visit: impl FnMut(&str, usize, Document) -> Result<()>,
+    ) -> Result<SeenIds> {
         self.validated.set(false);
         let tx = self.db.unchecked_transaction()?;
         self.current()?;
-        schema::validate(&tx, &self.path, self.id, self.tip, visit)?;
+        let ids = schema::validate(&tx, &self.path, self.id, self.tip, visit)?;
         self.current()?;
         tx.commit()?;
         stable(stamp(&self.path, false)? == self.version)?;
         self.validated.set(true);
-        Ok(())
+        Ok(ids)
     }
 
     /// New writes have already passed the decision layer's v1 wire decoder,
@@ -189,12 +203,14 @@ impl Database {
         }
         let version = stamp(&self.path, false)?;
         same_file(self.version, version)?;
-        private::exact_size(&self.db, version)?;
+        // Pin one post-commit snapshot across the geometry, version and tip checks.
+        let verify = self.db.unchecked_transaction()?;
+        private::exact_size(&verify, version)?;
         stable(
-            private::data_version(&self.db)? == self.data_version
-                && Tip::read(&self.db)? == next
-                && stamp(&self.path, false)? == version,
+            private::data_version(&verify)? == self.data_version && Tip::read(&verify)? == next,
         )?;
+        verify.commit()?;
+        stable(stamp(&self.path, false)? == version)?;
         self.tip = next;
         self.version = version;
         self.validated.set(true);

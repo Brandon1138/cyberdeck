@@ -2,6 +2,7 @@ use super::*;
 use crate::store::StoreError;
 use rusqlite::ErrorCode;
 use serde_json::json;
+use sha2::Digest;
 use std::{
     env, fs,
     io::Write,
@@ -171,6 +172,11 @@ fn committed_byte_round_trip_and_historical_occurrence_order() -> Result<()> {
     files::write_atomic_private_file(&f.source, &original)?;
     f.create()?.close()?;
     let db = f.reopen()?;
+    assert_eq!(
+        db.db
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, usize>(0))?,
+        8192
+    );
     let mut exported = Vec::new();
     db.validate(|line, _| {
         exported.extend_from_slice(line.as_bytes());
@@ -370,5 +376,49 @@ fn check_revisions(stream: Vec<Vec<u8>>) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<(String, (usize, usize, usize, usize))>>>()?;
     assert_eq!(got, model.into_iter().collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn prior_page_geometry_keeps_envelope_bytes_and_retries() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut tx = row(1)?;
+    let mut second = tx["receipts"][0].clone();
+    second["result"] = json!({"later":true});
+    tx["receipts"].as_array_mut().unwrap().push(second.clone());
+    let source = format!("{} \r\n", wire::stringify(&tx)?);
+    files::write_atomic_private_file(&f.source, source.as_bytes())?;
+    // Create a genuine 4 KiB v1 layout. VACUUM can reorder sqlite_schema
+    // and is deliberately not an accepted conversion or production path.
+    private::create(&f.db)?;
+    {
+        let (mut db, _) = private::connect(&f.db, false)?;
+        db.pragma_update(None, "page_size", 4096)?;
+        let import = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        schema::initialize(&import)?;
+        let mut tip = Tip::empty(f.id);
+        tip.insert(&import, &tx, source.strip_suffix('\n').unwrap().as_bytes())?;
+        tip.record_import(&import, f.id)?;
+        import.commit()?;
+    }
+    let mut db = f.reopen()?;
+    let mut receipts = Receipts::default();
+    db.validate_rows(|raw, n, mut row| {
+        assert_eq!(format!("{raw}\n"), source);
+        receipts.index(&mut row, n, sha2::Sha256::digest(raw).into())
+    })?;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        receipts.get(&db, "m-1")?.unwrap(),
+        wire::stringify(&second)?
+    );
+    write(&mut db, 2)?;
+    assert_eq!(
+        db.db
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, usize>(0))?,
+        4096
+    );
+    db.close()?;
+    assert_eq!(f.reopen()?.len(), 2);
     Ok(())
 }

@@ -250,7 +250,7 @@ impl Shared {
             && cache.generation == previous
             && let Some(history) = Arc::get_mut(&mut cache.history)
         {
-            if history.get_mut().startup_row(row).is_ok() {
+            if history.get_mut().fold(row).is_ok() {
                 cache.generation = previous.wrapping_add(1);
             } else {
                 *slot = None;

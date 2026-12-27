@@ -291,9 +291,13 @@ impl Service {
 
 trait Storage {
     fn state(&self) -> &State;
+    fn receipt_bytes(&self, key: &str) -> store::Result<Option<std::borrow::Cow<'_, str>>>;
     fn append(&mut self, row: Value) -> Result<(), Error>;
 }
 impl Storage for Journal<'_> {
+    fn receipt_bytes(&self, key: &str) -> store::Result<Option<std::borrow::Cow<'_, str>>> {
+        self.receipt_bytes(key)
+    }
     fn state(&self) -> &State {
         self.state()
     }
@@ -378,10 +382,10 @@ impl Context<'_> {
     }
 
     fn receipt(&self, mutation: &str, operation: &str) -> Result<Option<Document>, RpcError> {
-        let Some(r) = self.state().receipts.get(mutation) else {
+        let Some(r) = self.journal.receipt_bytes(mutation).map_err(store_error)? else {
             return Ok(None);
         };
-        let r = jsjson::document(r).map_err(internal)?;
+        let r = jsjson::document(&r).map_err(internal)?;
         if r["operation"] != operation {
             return Err(collision(mutation, text(&r["operation"])));
         }

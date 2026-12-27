@@ -2,6 +2,7 @@
 //! See docs/coordination-qualification-benchmark.md. Child processes operate only
 //! on the parent's isolated synthetic seed and never open a socket.
 mod compatibility;
+mod pairs;
 
 use super::{INTERRUPTED, WORKERS, WRITES, row, usage};
 use crate::{
@@ -122,7 +123,12 @@ impl Trial<'_> {
     }
 
     fn child(&self, stage: &str, n: usize) -> Result<()> {
-        let mut cmd = Command::new(env::current_exe()?);
+        let executable = match (self.mode, env::var_os("CD_BENCH_JSONL_BIN")) {
+            ("jsonl", Some(baseline)) => fs::canonicalize(baseline)?,
+            _ => env::current_exe()?,
+        };
+        eprintln!("BROKER_ATTEMPT {} {} {stage}", self.round, self.mode);
+        let mut cmd = Command::new(executable);
         cmd.current_dir(self.root)
             .env("CD_BENCH_CHILD_STAGE", stage)
             .env("CD_BENCH_MODE", self.mode)
@@ -199,10 +205,10 @@ impl Trial<'_> {
             writer.locked(self.root, &shared, |j| {
                 let state = j.state();
                 assert_eq!(state.subjects.len(), WORKERS);
-                assert_eq!(state.receipts.len(), count);
+                assert_eq!(j.receipt_count(), count);
                 assert_eq!(state.max_ordinal as usize, count.div_ceil(8));
-                assert!(!state.receipts.contains_key(&format!("mutation-{count}")));
-                check_latest(state, &prior)?;
+                assert!(j.receipt_bytes(&format!("mutation-{count}"))?.is_none());
+                check_latest(j, &prior)?;
                 Ok(())
             })?;
             Ok(())
@@ -257,7 +263,7 @@ impl Trial<'_> {
                 for _ in 0..2 {
                     let start = Instant::now();
                     writer.locked(self.root, &shared, |j| {
-                        check_latest(j.state(), &canonical)?;
+                        check_latest(j, &canonical)?;
                         Ok(())
                     })?;
                     samples.push(start.elapsed().as_nanos() as u64);
@@ -280,15 +286,17 @@ impl Trial<'_> {
     }
 }
 
-fn check_latest(state: &super::super::State, canonical: &Value) -> crate::store::Result<()> {
+fn check_latest(j: &super::super::Journal<'_>, canonical: &Value) -> crate::store::Result<()> {
     let subject = &canonical["subjects"][0];
     let receipt = &canonical["receipts"][0];
     assert_eq!(
-        &state.subjects[subject["subjectId"].as_str().unwrap()],
+        &j.state().subjects[subject["subjectId"].as_str().unwrap()],
         subject
     );
     assert_eq!(
-        state.receipts[receipt["mutationId"].as_str().unwrap()].as_ref(),
+        j.receipt_bytes(receipt["mutationId"].as_str().unwrap())?
+            .unwrap()
+            .as_ref(),
         wire::stringify(receipt)?
     );
     Ok(())

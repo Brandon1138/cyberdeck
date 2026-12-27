@@ -145,6 +145,92 @@ fn append(path: &Path, line: &str) {
 }
 
 #[test]
+fn sql_startup_commit_and_refresh_match_jsonl_revisions() -> Result<()> {
+    use crate::{
+        projection::{context::ReadContext, shared::Shared},
+        store::{coordination_write::sqlite, files},
+    };
+    use std::sync::Arc;
+
+    fn compare(history: &History, reference: &History) -> Result<()> {
+        assert_eq!(history.state.subjects, reference.state.subjects);
+        assert_eq!(history.state.liveness, reference.state.liveness);
+        assert_eq!(history.state.handoffs, reference.state.handoffs);
+        assert_eq!(projected(history), projected(reference));
+        for sql in [
+            "SELECT body FROM audits ORDER BY rowid",
+            "SELECT feed FROM events ORDER BY ordinal,rowid",
+            "SELECT page FROM events ORDER BY ordinal,rowid",
+            "SELECT correlation FROM pending ORDER BY worker,correlation",
+        ] {
+            let rows = |h: &History| -> rusqlite::Result<Vec<String>> {
+                h.db.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
+            };
+            assert_eq!(rows(history)?, rows(reference)?, "{sql}");
+        }
+        Ok(())
+    }
+
+    let fixture = include_bytes!(
+        "../../../../tests/fixtures/store/ts/orchestration/worker-coordination-v1.jsonl"
+    );
+    let mut lines = fixture.split(|&b| b == b'\n').skip(1);
+    let mut first = jsjson::parse_slice(lines.next().unwrap())?;
+    let mut revision = jsjson::parse_slice(lines.next().unwrap())?;
+    jsjson::discard(first["receipts"].take());
+    first["receipts"] = Value::Array(vec![]);
+    // Insert a smaller key second, then revise the first key. Neither
+    // sorting by key nor moving a revision to the end is correct.
+    for field in ["subjects", "liveness", "handoffs"] {
+        let entries = first[field].as_array_mut().unwrap();
+        entries.push(entries[0].clone());
+    }
+    first["subjects"][1]["subjectId"] = "00000000-0000-4000-8000-000000000000".into();
+    first["liveness"][1]["controller"]["controllerId"] = "orchestrator:a".into();
+    first["handoffs"][1]["handoffId"] = "00000000-0000-4000-8000-000000000002".into();
+    revision["liveness"] = Value::Array(vec![first["liveness"][0].clone()]);
+    revision["liveness"][0]["reason"] = "revised".into();
+    revision["events"][0]["ordinal"] = 1.into(); // tie with event-4
+    let v1 = tempfile::tempdir()?;
+    let sql = tempfile::tempdir()?;
+    let source = WorkerCoordinationStore::new(v1.path()).path;
+    let target = WorkerCoordinationStore::new(sql.path()).path;
+    files::ensure_private_directory(sql.path())?;
+    let body = format!(
+        "{}\n{}\n",
+        jsjson::stringify(&first)?,
+        jsjson::stringify(&revision)?
+    );
+    files::write_atomic_private_file(&source, &body)?;
+    files::write_atomic_private_file(&target, &body)?;
+    sqlite::transition(sql.path(), "activate")?;
+    let shared = Shared::new(Arc::new(ReadContext {
+        state_dir: sql.path().into(),
+    }));
+    let seeded = shared.coordination.startup(&shared).unwrap().unwrap();
+    {
+        let startup = seeded.lock();
+        compare(&startup, &History::open(v1.path())?)?;
+        startup.db.execute_batch("CREATE TABLE probe(id INTEGER)")?;
+    }
+    drop(seeded);
+    first["transactionId"] = Uuid::new_v4().to_string().into();
+    first["events"][0]["summary"] = "reopened".into();
+    append(&source, &jsjson::stringify(&first)?);
+    shared
+        .coordination
+        .locked(sql.path(), &shared, |j| j.append(first))
+        .unwrap();
+    let expected = History::open(v1.path())?;
+    shared.events(|advanced| {
+        // The unpinned projection must advance in place after a durable write.
+        advanced.db.prepare("SELECT * FROM probe")?;
+        compare(advanced, &expected)
+    })?;
+    compare(&History::open(sql.path())?, &expected)
+}
+
+#[test]
 fn suffix_requires_verified_prefix_and_keeps_absolute_lines_and_seen_ids() {
     let root = tempfile::tempdir().unwrap();
     let path = WorkerCoordinationStore::new(root.path()).path;

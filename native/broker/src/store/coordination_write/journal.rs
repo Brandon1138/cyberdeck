@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -45,21 +46,35 @@ pub enum Error {
 struct Current {
     state: State,
     ids: SeenIds,
+    sql_receipts: sqlite::db::Receipts,
     lines: usize,
     retained: u64,
     startup: Option<store::Result<History>>,
 }
 
 impl Current {
-    fn project(&mut self, row: &Document) {
+    fn project(&mut self, row: &Document, sql: bool) {
         let projection = self.startup.get_or_insert_with(History::new);
         if let Ok(reader) = projection
-            && let Err(error) = reader.startup_row(row)
+            && let Err(error) = if sql {
+                reader.sql_startup_row(row)
+            } else {
+                reader.startup_row(row)
+            }
         {
             // Never publish a partial reader. Keep validating the authority
             // even if its disposable projection ran out of scratch space.
             *projection = Err(error);
         }
+    }
+
+    // SQL has no v1 auto-checkpoint budget. Keep audits in the canonical
+    // log and receipt results behind independently verified addresses.
+    fn apply_sql(&mut self, mut row: Document, digest: [u8; 32]) -> store::Result<()> {
+        self.lines += 1;
+        self.sql_receipts.index(&mut row, self.lines, digest)?;
+        self.state.apply(row.into_value())?;
+        Ok(())
     }
 
     fn apply(&mut self, row: Document) -> store::Result<()> {
@@ -104,7 +119,7 @@ impl JournalFold for Fold {
         let row = Log::Coordination(&self.path).record(line, n, &mut current.ids)?;
         let row = Document(row);
         if self.loading.load(Ordering::Relaxed) {
-            current.project(&row);
+            current.project(&row, false);
         }
         current.apply(row)
     }
@@ -239,15 +254,18 @@ impl Writer {
                 } else {
                     let db = selection.open(&path)?;
                     let mut current = Current::default();
-                    db.validate_rows(|_, _, row| {
-                        if !current.ids.insert(store::string(&row, "transactionId")?)? {
-                            return Err(store::corrupt());
-                        }
+                    current.ids = db.validate_with_ids(|raw, _, row| {
                         if session.starting {
-                            current.project(&row);
+                            current.project(&row, true);
                         }
-                        current.apply(row)
+                        current.apply_sql(row, Sha256::digest(raw).into())
                     })?;
+                    if let Some(reader) = &mut current.startup
+                        && let Ok(history) = reader
+                        && let Err(error) = history.sql_finish(&current.state)
+                    {
+                        *reader = Err(error);
+                    }
                     if current.lines != db.len() {
                         return Err(store::corrupt());
                     }
@@ -268,12 +286,12 @@ impl Writer {
                     pending: &mut pending,
                     first: None,
                     shared,
-                    failed: false,
+                    failed: Cell::new(false),
                     maintenance: false,
                 };
                 let result = operation(&mut journal);
                 journal.current.state.events.finish_batch();
-                if !journal.failed {
+                if !journal.failed.get() {
                     publication.check_sql(&path)?;
                     let version = journal.version;
                     publication.publish_ownership(ownership, version);
@@ -328,12 +346,12 @@ impl Writer {
                 pending: &mut pending,
                 first: Some(snapshot),
                 shared,
-                failed: false,
+                failed: Cell::new(false),
                 maintenance: false,
             };
             let result = operation(&mut journal);
             journal.current.state.events.finish_batch();
-            if !journal.failed {
+            if !journal.failed.get() {
                 if !journal.maintenance {
                     let version = journal.version;
                     publication.publish_ownership(ownership, version);
@@ -356,7 +374,7 @@ pub(crate) struct Journal<'a> {
     pending: &'a mut Option<Uncertain>,
     first: Option<JournalSnapshot>,
     shared: &'a Shared,
-    failed: bool,
+    failed: Cell<bool>,
     maintenance: bool,
 }
 
@@ -365,17 +383,55 @@ impl Journal<'_> {
         &self.current.state
     }
 
+    pub(crate) fn receipt_bytes(
+        &self,
+        key: &str,
+    ) -> store::Result<Option<std::borrow::Cow<'_, str>>> {
+        if let Some(db) = &self.session.database {
+            if self.failed.get() {
+                return Err(StoreError::Changed("Discarded SQL decision"));
+            }
+            return Ok(self
+                .current
+                .sql_receipts
+                .get(db, key)
+                .inspect_err(|_| {
+                    // Never continue the batch, serve the cached view, or reuse
+                    // this registry after a failed lookup of a proven receipt.
+                    self.failed.set(true);
+                    self.publication
+                        .uncertain_sql
+                        .store(true, Ordering::Release);
+                })?
+                .map(std::borrow::Cow::Owned));
+        }
+        Ok(self
+            .state()
+            .receipts
+            .get(key)
+            .map(|r| std::borrow::Cow::Borrowed(r.as_ref())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn receipt_count(&self) -> usize {
+        if self.session.database.is_some() {
+            self.current.sql_receipts.len()
+        } else {
+            self.state().receipts.len()
+        }
+    }
+
     // A batch never crosses a SQLite release. A changed version (including
     // same-size edits), failed append, or checkpoint ends the batch early.
     pub(crate) fn can_continue(&self) -> bool {
-        !self.failed
+        !self.failed.get()
             && !self.maintenance
             && sqlite::stamp(self.session.log.path()).is_ok_and(|v| v == self.version)
     }
 
     pub(crate) fn append(&mut self, transaction: Value) -> Result<(), Error> {
         let input = Document(transaction);
-        if self.failed {
+        if self.failed.get() {
             return Err(StoreError::Changed("Journal requires replay after append failure").into());
         }
         // Zod strips extras, orders the keys and fills old missing arrays
@@ -399,7 +455,7 @@ impl Journal<'_> {
 
         let log = &mut self.session.log;
         let id = store::string(&row, "transactionId")?;
-        self.failed = true;
+        self.failed.set(true);
         if !self.current.ids.insert(id)? {
             let n = self.current.lines + 1;
             return Err(StoreError::diagnostic(
@@ -424,6 +480,7 @@ impl Journal<'_> {
             }
         }
         let path = log.path().to_owned();
+        let mut sql_digest = None;
         if let Some(db) = &mut self.session.database {
             let bytes = wire::stringify(&row)?;
             self.publication.check_sql(&path)?;
@@ -433,6 +490,7 @@ impl Journal<'_> {
                 .uncertain_sql
                 .store(true, Ordering::Release);
             db.append(&row, bytes.as_bytes())?;
+            sql_digest = Some(Sha256::digest(bytes).into());
             #[cfg(test)]
             if let Some(hook) = &*self.publication.after_sql_commit.lock() {
                 hook()?;
@@ -478,8 +536,12 @@ impl Journal<'_> {
         if let Some(recorder) = self.shared.coordination.activity.lock().as_mut() {
             recorder.committed(&row, &self.current.state.subjects);
         }
-        self.current.apply(row)?;
-        self.failed = false;
+        if let Some(digest) = sql_digest {
+            self.current.apply_sql(row, digest)?;
+        } else {
+            self.current.apply(row)?;
+        }
+        self.failed.set(false);
         // A maintenance failure cannot undo the just-fsynced mutation.
         if let Some(db) = &self.session.database {
             self.publication.sql_committed(db.version());
