@@ -16,7 +16,7 @@ try {
   const support = join(f.env.HOME, "Library/Application Support/Cyberdeck Desktop");
   app = spawn(join(bundle, "Contents/MacOS/cyberdeck-desktop"), [], {
     cwd: f.root,
-    env: { ...process.env, ...f.env },
+    env: f.env,
     stdio: "inherit",
   });
   const selected = await until("signed app Fleet selection", () => {

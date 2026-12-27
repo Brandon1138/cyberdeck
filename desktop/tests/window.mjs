@@ -3,13 +3,12 @@ import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 
 const f=await fixture();
 try{
   async function run(stage){
     const binary=fileURLToPath(new URL("../target/test/Cyberdeck Desktop.app/Contents/MacOS/cyberdeck-desktop",import.meta.url));
-    const app=spawn(binary,[],{env:{...process.env,...f.env,CYBERDECK_VISUAL_STAGE:stage},stdio:"inherit",timeout:120000});
+    const app=spawn(binary,[],{cwd:f.root,env:{...f.env,CYBERDECK_VISUAL_STAGE:stage},stdio:"inherit",timeout:120000});
     const [exit,signal]=await once(app,"exit");
     assert.equal(exit,0,signal??"visual proof failed");
   }
@@ -19,7 +18,9 @@ try{
   f.release();
   await until("provider finish after window closed",done);
   await run("reopen");
-  const inbox=readFileSync(f.at("inbox"),"utf8");
-  assert.equal(inbox.split("slow native quit").length,2);
+  assert.deepEqual(f.inbox().map(entry=>entry.text), [
+    "Give me a workspace tour.", "Hello from GPUI", "slow native quit and reopen",
+  ], "The window must send each intended message once and nothing else");
+  assert.equal((await f.rpc("session.list")).length,2,"Sample rows must stay in the renderer");
   console.log("PASS GPUI window, both splits, file preview, Enter, quit during turn, reopen and recover");
 }finally{await f.close();}

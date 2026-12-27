@@ -1,6 +1,9 @@
 use super::*;
 use gpui_component::{
+    Disableable,
+    button::Button,
     input::{Input, Textarea},
+    menu::{DropdownMenu, PopupMenuItem},
     text::TextView,
     tooltip::Tooltip,
 };
@@ -97,7 +100,19 @@ fn drag() -> Div {
         })
 }
 
+mod fleet;
+
 impl Deck {
+    fn toggle_fleet(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.split.dragging = None;
+        self.sidebar = !self.sidebar;
+        if !self.sidebar && self.searching {
+            self.clear_search(w, cx);
+            self.draft.update(cx, |input, cx| input.focus(w, cx));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn layout(
         &mut self,
         wide: bool,
@@ -105,6 +120,7 @@ impl Deck {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.split.dragging = None;
         self.wide = wide;
         self.sidebar = true;
         if self.files != files {
@@ -114,375 +130,91 @@ impl Deck {
         cx.notify();
     }
     pub(crate) fn new_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.clear_search(w, cx);
         self.select(None, w, cx);
         self.draft.update(cx, |v, cx| v.focus(w, cx));
     }
-    fn search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar = true;
-        self.searching = !self.searching;
+
+    fn clear_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.searching {
-            self.query.update(cx, |q, cx| q.focus(w, cx));
-        } else {
+            self.searching = false;
             self.query.update(cx, |q, cx| q.set_value("", w, cx));
+            cx.notify();
         }
+    }
+
+    fn search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar && self.searching {
+            self.clear_search(w, cx);
+            self.draft.update(cx, |d, cx| d.focus(w, cx));
+        } else {
+            if !self.sidebar {
+                self.sidebar = true;
+                self.transcript.remeasure();
+            }
+            self.searching = true;
+            self.query.update(cx, |q, cx| q.focus(w, cx));
+            cx.notify();
+        }
+    }
+
+    fn filter_fleet(&mut self, filter: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        self.searching = true;
+        self.query.update(cx, |q, cx| {
+            q.set_value(filter, w, cx);
+            q.focus(w, cx);
+        });
         cx.notify();
     }
-    fn visible(&self, cx: &App) -> Vec<Row> {
-        let q = self.query.read(cx).value().trim().to_lowercase();
-        if self.searching && !q.is_empty() {
-            return self
-                .sessions
-                .values()
-                .filter(|s| {
-                    format!("{} {} {}", s.name, s.cwd, s.provider)
-                        .to_lowercase()
-                        .contains(&q)
-                })
-                .map(|s| Row {
-                    key: s.id.clone(),
-                    label: None,
-                    depth: 1,
-                })
-                .collect();
-        }
-        let mut hidden = false;
-        self.views[self.tab]
-            .iter()
-            .filter(|r| {
-                if r.depth == 0 {
-                    hidden = self.folded.contains(&r.key);
-                    true
-                } else {
-                    !hidden
-                }
-            })
-            .cloned()
-            .collect()
-    }
-    fn step(&mut self, delta: isize, w: &mut Window, cx: &mut Context<Self>) {
-        let rows: Vec<_> = self
-            .visible(cx)
-            .into_iter()
-            .filter(|r| r.depth > 0)
-            .collect();
-        if rows.is_empty() {
-            return;
-        }
-        let current = rows.iter().position(|r| r.key == self.key());
-        let next = current
-            .map(|i| (i as isize + delta).rem_euclid(rows.len() as isize) as usize)
-            .unwrap_or_default();
-        self.select(Some(rows[next].key.clone()), w, cx);
-    }
-    fn rail(&mut self, side: f32, cx: &mut Context<Self>) -> Div {
-        let roomy = self.wide && side >= 328.;
-        let mut rail = column()
-            .w(px(side))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(0x1b1b1d))
-            .border_r_1()
-            .border_color(rgb(LINE))
-            .child(
-                line()
-                    .h(px(52.))
-                    .flex_shrink_0()
-                    .pl(px(90.))
-                    .pr_3()
-                    .gap_1()
-                    .child(tool(
-                        "side",
-                        "panel-left",
-                        "Toggle Fleet  ⌘B",
-                        false,
-                        cx,
-                        |d, _, _| d.sidebar = false,
-                    ))
-                    .child(drag())
-                    .child(tool(
-                        "find",
-                        "search",
-                        "Search Fleet  ⌘K",
-                        self.searching,
-                        cx,
-                        Self::search,
-                    ))
-                    .child(tool(
-                        "new",
-                        "square-pen",
-                        "New conversation  ⌘N",
-                        false,
-                        cx,
-                        Self::new_chat,
-                    )),
-            )
-            .child(
-                line()
-                    .mx_4()
-                    .mt_2()
-                    .mb_4()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_color(rgb(MINT))
-                            .child(icon("terminal", 22.).text_color(rgb(MINT))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(19.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Cyberdeck"),
-                    )
-                    .child(div().flex_1())
-                    .when(roomy, |s| {
-                        s.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(MUTED))
-                                .child(format!(
-                                    "{} live   ·   {} working",
-                                    self.sessions
-                                        .values()
-                                        .filter(|s| s.presence == "present")
-                                        .count(),
-                                    self.sessions
-                                        .values()
-                                        .filter(|s| s.status == "Working")
-                                        .count()
-                                )),
-                        )
-                    }),
-            );
+
+    fn fleet_query(&self, cx: &App) -> String {
         if self.searching {
-            rail = rail.child(
-                div()
-                    .mx_3()
-                    .mb_2()
-                    .child(Input::new(&self.query).aria_label("Search Fleet")),
-            );
-        }
-        let mut tabs = line().gap_1().mx_2().mb_3().text_size(px(12.));
-        for (i, label) in ["Live", "Unread", "History"].into_iter().enumerate() {
-            tabs = tabs.child(
-                line()
-                    .id(("tab", i))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(rgb(if self.tab == i { TEXT } else { MUTED }))
-                    .when(self.tab == i, |s| s.bg(rgb(SELECT)))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .child(label)
-                    .on_click(cx.listener(move |d, _, w, c| {
-                        d.tab = i;
-                        if d.searching {
-                            d.search(w, c);
-                        }
-                        c.notify();
-                    })),
-            );
-        }
-        let rows = self.visible(cx);
-        let mut list = column()
-            .id("fleet")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_2();
-        if rows.is_empty() {
-            list = list.child(div().p_3().text_color(rgb(MUTED)).text_size(px(13.)).child(
-                if self.searching {
-                    "No matches"
-                } else {
-                    ["No live sessions", "All caught up", "No archived sessions"][self.tab]
-                },
-            ));
-        }
-        for (index, r) in rows.into_iter().enumerate() {
-            let id = r.key;
-            if r.depth == 0 {
-                let folded = self.folded.contains(&id);
-                let name = match id.as_str() {
-                    "/@fleet-orchestrators" => "Fleet Orcs".into(),
-                    "/@standalone-workers" => "Standalone workers".into(),
-                    _ => r
-                        .label
-                        .filter(|l| !l.starts_with('/'))
-                        .unwrap_or_else(|| basename(std::path::Path::new(&id))),
-                };
-                list = list.child(
-                    line()
-                        .id(("group", index))
-                        .px_2()
-                        .py_1()
-                        .mt_1()
-                        .mb_1()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .text_color(rgb(MUTED))
-                        .hover(|s| s.text_color(rgb(TEXT)))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(icon(
-                            if folded {
-                                "chevron-right"
-                            } else {
-                                "chevron-down"
-                            },
-                            13.,
-                        ))
-                        .child(div().truncate().child(name))
-                        .on_click(cx.listener(move |d, _, _, c| {
-                            if !d.folded.remove(&id) {
-                                d.folded.insert(id.clone());
-                            }
-                            c.notify();
-                        })),
-                );
-                continue;
-            }
-            let Some(s) = self.sessions.get(&id) else {
-                continue;
-            };
-            let active = self.selected.as_ref() == Some(&id);
-            let name = s.name.clone();
-            let status = if s.controlled {
-                format!("{} · open", s.status)
-            } else {
-                s.status.clone()
-            };
-            let hint = format!("{} · {}\n{}", s.name, s.identity, s.cwd);
-            let glyph = if s.pinned {
-                "pin"
-            } else if s.orc {
-                "network"
-            } else if s.native {
-                "eye"
-            } else if r.depth > 1 {
-                "corner-down-right"
-            } else {
-                "message-square"
-            };
-            let mut title = column()
-                .min_w_0()
-                .flex_1()
-                .gap_0p5()
-                .child(div().truncate().text_size(px(13.5)).child(name));
-            if !roomy {
-                title = title.child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(rgb(mood(&s.status)))
-                        .child(format!("{}  ·  {}", s.provider, status)),
-                );
-            }
-            list = list.child(
-                line()
-                    .id(("session", index))
-                    .gap_2()
-                    .pr_2()
-                    .pl(px(10. + (r.depth.min(5) - 1) as f32 * 14.))
-                    .h(px(if roomy { 35. } else { 53. }))
-                    .flex_shrink_0()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .when(active, |v| v.bg(rgb(SELECT)))
-                    .hover(|v| v.bg(rgb(HOVER)))
-                    .text_color(rgb(if active { TEXT } else { SOFT }))
-                    .child(
-                        div()
-                            .text_color(rgb(if s.unread { MINT } else { MUTED }))
-                            .child(icon(glyph, 15.)),
-                    )
-                    .child(title)
-                    .when(roomy, |v| {
-                        v.child(
-                            div()
-                                .text_color(rgb(mood(&s.status)))
-                                .text_size(px(12.))
-                                .child(status),
-                        )
-                    })
-                    .when(s.unread, |v| {
-                        v.child(div().size(px(6.)).rounded_full().bg(rgb(MINT)))
-                    })
-                    .tooltip(move |w, c| Tooltip::new(hint.clone()).build(w, c))
-                    .on_click(cx.listener(move |d, _, w, c| d.select(Some(id.clone()), w, c))),
-            );
-        }
-        rail = rail.child(tabs).child(list);
-        if self.wide
-            && let Some(s) = self.session()
-        {
-            rail = rail.child(
-                column()
-                    .mx_4()
-                    .py_3()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(rgb(TEXT))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(s.name.clone()),
-                    )
-                    .child(div().truncate().child(s.identity.clone()))
-                    .child(div().truncate().child(s.cwd.clone()))
-                    .when_some(s.preview.clone(), |d, p| d.child(div().truncate().child(p))),
-            );
-        }
-        if self.online && !self.notice.is_empty() {
-            rail = rail.child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .text_size(px(11.5))
-                    .text_color(rgb(GOLD))
-                    .child(self.notice.clone()),
-            );
-        }
-        let info = if self.online {
-            self.socket.clone()
+            self.query.read(cx).value().trim().to_owned()
         } else {
-            self.diagnostic.clone()
+            String::new()
+        }
+    }
+
+    fn open_fleet_row(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        if self.searching {
+            if let Some(tab) = fleet::reveal(&self.views, self.tab, &id, &mut self.folded) {
+                self.tab = tab;
+                self.clear_search(w, cx);
+            }
+            self.draft.update(cx, |d, cx| d.focus(w, cx));
+        }
+        self.select(Some(id), w, cx);
+    }
+
+    fn step(&mut self, delta: isize, w: &mut Window, cx: &mut Context<Self>) {
+        let items = fleet::visible(
+            &self.views,
+            &self.sessions,
+            &self.folded,
+            self.tab,
+            &self.fleet_query(cx),
+        );
+        let Some(id) = fleet::destination(&items, self.selected.as_deref(), delta) else {
+            return;
         };
-        rail.child(
-            line()
-                .id("broker")
-                .border_t_1()
-                .border_color(rgb(LINE))
-                .h(px(46.))
-                .flex_shrink_0()
-                .px_4()
-                .gap_2()
-                .child(div().size(px(7.)).rounded_full().bg(rgb(if self.online {
-                    MINT
-                } else {
-                    GOLD
-                })))
-                .text_size(px(12.))
-                .text_color(rgb(SOFT))
-                .child(if self.online { "Connected" } else { "Offline" })
-                .child(div().flex_1())
-                .child(format!(
-                    "{} live",
-                    self.sessions
-                        .values()
-                        .filter(|s| s.presence == "present")
-                        .count()
-                ))
-                .tooltip(move |w, c| Tooltip::new(info.clone()).build(w, c)),
-        )
+        if delta == 0 {
+            self.open_fleet_row(id.to_owned(), w, cx);
+        } else {
+            self.select(Some(id.to_owned()), w, cx);
+        }
+    }
+
+    fn rail(&mut self, side: f32, cx: &mut Context<Self>) -> Div {
+        fleet::rail(self, side, cx)
     }
 }
 impl Deck {
     fn choose(&mut self, images: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let epoch = self.epoch;
+        if !self.editing_launch(epoch) || (images && !self.provider().is_some_and(|p| p.images)) {
+            return;
+        }
+        let provider = self.launch.provider.clone();
         let ask = cx.prompt_for_paths(PathPromptOptions {
             files: images,
             directories: !images,
@@ -494,63 +226,81 @@ impl Deck {
             }),
         });
         cx.spawn_in(w, async move |view, cx| {
-            if let Ok(Ok(Some(paths))) = ask.await {
-                let _ = view.update_in(cx, |this, _, cx| {
-                    if this.selected.is_some() {
-                        return;
+            let result = ask.await;
+            let _ = view.update_in(cx, |this, w, cx| {
+                // A native sheet may outlive this visit, provider or submission.
+                if !this.editing_launch(epoch)
+                    || (images
+                        && (this.launch.provider != provider
+                            || !this.provider().is_some_and(|p| p.images)))
+                {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) if images => {
+                        this.status = chat::add_images(&mut this.launch.images, paths);
                     }
-                    if images {
-                        for path in paths {
-                            let ext = path
-                                .extension()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_lowercase();
-                            if !matches!(ext.as_str(), "png" | "jpeg" | "jpg" | "webp")
-                                || this.launch.images.len() >= 8
-                            {
-                                this.status = "Choose up to eight PNG, JPEG or WebP images.".into();
-                                break;
-                            }
-                            if !this.launch.images.contains(&path) {
-                                this.launch.images.push(path);
-                            }
+                    Ok(Ok(Some(paths))) => {
+                        let Some(path) = paths.first() else { return };
+                        if let Some(folder) = path.to_str().filter(|_| path.is_absolute()) {
+                            this.launch.cwd = folder.to_owned();
+                            this.sync_workspace(cx);
+                            this.status.clear();
+                        } else {
+                            this.status = "Choose a folder with a valid UTF-8 path.".into();
                         }
-                    } else if let Some(path) = paths.first() {
-                        this.launch.cwd = path.display().to_string();
-                        this.sync_workspace(cx);
                     }
-                    cx.notify();
-                });
-            }
+                    Ok(Ok(None)) => return,
+                    _ => this.status = "Couldn’t open the picker. Try again.".into(),
+                }
+                this.draft.update(cx, |d, c| d.focus(w, c));
+                cx.notify();
+            });
         })
         .detach();
     }
 
+    fn editing_launch(&self, epoch: u64) -> bool {
+        self.epoch == epoch
+            && self.selected.is_none()
+            && !self.pending.as_ref().is_some_and(|p| p.key.is_empty())
+    }
+
     fn launch_form(&self, cx: &mut Context<Self>) -> Div {
         let form = &self.launch;
+        let epoch = self.epoch;
+        let editable = self.editing_launch(epoch);
+        let caption = |label: &'static str| {
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(MUTED))
+                .child(label)
+        };
         let mut providers = line().gap_1p5().flex_wrap();
-        for (i, p) in self.providers.iter().cloned().enumerate() {
+        for (i, p) in self.providers.iter().enumerate() {
             let active = p.id == form.provider;
+            let provider = p.id.clone();
+            let hint = if !active && !form.images.is_empty() {
+                "Changing provider clears the model, effort and attached images"
+            } else {
+                "Choose a provider for the first message"
+            };
             providers = providers.child(
-                line()
-                    .id(("provider", i))
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
-                    .border_1()
-                    .cursor_pointer()
-                    .border_color(rgb(if active { MINT } else { LINE }))
-                    .text_color(rgb(if active { MINT } else { SOFT }))
-                    .hover(|s| s.bg(rgb(SELECT)))
-                    .child(p.label)
+                chat::option(("provider", i), p.label.clone(), active, editable)
+                    .tooltip(move |w, c| Tooltip::new(hint).build(w, c))
                     .on_click(cx.listener(move |d, _, w, c| {
-                        if d.launch.provider != p.id {
-                            d.launch.provider = p.id.clone();
-                            d.launch.effort.clear();
+                        if d.editing_launch(epoch) && d.launch.provider != provider {
+                            if !d.launch.provider.is_empty() {
+                                d.launch.effort.clear();
+                                d.model.update(c, |m, c| m.set_value("", w, c));
+                            }
+                            d.launch.provider = provider.clone();
                             d.launch.write = false;
-                            d.model.update(c, |m, c| m.set_value("", w, c));
-                            d.launch.images.clear();
+                            if !d.launch.images.is_empty() {
+                                d.launch.images.clear();
+                                d.status = "Images removed after changing provider.".into();
+                            }
                             c.notify();
                         }
                     })),
@@ -561,196 +311,441 @@ impl Deck {
         } else {
             form.cwd.clone()
         };
-        let effort = if form.effort.is_empty() {
-            "Default effort".into()
-        } else {
-            format!("Effort · {}", form.effort)
+        let project = basename(std::path::Path::new(&form.cwd));
+        let effort_label = |value: &str| {
+            if value.is_empty() {
+                "Default".to_owned()
+            } else {
+                value.to_owned()
+            }
         };
+        let view = cx.entity().downgrade();
+        let selected = form.effort.clone();
+        let provider = form.provider.clone();
+        let choices = self.efforts.clone();
+        let effort = Button::new("effort")
+            .label(effort_label(&selected))
+            .dropdown_caret(true)
+            .disabled(!editable || choices.is_empty())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for value in std::iter::once(String::new()).chain(choices.iter().cloned()) {
+                    let view = view.clone();
+                    let provider = provider.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(effort_label(&value))
+                            .checked(selected == value)
+                            .on_click(move |_, _, app| {
+                                let _ = view.update(app, |d, c| {
+                                    if d.editing_launch(epoch)
+                                        && d.launch.provider == provider
+                                        && (value.is_empty() || d.efforts.contains(&value))
+                                    {
+                                        d.launch.effort = value.clone();
+                                        c.notify();
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let mut access = line().flex_wrap().gap_1p5();
+        for (i, label) in ["Read only", "Workspace write"].into_iter().enumerate() {
+            let write = i == 1;
+            access = access.child(
+                chat::option(("access", i), label, form.write == write, editable).on_click(
+                    cx.listener(move |d, _, _, c| {
+                        if d.editing_launch(epoch) {
+                            d.launch.write = write;
+                            c.notify();
+                        }
+                    }),
+                ),
+            );
+        }
         column()
             .w_full()
-            .max_w(px(580.))
+            .max_w(px(536.))
+            .flex_shrink_0()
+            .py_4()
             .gap_3()
             .text_size(px(13.))
             .child(
-                div()
-                    .text_size(px(24.))
+                column()
+                    .gap_1()
                     .mb_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("New conversation"),
-            )
-            .child(
-                line()
-                    .id("choose")
-                    .gap_2()
-                    .cursor_pointer()
-                    .py_2()
-                    .text_color(rgb(SOFT))
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child(icon("folder-open", 17.))
-                    .child(div().flex_1().truncate().child(folder))
-                    .child(icon("chevron-down", 14.))
-                    .on_click(cx.listener(|d, _, w, c| d.choose(false, w, c))),
-            )
-            .child(providers)
-            .child(
-                line()
-                    .gap_2()
                     .child(
                         div()
-                            .flex_1()
-                            .child(Input::new(&self.model).aria_label("Model identifier")),
+                            .text_size(px(23.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New conversation"),
                     )
                     .child(
-                        chip("effort", effort)
-                            .child(icon("chevrons-up-down", 13.))
-                            .on_click(cx.listener(|d, _, _, c| {
-                                let next = d
-                                    .efforts
-                                    .iter()
-                                    .position(|e| *e == d.launch.effort)
-                                    .map_or(0, |i| i + 1);
-                                d.launch.effort = d.efforts.get(next).cloned().unwrap_or_default();
-                                c.notify();
-                            })),
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child("Your first message starts a detached session."),
                     ),
             )
             .child(
+                column().gap_1p5().child(caption("Project folder")).child(
+                    line()
+                        .id("choose")
+                        .gap_2()
+                        .px_2p5()
+                        .h(px(36.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded_lg()
+                        .text_color(rgb(SOFT))
+                        .when(editable, |s| s.cursor_pointer().hover(|s| s.bg(rgb(HOVER))))
+                        .child(icon("folder-open", 16.))
+                        .when(!project.is_empty(), |s| {
+                            s.child(
+                                div()
+                                    .max_w(relative(0.45))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .child(project),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(!form.cwd.is_empty(), |s| s.text_color(rgb(MUTED)))
+                                .child(folder.clone()),
+                        )
+                        .child(icon("chevron-down", 14.))
+                        .tooltip(move |w, c| Tooltip::new(folder.clone()).build(w, c))
+                        .on_click(cx.listener(move |d, _, w, c| {
+                            if d.editing_launch(epoch) {
+                                d.choose(false, w, c)
+                            }
+                        })),
+                ),
+            )
+            .child(
+                column()
+                    .gap_1p5()
+                    .child(caption("Provider"))
+                    .child(providers),
+            )
+            .child(
                 line()
                     .gap_2()
                     .child(
-                        chip(
-                            "sandbox",
-                            if form.write {
-                                "Workspace write"
-                            } else {
-                                "Read only"
-                            },
-                        )
-                        .child(icon("chevrons-up-down", 13.))
-                        .on_click(cx.listener(|d, _, _, c| {
-                            d.launch.write = !d.launch.write;
-                            c.notify();
-                        })),
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(caption("Model"))
+                            .child(
+                                Input::new(&self.model)
+                                    .readonly(!editable)
+                                    .aria_label("Model identifier"),
+                            ),
                     )
-                    .child(
-                        div().text_color(rgb(MUTED)).child(
-                            self.provider()
-                                .map(|p| p.approval.clone())
-                                .unwrap_or_default(),
-                        ),
+                    .child(column().gap_1p5().child(caption("Effort")).child(effort)),
+            )
+            .child(
+                column()
+                    .gap_1p5()
+                    .child(caption("Sandbox"))
+                    .child(access)
+                    .when_some(
+                        self.provider().and_then(|p| {
+                            if form.write {
+                                Some(&p.approval)
+                            } else {
+                                p.read_approval.as_ref()
+                            }
+                        }),
+                        |s, approval| {
+                            s.child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .text_size(px(12.))
+                                    .child(format!("Provider approval · {approval}")),
+                            )
+                        },
                     ),
             )
     }
 
-    fn composer(&self, cx: &mut Context<Self>) -> Div {
-        let hold = self.hold();
-        let enabled = hold.is_none() && !self.draft.read(cx).value().trim().is_empty();
-        let mut area = column().w_full().max_w(px(776.)).gap_2().mb_4();
-        let mut top = line().gap_1().text_size(px(12.)).text_color(rgb(GOLD));
-        if self.uncertain.contains(&self.key()) {
-            top = top.child(
-                chip("reviewed", "I've reviewed delivery").on_click(cx.listener(|d, _, _, c| {
-                    d.uncertain.remove(&d.key());
-                    d.status.clear();
-                    c.notify();
-                })),
-            );
-        }
-        if let Some(message) = hold {
-            top = top.child(div().flex_1().child(message));
-        } else if !self.status.is_empty() {
-            let ok = self.status == "Submitted to broker";
-            top = top.child(
-                div()
-                    .flex_1()
-                    .max_h(px(68.))
-                    .overflow_hidden()
-                    .text_color(rgb(if ok { MUTED } else { GOLD }))
-                    .child(self.status.clone()),
-            );
-        }
-        if hold.is_some() || !self.status.is_empty() {
-            area = area.child(top);
-        }
-        let mut input = column()
-            .border_1()
-            .border_color(rgb(0x404044))
-            .bg(rgb(0x29292c))
-            .rounded(px(20.))
-            .px_3()
-            .pt_2()
-            .pb_2()
-            .gap_1();
-        if self.selected.is_none() && !self.launch.images.is_empty() {
-            let mut photos = line().id("photos").overflow_x_scroll().gap_2().py_1();
-            for (i, path) in self.launch.images.iter().cloned().enumerate() {
-                photos = photos.child(
-                    div()
-                        .id(("photo", i))
-                        .rounded_lg()
-                        .size(px(72.))
-                        .overflow_hidden()
-                        .relative()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .child(img(path).size_full().object_fit(ObjectFit::Cover))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_1()
-                                .right_1()
-                                .bg(rgb(BG))
+    fn attachments(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let epoch = self.epoch;
+        let editable = self.editing_launch(epoch);
+        let mut photos = line().id("photos").overflow_x_scroll().gap_2().py_1();
+        for (i, path) in self.launch.images.iter().cloned().enumerate() {
+            let hint = path.display().to_string();
+            let name = basename(&path);
+            photos = photos.child(
+                line()
+                    .id(("photo", i))
+                    .rounded_lg()
+                    .gap_1p5()
+                    .p_1()
+                    .bg(rgb(BG))
+                    .flex_shrink_0()
+                    .child(
+                        img(path.clone())
+                            .size(px(38.))
+                            .rounded_md()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(112.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(SOFT))
+                            .child(name),
+                    )
+                    .tooltip(move |w, c| Tooltip::new(hint.clone()).build(w, c))
+                    .when(editable, |s| {
+                        s.child(
+                            line()
+                                .id("remove")
+                                .justify_center()
+                                .size(px(24.))
                                 .rounded_full()
-                                .p_1()
-                                .child(icon("x", 12.)),
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(SELECT)))
+                                .child(icon("x", 13.))
+                                .tooltip(|w, c| Tooltip::new("Remove image").build(w, c))
+                                .on_click(cx.listener(move |d, _, w, c| {
+                                    if d.editing_launch(epoch) {
+                                        d.launch.images.retain(|p| p != &path);
+                                        d.draft.update(c, |f, c| f.focus(w, c));
+                                        c.notify();
+                                    }
+                                })),
                         )
+                    }),
+            );
+        }
+        photos
+    }
+
+    fn composer(&self, cx: &mut Context<Self>) -> Div {
+        let epoch = self.epoch;
+        let key = self.key();
+        let pending_here = self.pending.as_ref().map(|p| p.key == key);
+        let uncertain = self.uncertain.contains(&key);
+        let draft = self.draft.read(cx).value();
+        let state = chat::Composer::new(
+            self.hold(),
+            self.selected.is_some() && self.session().is_none_or(|s| s.hold().is_some()),
+            pending_here,
+            uncertain,
+            self.online(),
+            &draft,
+        );
+        let mut area = column().w_full().max_w(px(chat::MEASURE)).gap_2().mb_4();
+        if self.status == "Submitted to broker" {
+            if state.hold.is_none() && draft.is_empty() {
+                area = area.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child(self.status.clone()),
+                );
+            }
+        } else if !self.status.is_empty() {
+            area = area.child(
+                chat::notice("status", &self.status).child(
+                    line()
+                        .id("dismiss")
+                        .size(px(25.))
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(SELECT)))
+                        .child(icon("x", 13.))
+                        .tooltip(|w, c| Tooltip::new("Dismiss details").build(w, c))
                         .on_click(cx.listener(move |d, _, _, c| {
-                            if i < d.launch.images.len() {
-                                d.launch.images.remove(i);
+                            if d.epoch == epoch {
+                                d.status.clear();
+                                c.notify();
                             }
-                            c.notify();
+                        })),
+                ),
+            );
+        }
+        if let Some(reason) = state.hold {
+            let reason = if state.can_review && self.selected.is_none() {
+                "Delivery uncertain. Check Fleet for the new conversation before retrying."
+            } else {
+                reason
+            };
+            let waiting = pending_here.is_some();
+            let glyph = if waiting {
+                "clock"
+            } else if uncertain {
+                "circle-alert"
+            } else if self.selected.is_none() && self.online() {
+                "chevron-up"
+            } else {
+                "lock-keyhole"
+            };
+            let mut hold = line()
+                .gap_2()
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .text_color(rgb(if waiting || state.read_only {
+                    SOFT
+                } else {
+                    GOLD
+                }))
+                .child(icon(glyph, 14.))
+                .child(div().flex_1().min_w_0().child(reason));
+            if state.can_review {
+                hold = hold.child(
+                    chip("reviewed", "I checked delivery")
+                        .tooltip(|w, c| {
+                            Tooltip::new("Allow another attempt without sending").build(w, c)
+                        })
+                        .on_click(cx.listener(move |d, _, w, c| {
+                            if d.epoch == epoch
+                                && d.online()
+                                && d.pending.is_none()
+                                && d.uncertain.remove(&key)
+                            {
+                                d.status.clear();
+                                d.draft.update(c, |f, c| f.focus(w, c));
+                                c.notify();
+                            }
                         })),
                 );
             }
-            input = input.child(photos);
+            area = area.child(hold);
         }
+        let mut input = column()
+            .border_1()
+            .border_color(rgb(if uncertain {
+                GOLD
+            } else if state.read_only {
+                LINE
+            } else {
+                0x414146
+            }))
+            .bg(rgb(if state.read_only { 0x1c1c1f } else { 0x242427 }))
+            .rounded(px(18.))
+            .px_3()
+            .py_2()
+            .gap_1()
+            .text_size(px(15.))
+            .line_height(px(22.));
         let mut controls = line().gap_2().text_size(px(12.)).text_color(rgb(SOFT));
-        if self.selected.is_none() && self.provider().is_some_and(|p| p.images) {
-            controls = controls.child(tool(
-                "attach",
-                "plus",
-                "Add images to first prompt",
-                false,
-                cx,
-                |d, w, c| d.choose(true, w, c),
-            ));
+        if self.selected.is_none() {
+            let count = self.launch.images.len();
+            if count > 0 {
+                input = input.child(self.attachments(cx));
+                controls = controls.child(format!("{count}/{}", chat::IMAGE_LIMIT));
+            }
+            if self.provider().is_some_and(|p| p.images)
+                && count < chat::IMAGE_LIMIT
+                && !state.read_only
+            {
+                controls = controls.child(tool(
+                    "attach",
+                    "plus",
+                    "Add images to the first message · PNG, JPEG or WebP",
+                    false,
+                    cx,
+                    |d, w, c| d.choose(true, w, c),
+                ));
+            }
         }
         let meta = self
             .session()
             .map(|s| s.identity.clone())
-            .unwrap_or_else(|| self.provider().map(|p| p.label.clone()).unwrap_or_default());
-        controls = controls.child(div().flex_1().truncate().child(meta)).child(
-            line()
-                .id("send")
-                .justify_center()
-                .rounded_full()
-                .size(px(30.))
-                .flex_shrink_0()
-                .bg(rgb(if enabled { TEXT } else { 0x464649 }))
-                .text_color(rgb(if enabled { BG } else { 0xa0a0a5 }))
-                .when(enabled, |s| s.cursor_pointer().hover(|s| s.bg(rgb(MINT))))
-                .child(icon("arrow-up", 18.).text_color(rgb(if enabled { BG } else { 0xbcbcc2 })))
-                .tooltip(|w, c| Tooltip::new("Send  ↵    New line  ⇧↵").build(w, c))
-                .on_click(cx.listener(|d, _, _, c| d.send(c))),
-        );
+            .unwrap_or_else(|| {
+                if self.selected.is_none() {
+                    self.provider()
+                        .map(|p| p.label.clone())
+                        .unwrap_or_else(|| "⇧↵ for a new line".into())
+                } else {
+                    "Session unavailable".into()
+                }
+            });
+        let enabled = state.can_send;
+        let hint = state.hold.unwrap_or(if enabled {
+            "Send  ↵     New line  ⇧↵"
+        } else {
+            "Write a message to send"
+        });
+        controls = controls
+            .child(
+                div()
+                    .id("composer-meta")
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_color(rgb(MUTED))
+                    .child(meta.clone())
+                    .tooltip(move |w, c| {
+                        Tooltip::new(format!("{meta}   ·   Focus message  ⌘L")).build(w, c)
+                    })
+                    .on_click(cx.listener(|d, _, w, c| d.draft.update(c, |f, c| f.focus(w, c)))),
+            )
+            .when(!self.events.is_empty(), |s| {
+                s.child(tool(
+                    "latest",
+                    "arrow-down",
+                    "Jump to latest and follow new messages",
+                    false,
+                    cx,
+                    |d, _, _| {
+                        d.transcript.set_follow_mode(FollowMode::Tail);
+                    },
+                ))
+            })
+            .child(
+                line()
+                    .id("send")
+                    .justify_center()
+                    .rounded_full()
+                    .size(px(32.))
+                    .flex_shrink_0()
+                    .bg(rgb(if enabled { TEXT } else { 0x3c3c40 }))
+                    .child(
+                        icon(
+                            if pending_here == Some(true) {
+                                "clock"
+                            } else {
+                                "arrow-up"
+                            },
+                            18.,
+                        )
+                        .text_color(rgb(if enabled { BG } else { MUTED })),
+                    )
+                    .tooltip(move |w, c| Tooltip::new(hint).build(w, c))
+                    .when(enabled, |s| {
+                        s.cursor_pointer()
+                            .hover(|s| s.bg(rgb(MINT)))
+                            .on_click(cx.listener(move |d, _, w, c| {
+                                if d.epoch == epoch {
+                                    d.send(c);
+                                    d.draft.update(c, |f, c| f.focus(w, c));
+                                }
+                            }))
+                    }),
+            );
         area.child(
             input
+                // Textarea emits PressEnter and propagates the action on
+                // submit. Consume it before macOS can also insert a newline
+                // into a held or pending draft. Shift-Return stays in the field.
+                .on_action(|_: &gpui_component::input::Enter, _, c| c.stop_propagation())
                 .child(
                     Textarea::new(&self.draft)
                         .appearance(false)
                         .bordered(false)
                         .aria_label("Message")
-                        .readonly(self.pending.is_some()),
+                        .readonly(state.read_only),
                 )
                 .child(controls),
         )
@@ -760,103 +755,27 @@ impl Deck {
         let Some(event) = self.events.get(index) else {
             return div().into_any_element();
         };
-        let user = event.kind == "prompt" && event.source == "human";
-        let time = event.time.get(11..16).unwrap_or_default();
-        let mut outer = column().w_full().items_center().px_4().pt_3().pb_2();
-        if event.kind == "lifecycle" {
-            return outer
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(MUTED))
-                        .child(format!("{}  ·  {} UTC", event.text, time)),
-                )
-                .into_any_element();
-        }
-        let mut body = column()
-            .w_full()
-            .max_w(px(744.))
-            .gap_2()
-            .when(user, |s| s.items_end());
-        let label = if user {
-            "You".into()
-        } else if event.kind == "turn" && event.source == "provider" {
-            self.session()
-                .map(|s| s.provider.clone())
-                .unwrap_or_else(|| "Provider".into())
-        } else {
-            format!("{} · {}", event.source, event.kind)
-        };
-        let title = if event.transport.as_deref() == Some("terminal-replay-fallback") {
-            format!("{label} · Terminal replay")
-        } else {
-            label
-        };
-        let text = event.text.clone();
-        let copy = text.clone();
-        body = body.child(
-            line()
-                .gap_2()
-                .text_size(px(12.))
-                .text_color(rgb(MUTED))
-                .when(!user, |s| {
-                    s.child(
-                        div()
-                            .text_color(rgb(MINT))
-                            .child(icon("terminal", 15.).text_color(rgb(MINT))),
-                    )
-                })
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(SOFT))
-                        .child(title),
-                )
-                .child(format!("{time} UTC"))
-                .child(
-                    div()
-                        .id(("copy", index))
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(rgb(TEXT)))
-                        .child(icon("copy", 13.))
-                        .tooltip(|w, c| Tooltip::new("Copy message").build(w, c))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        }),
-                ),
-        );
-        let content = TextView::markdown(event.id.clone(), text)
-            .selectable(true)
-            .scrollable(false)
-            .image_source(|_| ImageSource::from(SharedString::from("icons/image.svg")))
-            .on_link_click(|url, _, _, cx| {
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    cx.open_url(url);
-                }
-            });
-        body = body.child(
-            div()
-                .text_size(px(15.))
-                .line_height(px(24.))
-                .min_w_0()
-                .when(user, |s| {
-                    s.bg(rgb(0x252528))
-                        .rounded(px(17.))
-                        .max_w(relative(0.88))
-                        .px_4()
-                        .py_2p5()
-                })
-                .when(!user, |s| s.w_full())
-                .child(content),
-        );
-        outer = outer.child(body);
-        outer.into_any_element()
+        let provider = self
+            .session()
+            .map(|s| {
+                self.providers
+                    .iter()
+                    .find(|p| p.id == s.provider)
+                    .map(|p| p.label.as_str())
+                    .unwrap_or(&s.provider)
+            })
+            .unwrap_or("Provider");
+        let previous = index.checked_sub(1).and_then(|i| self.events.get(i));
+        chat::message(event, previous, provider, self.epoch)
     }
+
     fn center(&mut self, cx: &mut Context<Self>) -> Div {
-        let s = self.session();
-        let title = s.map(|s| s.name.clone()).unwrap_or_else(|| {
+        let session = self.session();
+        let title = session.map(|s| s.name.clone()).unwrap_or_else(|| {
             if self.selected.is_some() {
                 "Session unavailable"
+            } else if !self.initialized {
+                "Cyberdeck"
             } else {
                 "New conversation"
             }
@@ -870,31 +789,78 @@ impl Deck {
                 "Show Fleet  ⌘B",
                 false,
                 cx,
-                |d, _, _| d.sidebar = true,
+                Self::toggle_fleet,
             ));
         }
-        header = header
+        let mut heading = column()
+            .id("chat-title")
+            .min_w_0()
+            .max_w(relative(0.56))
+            .tooltip({
+                let title = title.clone();
+                move |w, c| Tooltip::new(title.clone()).build(w, c)
+            })
             .child(
                 div()
-                    .max_w(relative(0.56))
                     .truncate()
                     .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
-            )
-            .child(drag());
-        if let Some(s) = s
+            );
+        if let Some(s) = session {
+            let status: &str = if !self.online() {
+                self.connection.label()
+            } else if self.loading {
+                "Loading history…"
+            } else {
+                &s.status
+            };
+            heading = heading.child(
+                div()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(rgb(mood(status)))
+                    .child(status.to_owned()),
+            );
+        }
+        header = header.child(heading).child(drag());
+        if let Some(s) = session
             && s.unread
+            && self.online()
         {
-            header=header.child(tool("read","mail-open","Mark reply as read",false,cx,|d,_,_|{
-                if let Some(s)=d.session(){let _=d.pipe.try_send(json!({"kind":"read","id":s.id,"turns":s.turns,"generation":s.generation}));}
-            }));
+            let epoch = self.epoch;
+            let (turns, generation) = (s.turns, s.generation);
+            header = header.child(tool(
+                "read",
+                "mail-open",
+                "Mark reply as read",
+                false,
+                cx,
+                move |d, _, _| {
+                    if d.online()
+                        && d.epoch == epoch
+                        && let Some(s) = d.session()
+                        && s.unread
+                        && (s.turns, s.generation) == (turns, generation)
+                    {
+                        let read = json!({
+                            "kind": "read",
+                            "id": s.id,
+                            "turns": turns,
+                            "generation": generation,
+                        });
+                        if d.pipe.try_send(read).is_err() {
+                            d.status = "Couldn’t mark the reply as read. Try again.".into();
+                        }
+                    }
+                },
+            ));
         }
         header = header
             .child(tool(
                 "compact",
                 "message-square",
-                "Conversation  ⌘1",
+                "Compact Fleet  ⌘1",
                 !self.wide && self.sidebar,
                 cx,
                 |d, w, c| d.layout(false, d.files, w, c),
@@ -921,37 +887,37 @@ impl Deck {
             .flex_1()
             .overflow_hidden()
             .child(header);
-        let warning = if !self.online {
-            &self.diagnostic
-        } else if !self.history_error.is_empty() || self.sidebar {
-            &self.history_error
-        } else {
-            &self.notice
+        let (warning, action) = match &self.connection {
+            Connection::Connecting => ("", None),
+            Connection::Closed(message) => (message.as_str(), Some("Reconnect  ⌘R")),
+            Connection::Offline(message) => (message.as_str(), None),
+            Connection::Online if !self.history_error.is_empty() => {
+                (self.history_error.as_str(), Some("Reload  ⌘R"))
+            }
+            Connection::Online if !self.sidebar => (self.notice.as_str(), None),
+            Connection::Online => ("", None),
         };
         if !warning.is_empty() {
-            center = center.child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .text_size(px(12.))
-                    .text_color(rgb(GOLD))
-                    .child(warning.clone()),
-            );
-        }
-        if self.selected.is_none() {
+            let notice = chat::notice("connection", warning)
+                .max_w(px(chat::MEASURE))
+                .when_some(action, |s, action| {
+                    s.child(
+                        chip("reload-adapter", action)
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|d, _, w, c| d.reload(w, c))),
+                    )
+                });
             center = center.child(
                 column()
-                    .id("launch")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_h_0()
                     .items_center()
-                    .justify_center()
-                    .px_5()
-                    .child(self.launch_form(cx)),
+                    .flex_shrink_0()
+                    .px_4()
+                    .pt_2()
+                    .child(notice),
             );
-        } else if self.events.is_empty() {
-            center = center.child(
+        }
+        if !self.initialized {
+            return center.child(
                 column()
                     .flex_1()
                     .items_center()
@@ -959,7 +925,52 @@ impl Deck {
                     .gap_3()
                     .text_color(rgb(MUTED))
                     .child(icon("messages-square", 27.))
-                    .child(if self.loading {
+                    .child(match &self.connection {
+                        Connection::Closed(_) => "Reconnect to load conversations",
+                        Connection::Offline(_) => "Waiting for the broker…",
+                        _ if self.restoring() => "Restoring last conversation…",
+                        _ => "Connecting to Cyberdeck…",
+                    })
+                    .child(
+                        div()
+                            .id("new-while-offline")
+                            .cursor_pointer()
+                            .text_color(rgb(MINT))
+                            .hover(|s| s.underline())
+                            .child("New conversation   ⌘N")
+                            .on_click(cx.listener(|d, _, w, c| d.new_chat(w, c))),
+                    ),
+            );
+        }
+        if self.selected.is_none() {
+            // Shrink the spacers before the form so the top remains reachable in
+            // a short window, including with attachments and an eight-line draft.
+            center = center.child(
+                column()
+                    .id("launch")
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .px_4()
+                    .child(div().flex_1())
+                    .child(self.launch_form(cx))
+                    .child(div().flex_1()),
+            );
+        } else if self.events.is_empty() {
+            center = center.child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .text_color(rgb(MUTED))
+                    .child(icon("messages-square", 24.))
+                    .child(if !self.online() || !self.history_error.is_empty() {
+                        "History unavailable"
+                    } else if self.loading {
                         "Loading conversation…"
                     } else {
                         "No recorded messages"
@@ -986,6 +997,8 @@ impl Deck {
         )
     }
 }
+
+mod chat;
 
 impl Deck {
     fn divider(&self, edge: Edge, x: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1031,20 +1044,34 @@ impl Render for Deck {
             .text_color(rgb(TEXT))
             .text_size(px(14.))
             .font_family(".AppleSystemUIFont")
+            .track_focus(&self.focus)
+            .on_action(|_: &CloseWindow, w, _| w.remove_window())
+            .on_action(|_: &Minimize, w, _| w.minimize_window())
+            .on_action(|_: &Zoom, w, _| w.zoom_window())
+            .on_action(|_: &FullScreen, w, _| w.toggle_fullscreen())
+            .on_action(cx.listener(|d, _: &Reload, w, c| d.reload(w, c)))
+            .on_action(cx.listener(|d, _: &ResetSizes, _, c| {
+                d.split = split::Split::default();
+                d.transcript.remeasure();
+                c.notify();
+            }))
             .on_action(cx.listener(|d, _: &NewChat, w, c| d.new_chat(w, c)))
             .on_action(cx.listener(|d, _: &Find, w, c| d.search(w, c)))
+            .on_action(cx.listener(|d, _: &FindFile, w, c| d.find_file(w, c)))
             .on_action(cx.listener(|d, _: &Compact, w, c| d.layout(false, d.files, w, c)))
             .on_action(cx.listener(|d, _: &Wide, w, c| d.layout(true, d.files, w, c)))
             .on_action(cx.listener(|d, _: &ToggleFiles, w, c| d.toggle_files(w, c)))
-            .on_action(cx.listener(|d, _: &ToggleFleet, _, c| {
-                d.sidebar = !d.sidebar;
-                c.notify();
-            }))
+            .on_action(cx.listener(|d, _: &ToggleChanges, w, c| d.toggle_changes(w, c)))
+            .on_action(cx.listener(|d, _: &ToggleFleet, w, c| d.toggle_fleet(w, c)))
             .on_action(cx.listener(|d, _: &Next, w, c| d.step(1, w, c)))
             .on_action(cx.listener(|d, _: &Previous, w, c| d.step(-1, w, c)))
-            .on_action(
-                cx.listener(|d, _: &FocusComposer, w, c| d.draft.update(c, |f, c| f.focus(w, c))),
-            )
+            .on_action(cx.listener(|d, _: &FocusComposer, w, c| {
+                if d.initialized {
+                    d.draft.update(c, |f, c| f.focus(w, c));
+                } else {
+                    d.new_chat(w, c);
+                }
+            }))
             .when(self.sidebar, |s| s.child(self.rail(widths.left, cx)))
             .child(self.center(cx))
             .when(self.files, |s| s.child(self.workspace(widths.right, w, cx)))
@@ -1066,8 +1093,9 @@ impl Render for Deck {
                             } else {
                                 let share =
                                     f32::from(e.position.x) / f32::from(w.viewport_size().width);
+                                // List invalidates its height cache on width changes.
+                                // Avoid a full transcript walk on every mouse move.
                                 d.split.change(edge, d.wide, d.files, Some(share));
-                                d.transcript.remeasure();
                             }
                             c.notify();
                         }))

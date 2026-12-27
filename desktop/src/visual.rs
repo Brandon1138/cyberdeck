@@ -3,7 +3,12 @@
 use super::*;
 use std::time::Duration;
 
+mod stages;
+#[cfg(test)]
+mod tests;
+
 fn key(key: &'static str, w: &mut Window, cx: &mut App) {
+    draw_frame(w, cx);
     w.dispatch_event(
         PlatformInput::KeyDown(KeyDownEvent {
             keystroke: Keystroke::parse(key).unwrap(),
@@ -13,8 +18,25 @@ fn key(key: &'static str, w: &mut Window, cx: &mut App) {
         cx,
     );
 }
-fn capture(name: &str, w: &mut Window) {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/proof");
+// Metal snapshots use GPUI's last completed scene. An occluded window
+// may skip display-link ticks for the entire test. Draw outside the Deck
+// update, both to flush layout and to hit-test the correct frame.
+fn draw_frame(w: &mut Window, cx: &mut App) {
+    w.refresh();
+    w.draw(cx).clear(cx);
+}
+
+fn capture(name: &str, cx: &mut AsyncWindowContext) {
+    cx.update(draw_frame).unwrap();
+    cx.update(|w, c| {
+        draw_frame(w, c);
+        save_frame(name, w);
+    })
+    .unwrap();
+}
+
+fn save_frame(name: &str, w: &mut Window) {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/proof-phase2");
     std::fs::create_dir_all(&dir).unwrap();
     let image = w
         .render_to_image()
@@ -47,6 +69,7 @@ pub fn start(window: &Window, cx: &mut Context<Deck>) {
             .starts_with("cd-desk-")
     );
     assert!(dir.join("alive").is_file());
+    let dir = dir.to_owned();
     cx.spawn_in(window, async move |view, cx| {
         for n in 0..180 {
             cx.background_executor()
@@ -71,6 +94,10 @@ pub fn start(window: &Window, cx: &mut Context<Deck>) {
                 break;
             }
         }
+        if stages::run(&stage, &view, &dir, cx).await {
+            cx.update(|w, c| key("cmd-q", w, c)).unwrap();
+            return;
+        }
         let sequence = if stage == "reopen" {
             vec!["reopened"]
         } else {
@@ -80,6 +107,7 @@ pub fn start(window: &Window, cx: &mut Context<Deck>) {
                 "wide-files",
                 "fleet",
                 "new",
+                "configured",
                 "reply",
                 "closing",
             ]
@@ -96,7 +124,7 @@ pub fn start(window: &Window, cx: &mut Context<Deck>) {
                 cx.update(|w, c| key(shortcut, w, c)).unwrap();
             }
             view.update_in(cx, |v, w, c| {
-                assert!(v.online, "{} {}", v.diagnostic, v.status);
+                assert!(v.online(), "{} {}", v.connection.detail(), v.status);
                 match name {
                     "workspace" => {
                         assert!(v.files && !v.wide);
@@ -110,6 +138,14 @@ pub fn start(window: &Window, cx: &mut Context<Deck>) {
                     "wide-files" => assert!(v.files && v.wide),
                     "fleet" => assert!(!v.files && v.wide),
                     "new" => assert!(v.selected.is_none()),
+                    "configured" => {
+                        assert!(v.selected.is_none() && v.efforts.iter().any(|e| e == "high"));
+                        v.launch.provider = "codex".into();
+                        assert!(v.provider().unwrap().read_approval.is_some());
+                        v.launch.effort = "high".into();
+                        v.model.update(c, |f, c| f.set_value("gpt-5.6-sol", w, c));
+                        assert!(v.hold().is_none() && !v.launch.write);
+                    }
                     "reply" => {
                         let id = v
                             .sessions
@@ -126,6 +162,9 @@ pub fn start(window: &Window, cx: &mut Context<Deck>) {
                         });
                     }
                     "closing" => {
+                        v.layout(true, true, w, c);
+                        v.split.change(Edge::Fleet, true, true, Some(0.30));
+                        v.split.change(Edge::Workspace, true, true, Some(0.62));
                         let worker = v
                             .sessions
                             .values()
@@ -170,39 +209,44 @@ pub fn start(window: &Window, cx: &mut Context<Deck>) {
                     }
                 }
             }
-            view.update_in(cx, |v, w, _| {
-                match name {
-                    "conversation" => assert!(
-                        v.events.iter().any(|e| e.kind == "turn"),
-                        "{}",
-                        v.history_error
-                    ),
-                    "workspace" => assert!(v.inspector.editor.is_some(), "{}", v.inspector.error),
-                    "reply" => assert!(
+            view.update_in(cx, |v, _, _| match name {
+                "conversation" => assert!(
+                    v.events.iter().any(|e| e.kind == "turn"),
+                    "{}",
+                    v.history_error
+                ),
+                "workspace" => assert!(v.inspector.editor.is_some(), "{}", v.inspector.error),
+                "reply" => assert!(
+                    v.events
+                        .iter()
+                        .any(|e| e.kind == "turn" && e.text.contains("Hello from GPUI")),
+                    "{} {:?}",
+                    v.status,
+                    v.hold()
+                ),
+                "closing" => assert_eq!(v.status, "Submitted to broker"),
+                "reopened" => {
+                    assert!(v.sidebar && v.wide && v.files);
+                    let (fleet, workspace) = v.split.fractions();
+                    assert_eq!(fleet[3], Some(0.30));
+                    assert_eq!(workspace, Some(1.0 - 0.62));
+                    assert_eq!(v.session().unwrap().name, "Review the example");
+                    assert!(
                         v.events
                             .iter()
-                            .any(|e| e.kind == "turn" && e.text.contains("Hello from GPUI")),
-                        "{} {:?}",
-                        v.status,
-                        v.hold()
-                    ),
-                    "closing" => assert_eq!(v.status, "Submitted to broker"),
-                    "reopened" => {
-                        assert_eq!(v.session().unwrap().name, "Review the example");
-                        assert!(
-                            v.events
-                                .iter()
-                                .any(|e| e.kind == "turn" && e.text.contains("slow native quit"))
-                        );
-                        assert!(!v.events.iter().any(|e| e.text.contains("Hello from GPUI")));
-                    }
-                    _ => {}
+                            .any(|e| e.kind == "turn" && e.text.contains("slow native quit"))
+                    );
+                    assert!(!v.events.iter().any(|e| e.text.contains("Hello from GPUI")));
                 }
-                if name != "closing" {
-                    capture(name, w);
-                }
+                _ => {}
             })
             .unwrap();
+            if name != "closing" {
+                capture(name, cx);
+            }
+            if name == "fleet" {
+                stages::fleet_density(&view, cx);
+            }
             if name == "closing" || name == "reopened" {
                 cx.update(|w, c| key("cmd-q", w, c)).unwrap();
             }

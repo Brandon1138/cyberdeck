@@ -26,8 +26,12 @@ export async function fixture(){
   for(const name of ["codex","node"])writeFileSync(at("bin",name),"#!"+process.execPath+"\n"+readFileSync(new URL("./provider.cjs",import.meta.url),"utf8"),{mode:0o700});
   const broker=at("dist/native/cyberdeck-broker");
   copyFileSync(resolve(repo,"native/target/debug/cyberdeck-broker"),broker);
-  const child=spawn(broker,["--socket-path",socket,"--state-dir",at("state")],{cwd:root,env,stdio:["ignore","ignore","inherit"]});
-  const exited=once(child,"exit");
+  let child,exited;
+  const start=()=>{
+    child=spawn(broker,["--socket-path",socket,"--state-dir",at("state")],{cwd:root,env,stdio:["ignore","ignore","inherit"]});
+    exited=once(child,"exit");
+  };
+  start();
   const rpc=(method,params={})=>new Promise((done,fail)=>{
     const c=createConnection(socket);let buffer="";
     c.setTimeout(15000,()=>c.destroy(Error("timeout")));
@@ -41,13 +45,20 @@ export async function fixture(){
       }
     });
   });
-  const close=async()=>{
+  // Stops only the broker this fixture spawned. Its state directory survives.
+  const stop=async()=>{
     if(child.exitCode===null && !child.signalCode)child.kill("SIGTERM");
-    await exited;rmSync(root,{recursive:true,force:true});
+    await exited;
   };
+  const online=()=>until("private broker",async()=>{
+    if(child.exitCode!==null || child.signalCode)throw Error("Private broker exited early");
+    return existsSync(socket)&&(await rpc("broker.status").catch(()=>null))?.pid===child.pid;
+  });
+  const restart=async()=>{await stop();start();await online();};
+  const close=async()=>{await stop();rmSync(root,{recursive:true,force:true});};
   const cli=(...args)=>execFileSync(process.execPath,[join(repo,"dist/src/cli.js"),...args],{env,cwd:root,encoding:"utf8",timeout:90000}).trim();
   try{
-    await until("private broker",async()=>existsSync(socket)&&(await rpc("broker.status").catch(()=>null))?.pid===child.pid);
+    await online();
     const cwd=at("Example");
     const plan=["--provider","codex","--cwd",cwd,"--model","gpt-5.6-sol","--effort","high","--sandbox","read-only"];
     const id=cli("start",...plan,"--name","Workspace tour");
@@ -55,7 +66,18 @@ export async function fixture(){
     const worker=cli("delegate","--parent",id,...plan,"--name","Review the example");
     cli("send","--when-ready","1",id,"Give me a workspace tour.");
     const release=()=>writeFileSync(at("release"),"");
-    return {root,at,id,worker,cli,rpc,env,socket,cwd,close,release};
+    const approve=()=>writeFileSync(at("approve"),"");
+    const inbox=()=>existsSync(at("inbox"))?readFileSync(at("inbox"),"utf8").trim().split("\n").map(s=>JSON.parse(s)):[];
+    const turns=async sessionId=>{
+      const found=[];
+      for(let afterCursor=0;;){
+        const page=await rpc("thread.read",{sessionId,afterCursor,limit:100});
+        found.push(...page.events.filter(e=>e.kind==="turn"));
+        if(page.events.length<100)return found;
+        afterCursor=page.nextCursor;
+      }
+    };
+    return {root,at,id,worker,cli,rpc,env,socket,cwd,close,release,approve,inbox,turns,stop,restart};
   }catch(e){await close();throw e;}
 }
 if(process.argv[1]===fileURLToPath(import.meta.url)){

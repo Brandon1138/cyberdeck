@@ -18,6 +18,16 @@ pub struct Widths {
 }
 
 impl Split {
+    pub fn restore(fleet: [Option<f32>; 4], workspace: Option<f32>) -> Self {
+        Self {
+            dragging: None,
+            fleet,
+            workspace,
+        }
+    }
+    pub fn fractions(&self) -> ([Option<f32>; 4], Option<f32>) {
+        (self.fleet, self.workspace)
+    }
     pub fn widths(&self, width: f32, sidebar: bool, wide: bool, files: bool) -> Widths {
         let minimum = if sidebar { 204. } else { 0. };
         let chat = 306.;
@@ -43,6 +53,7 @@ impl Split {
         Widths { left, right }
     }
     pub fn change(&mut self, edge: Edge, wide: bool, files: bool, share: Option<f32>) {
+        let share = share.filter(|s| s.is_finite()).map(|s| s.clamp(0., 1.));
         match edge {
             Edge::Fleet => self.fleet[wide as usize * 2 + files as usize] = share,
             Edge::Workspace => self.workspace = share.map(|x| 1. - x),
@@ -76,5 +87,47 @@ mod tests {
             }
         }
         assert_eq!(split.widths(1000., true, true, false).left, 490.);
+    }
+    #[test]
+    fn restored_fractions_survive_a_small_window() {
+        let mut split = Split::default();
+        split.change(Edge::Fleet, false, true, Some(0.25));
+        split.change(Edge::Fleet, true, false, Some(0.75));
+        split.change(Edge::Workspace, false, true, Some(0.5));
+        let (fleet, workspace) = split.fractions();
+        assert_eq!(fleet, [None, Some(0.25), Some(0.75), None]);
+        assert_eq!(workspace, Some(0.5));
+
+        let restored = Split::restore(fleet, workspace);
+        assert!(restored.dragging.is_none());
+        assert_eq!(restored.widths(860., true, true, false).left, 554.);
+        assert_eq!(restored.widths(2000., true, true, false).left, 1500.);
+        assert_eq!(restored.widths(2000., true, false, true).right, 1000.);
+        assert_eq!(restored.fractions(), (fleet, workspace));
+    }
+
+    #[test]
+    fn drag_limits_do_not_leak_into_other_layouts() {
+        let mut split = Split::default();
+        for (i, (wide, files)) in [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            split.change(Edge::Fleet, wide, files, Some(0.2 + i as f32 * 0.02));
+        }
+        let (before, _) = split.fractions();
+        split.change(Edge::Fleet, true, true, None);
+        let (after, _) = split.fractions();
+        assert_eq!(&after[..3], &before[..3]);
+        assert_eq!(after[3], None);
+        split.change(Edge::Workspace, false, true, Some(-0.2));
+        assert_eq!(split.fractions().1, Some(1.));
+        split.change(Edge::Workspace, false, true, Some(f32::NAN));
+        assert_eq!(split.fractions().1, None);
+        for width in [860., 1024., 1280., 1512., 2880.] {
+            let hidden = split.widths(width, false, false, true);
+            assert_eq!(hidden.left, 0.);
+            assert!(width - hidden.right >= 305.99);
+        }
     }
 }

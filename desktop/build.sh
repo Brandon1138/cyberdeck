@@ -8,38 +8,59 @@ esbuild="$("$node_bin" -p 'require.resolve("esbuild/bin/esbuild", {paths:[requir
 target="desktop/target"
 out="$target"
 profile=debug
-args=()
-case "${1:-}" in
-  --release) profile=release; args+=(--release) ;;
-  --visual-test) out="$target/test"; args+=(--features visual-test) ;;
-  "") ;;
-  *) echo "Usage: $0 [--release|--visual-test]" >&2; exit 2 ;;
-esac
+args=(--locked -j 2)
+usage() { echo "Usage: $0 [--release|--visual-test] [--offline]" >&2; exit 2; }
+for arg in "$@"; do
+  case "$arg" in
+    --offline) args+=(--offline) ;;
+    --release)
+      [[ "$out" == "$target" && "$profile" == debug ]] || usage
+      profile=release
+      args+=(--release) ;;
+    --visual-test)
+      [[ "$out" == "$target" && "$profile" == debug ]] || usage
+      out="$target/test"
+      args+=(--features visual-test) ;;
+    *) usage ;;
+  esac
+done
 mkdir -p "$out"
 "$esbuild" desktop/adapter.mjs --platform=node --format=esm --bundle --outfile="$out/adapter.mjs"
-cargo +1.100.0 build --manifest-path desktop/Cargo.toml --locked ${args[@]+"${args[@]}"}
+cargo +1.100.0 build --manifest-path desktop/Cargo.toml "${args[@]}"
 bundle="$out/Cyberdeck Desktop.app/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
-cp desktop/Info.plist "$bundle/Info.plist"
+cp -X desktop/Info.plist "$bundle/Info.plist"
 if [[ "$out" != "$target" ]]; then
   plutil -replace CFBundleIdentifier -string com.brandon1138.cyberdeck.desktop.test "$bundle/Info.plist"
 fi
-cp "$target/$profile/cyberdeck-desktop" "$bundle/MacOS/cyberdeck-desktop"
-cp "$out/adapter.mjs" LICENSE NOTICE desktop/LICENSE-LUCIDE "$bundle/Resources/"
-cp "$node_bin" "$bundle/Resources/node"
+cp -X "$target/$profile/cyberdeck-desktop" "$bundle/MacOS/cyberdeck-desktop"
+cp -X "$out/adapter.mjs" LICENSE NOTICE desktop/LICENSE-LUCIDE "$bundle/Resources/"
+cp -X "$node_bin" "$bundle/Resources/node"
 node_license="$(dirname "$node_bin")/../LICENSE"
-if [[ -f "$node_license" ]]; then cp "$node_license" "$bundle/Resources/Node-LICENSE"; fi
-icons="$out/Cyberdeck.iconset"
-mkdir -p "$icons"
-for n in 16 32 128 256 512; do
-  for scale in 1 2; do
-    suffix=""
-    if [[ $scale = 2 ]]; then suffix="@2x"; fi
-    sips -z "$((n*scale))" "$((n*scale))" src/client/assets/cyberpunk-prompt.png --out "$icons/icon_${n}x${n}${suffix}.png" >/dev/null
+if [[ -f "$node_license" ]]; then cp -X "$node_license" "$bundle/Resources/Node-LICENSE"; fi
+source_icon=src/client/assets/cyberpunk-prompt.png
+icon_key="$(shasum -a 256 "$source_icon" | cut -d ' ' -f1)"
+icon="$target/Cyberdeck-$icon_key.icns"
+if [[ ! -s "$icon" ]]; then
+  icons="$target/Cyberdeck.iconset"
+  mkdir -p "$icons"
+  for n in 16 32 128 256 512; do
+    for scale in 1 2; do
+      suffix=""
+      if [[ $scale = 2 ]]; then suffix="@2x"; fi
+      sips -z "$((n*scale))" "$((n*scale))" "$source_icon" --out "$icons/icon_${n}x${n}${suffix}.png" >/dev/null
+    done
   done
-done
-iconutil -c icns "$icons" -o "$bundle/Resources/Cyberdeck.icns"
+  iconutil -c icns "$icons" -o "$icons.icns"
+  mv "$icons.icns" "$icon"
+fi
+cp -X "$icon" "$bundle/Resources/Cyberdeck.icns"
 codesign --force --sign - "$bundle/Resources/node"
+# Finder can tag a previously built app in Documents. codesign refuses
+# FinderInfo even on the generated bundle directory. Leave other attributes alone.
+if xattr -p com.apple.FinderInfo "$out/Cyberdeck Desktop.app" >/dev/null 2>&1; then
+  xattr -d com.apple.FinderInfo "$out/Cyberdeck Desktop.app"
+fi
 codesign --force --sign - "$out/Cyberdeck Desktop.app"
 codesign --verify --deep --strict "$out/Cyberdeck Desktop.app"
 echo "$PWD/$out/Cyberdeck Desktop.app"
