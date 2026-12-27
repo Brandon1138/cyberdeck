@@ -24,6 +24,12 @@ use std::{
 };
 use uuid::Uuid;
 
+// Readers of an existing publication must observe a clean generation. Only
+// a fresh owner opening the database can reconcile a rollback journal.
+pub(super) fn committed_stamp(path: &Path) -> Result<Version> {
+    stamp(path, false)
+}
+
 pub(crate) struct Database {
     db: Connection,
     path: PathBuf,
@@ -181,15 +187,26 @@ impl Database {
     /// mutation/receipt checks and nested version checks. Require that the
     /// exact encoded bytes match the row used to update the projections.
     pub(crate) fn append(&mut self, row: &Value, raw: &[u8]) -> Result<()> {
+        self.append_canonical(row, Some(raw)).map(drop)
+    }
+
+    // Return exactly the bytes stored in history. Shadow replication must
+    // additionally match the already published JSONL encoding byte for byte.
+    pub(in crate::store::coordination_write) fn append_canonical(
+        &mut self,
+        row: &Value,
+        expected: Option<&[u8]>,
+    ) -> Result<String> {
         stable(!self.reader && self.validated.replace(false))?;
-        store::require(wire::stringify(row)?.as_bytes() == raw)?;
+        let raw = wire::stringify(row)?;
+        store::require(expected.is_none_or(|bytes| raw.as_bytes() == bytes))?;
         // BEGIN IMMEDIATE can itself trigger hot-journal recovery. Only
         // open() may recover an interrupted transaction under ownership.
         stable(stamp(&self.path, false)? == self.version)?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         self.current()?;
         let mut next = self.tip;
-        next.insert(&tx, row, raw)?;
+        next.insert(&tx, row, raw.as_bytes())?;
         next.publish(&tx)?;
         same_file(self.version, stamp(&self.path, true)?)?;
         #[cfg(test)]
@@ -219,7 +236,7 @@ impl Database {
         self.tip = next;
         self.version = version;
         self.validated.set(true);
-        Ok(())
+        Ok(raw)
     }
 }
 

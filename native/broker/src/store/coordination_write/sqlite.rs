@@ -63,6 +63,13 @@ impl Selection {
     fn database(&self, path: &Path) -> PathBuf {
         path.with_file_name(self.name()).join("store.sqlite")
     }
+    pub(super) fn committed_stamp(&self, path: &Path) -> Result<Version> {
+        let current = db::committed_stamp(&self.database(path))?;
+        if (current.dev, current.ino) != (self.dev, self.ino) {
+            return Err(HOLD);
+        }
+        Ok(current)
+    }
     fn stamp(&self, path: &Path) -> Result<Version> {
         let db = self.database(path);
         directory(db.parent().ok_or(HOLD)?)?;

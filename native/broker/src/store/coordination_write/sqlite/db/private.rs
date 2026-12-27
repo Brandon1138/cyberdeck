@@ -162,7 +162,9 @@ pub(super) fn connect(path: &Path, access: Access) -> Result<(Connection, Versio
 }
 
 pub(super) fn data_version(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    Ok(db
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |r| r.get(0))?)
 }
 
 pub(super) fn exact_size(db: &Connection, stamp: Version) -> Result<()> {

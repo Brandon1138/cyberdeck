@@ -273,8 +273,7 @@ impl Writer {
                     session.database = Some(db);
                     Arc::new(Mutex::new(current))
                 };
-                let version = sqlite::stamp(&path)?;
-                publication.check_sql(&path)?;
+                let version = Some(publication.sql_version(&path)?);
                 let mut ownership = publication.take_ownership(version, &current.lock().state);
                 let mut journal = Journal {
                     digest: None,
@@ -480,12 +479,11 @@ impl Journal<'_> {
         let path = log.path().to_owned();
         let mut sql_commit = None;
         if let Some(db) = &mut self.session.database {
-            let bytes = wire::stringify(&row)?;
             // Errors and unwinding leave Uncertain installed. A cache hit
             // waits until all projections advance or the failure is final.
             let guard = self.publication.begin_sql(&path)?;
-            db.append(&row, bytes.as_bytes())?;
-            sql_commit = Some((guard, Sha256::digest(bytes).into(), db.version()));
+            let bytes = db.append_canonical(&row, None)?;
+            sql_commit = Some((guard, bytes, db.version()));
             #[cfg(test)]
             if let Some(hook) = &*self.publication.after_sql_commit.lock() {
                 hook()?;
@@ -519,8 +517,8 @@ impl Journal<'_> {
                 })());
             }
         }
-        if self.session.database.is_some() {
-            self.shared.sql_replay_commit(&row);
+        if let Some((_, raw, _)) = &sql_commit {
+            self.shared.sql_replay_commit(&row, raw);
         } else {
             self.shared.invalidate(Cache::Replay);
         }
@@ -531,8 +529,8 @@ impl Journal<'_> {
         if let Some(recorder) = self.shared.coordination.activity.lock().as_mut() {
             recorder.committed(&row, &self.current.state.subjects);
         }
-        if let Some((mut guard, digest, version)) = sql_commit {
-            self.current.apply_sql(row, digest)?;
+        if let Some((mut guard, bytes, version)) = sql_commit {
+            self.current.apply_sql(row, Sha256::digest(bytes).into())?;
             *guard = SqlPublication::Committed(version);
         } else {
             self.current.apply(row)?;

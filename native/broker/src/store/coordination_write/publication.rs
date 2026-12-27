@@ -78,6 +78,12 @@ impl Publication {
     // No apparent change of mode, external edit or ambiguous commit may
     // be silently adopted from an old projection by another request.
     pub(super) fn bind(&self, path: &Path) -> Result<Option<sqlite::Selection>> {
+        if let Some(Some(bound)) = self.binding.get() {
+            // checked_sql resolves the current selector under the commit
+            // mutex and compares it with this immutable binding.
+            drop(self.checked_sql(path)?);
+            return Ok(Some(bound.clone()));
+        }
         let selection = sqlite::selected(path)?;
         if self.binding.get_or_init(|| selection.clone()) != &selection {
             return Err(changed!("authority changed"));
@@ -107,14 +113,25 @@ impl Publication {
         if matches!(*state, SqlPublication::Uncertain) {
             return Err(changed!("uncertain SQLite commit requires restart"));
         }
-        if let Some(Some(s)) = self.binding.get()
-            && (sqlite::selected(path)?.as_ref() != Some(s)
-                || matches!(*state, SqlPublication::Committed(version)
-                    if sqlite::stamp(path)? != Some(version)))
+        let Some(Some(bound)) = self.binding.get() else {
+            return Err(changed!("authority changed"));
+        };
+        // Recheck the exact version on the generation just selected. A
+        // second independent selector resolution could name another store.
+        if sqlite::selected(path)?.as_ref() != Some(bound)
+            || matches!(*state, SqlPublication::Committed(version)
+                if bound.committed_stamp(path)? != version)
         {
             return Err(changed!("SQLite selection changed"));
         }
         Ok(state)
+    }
+
+    pub(super) fn sql_version(&self, path: &Path) -> Result<Version> {
+        match *self.checked_sql(path)? {
+            SqlPublication::Committed(version) => Ok(version),
+            _ => Err(changed!("missing SQLite publication")),
+        }
     }
 
     pub(super) fn check_sql(&self, path: &Path) -> Result<()> {

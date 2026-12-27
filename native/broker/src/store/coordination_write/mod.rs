@@ -15,6 +15,11 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashMap;
 
+// Deferred private projections use the same wire validator as disk replay.
+pub(crate) fn parse_committed(raw: &str) -> super::Result<Document> {
+    super::replay::Log::Coordination(std::path::Path::new("")).parse_record(raw, 1)
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub subjects: IndexMap<String, Value>,
