@@ -358,6 +358,45 @@ fn outage(seed: Option<u64>, sqlite: bool) {
     let start = Instant::now();
     let mut wire = fixture.start();
     let listen = start.elapsed();
+    // Pin the pre-adoption boundary while holding the same journal lock
+    // as the broker. A concurrent resident update can change the DB at any
+    // time after listen. Do the independent full scan only after shutdown.
+    let path = root.join(JOURNAL);
+    let selected = || crate::store::coordination_write::sqlite::selected(&path);
+    let boundary = if sqlite {
+        Some(
+            crate::store::files::with_journal_exclusivity(&path, || {
+                let selection = selected()?.unwrap();
+                let db = selection.reader(&path)?;
+                let rows = db.len();
+                db.close()?;
+                Ok((selection, rows))
+            })
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+    if !sqlite && let Some(cut) = cut {
+        use std::io::{Seek, SeekFrom};
+        eprintln!("replayed {cut} bytes to listen in {:?}", listen);
+        let mut file = fs::File::open(root.join(JOURNAL)).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+        file.seek(SeekFrom::Start(cut)).unwrap();
+        let recovered = BufReader::new(file)
+            .lines()
+            .filter(|line| {
+                let row: Value = serde_json::from_str(line.as_ref().unwrap()).unwrap();
+                row["liveness"][0]["controller"]["controllerId"] == "fixture"
+                    && row["liveness"][0]["state"] == "disconnected"
+                    && row["receipts"][0]["operation"] == "liveness"
+            })
+            .count();
+        assert_eq!(recovered, 1);
+    }
     let adopt = wire.rpc(
         "strigoi.maintenance",
         json!({"action":"adopt","requestId":request}),
@@ -407,51 +446,26 @@ fn outage(seed: Option<u64>, sqlite: bool) {
             })
         );
     }
-    // Do independent full-history checks after the reply timer.
     if sqlite {
-        eprintln!(
-            "SQLite with {} imported bytes to listen in {:?}",
-            cut.unwrap(),
-            listen
-        );
         assert!(maintain_coordination(&state, "downgrade").is_err());
-        let store = crate::store::WorkerCoordinationStore::new(&state);
-        let selection = crate::store::coordination_write::sqlite::selected(&store.path)
-            .unwrap()
-            .unwrap();
-        let db = selection.reader(&store.path).unwrap();
+    }
+    wire.rpc("session.detach", target);
+    fixture.shutdown(wire);
+    if let Some((selection, at_listen)) = boundary {
+        assert_eq!(selected().unwrap(), Some(selection.clone()));
+        let db = selection.reader(&path).unwrap();
         let mut recovered = 0;
-        db.validate_rows(|_, _, row| {
+        db.validate_rows(|_, n, row| {
             if row["liveness"][0]["controller"]["controllerId"] == "fixture"
                 && row["liveness"][0]["state"] == "disconnected"
             {
                 assert_eq!(row["receipts"][0]["operation"], "liveness");
+                assert!(n <= at_listen, "disconnect must precede adoption");
                 recovered += 1;
             }
             Ok(())
         })
         .unwrap();
         assert_eq!(recovered, 1);
-    } else if let Some(cut) = cut {
-        use std::io::{Seek, SeekFrom};
-        eprintln!("replayed {cut} bytes to listen in {:?}", listen);
-        let mut file = fs::File::open(root.join(JOURNAL)).unwrap();
-        assert_eq!(
-            file.metadata().unwrap().modified().unwrap(),
-            std::time::UNIX_EPOCH
-        );
-        file.seek(SeekFrom::Start(cut)).unwrap();
-        let recovered = BufReader::new(file)
-            .lines()
-            .filter(|line| {
-                let row: Value = serde_json::from_str(line.as_ref().unwrap()).unwrap();
-                row["liveness"][0]["controller"]["controllerId"] == "fixture"
-                    && row["liveness"][0]["state"] == "disconnected"
-                    && row["receipts"][0]["operation"] == "liveness"
-            })
-            .count();
-        assert_eq!(recovered, 1);
     }
-    wire.rpc("session.detach", target);
-    fixture.shutdown(wire);
 }
