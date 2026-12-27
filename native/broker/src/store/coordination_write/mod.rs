@@ -79,3 +79,6 @@ impl State {
 pub(crate) fn trim(value: &str) -> &str {
     super::wire::trim(value)
 }
+
+#[cfg(test)]
+mod benchmark;

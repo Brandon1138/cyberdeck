@@ -26,8 +26,9 @@ pub(crate) fn resolved_config(paths: &AppPaths) -> Result<serde_json::Value, Bro
 }
 
 /// Order probes shared with the offline recovery harness.
-#[derive(Clone, Copy)]
 enum RuntimeStep {
+    #[cfg(test)]
+    Coordination(Arc<crate::projection::shared::Shared>),
     TelemetryAndCapture,
     Execution,
     AttachBindings,
@@ -99,6 +100,8 @@ impl Startup {
             .coordination
             .startup(&recovered)
             .map_err(std::io::Error::other)?;
+        #[cfg(test)]
+        runtime(RuntimeStep::Coordination(recovered.clone()));
         let mut recorder = recovered
             .coordination
             .activity

@@ -1,3 +1,5 @@
+mod publication_drift;
+
 use super::*;
 use crate::{projection::context::ReadContext, store::WorkerCoordinationStore};
 use serde_json::json;

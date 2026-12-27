@@ -36,6 +36,9 @@ async function until(description, check) {
 }
 
 test("CLI hands off a resident, unwinds a broken build and replaces exactly one private broker", async t => {
+  // Exercise an exact paired upgrade with no other sessions. The default
+  // scenario also tests resident initiation and approval to stop a bystander.
+  const solo = process.env.CYBERDECK_TEST_SIGNED_SOLO === "1";
   const previous = process.env.CYBERDECK_TEST_PREVIOUS_BROKER;
   const originalImage = previous ? resolve(previous) : artifact;
   assert.ok(lstatSync(artifact).isFile() && lstatSync(originalImage).isFile());
@@ -158,20 +161,27 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   const denied = await unrelated.run("rebuild-and-restart");
   assert.equal(denied.outcome, "held");
   assert.deepEqual(builds(), [fail]);
-  put(join(root, "quote"), "Please rebuild and restart this fixture broker.");
-  put(join(root, "invoke"), request);
-  const receipt = join(root, "receipt");
-  await until("request from resident child", () => existsSync(receipt) && lstatSync(receipt).size > 0);
-  const result = readFileSync(receipt, "utf8").trim();
-  assert.ok(result.startsWith("{"), result.slice(-600));
-  const complete = JSON.parse(result);
-  assert.equal(complete.outcome, "completed", JSON.stringify(complete));
-  assert.notEqual(complete.brokerPid, original.pid);
-  assert.equal((await status()).pid, complete.brokerPid);
+  let complete;
+  if (solo) {
+    await restartFromPhone();
+  } else {
+    put(join(root, "quote"), "Please rebuild and restart this fixture broker.");
+    put(join(root, "invoke"), request);
+    const receipt = join(root, "receipt");
+    await until("request from resident child", () => existsSync(receipt) && lstatSync(receipt).size > 0);
+    const result = readFileSync(receipt, "utf8").trim();
+    assert.ok(result.startsWith("{"), result.slice(-600));
+    complete = JSON.parse(result);
+    assert.equal(complete.outcome, "completed", JSON.stringify(complete));
+    assert.notEqual(complete.brokerPid, original.pid);
+    assert.equal((await status()).pid, complete.brokerPid);
+  }
   assert.equal(digest(launcher), candidate);
   if (previous) t.diagnostic(`Verified broker upgrade ${baseline} -> ${candidate}`);
-  assert.deepEqual(await new LocalMaintenance(install, request).run("rebuild-and-restart"), complete);
-  assert.deepEqual(builds(), [fail, request]);
+  if (!solo) {
+    assert.deepEqual(await new LocalMaintenance(install, request).run("rebuild-and-restart"), complete);
+    assert.deepEqual(builds(), [fail, request]);
+  }
   const after = await inspect();
   assert.equal(after.ownership, "owned");
   assert.deepEqual([after.runtime.id, after.runtime.pid, after.runtime.generation, after.state.incarnation],
@@ -183,21 +193,24 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
     const reply = await rpc("session.snapshot", { sessionId: id }, 5000);
     return Buffer.from(reply.data, "base64").toString().includes(" " + nonce);
   });
-  await restartFromPhone();
+  if (!solo) await restartFromPhone();
   await rpc("session.stop", { sessionId: id }, 10_000);
   await until("fixture suspension", async () => (await inspect()).state.desired === "suspended");
 
-  // A signed 501 decision restarts past another live session. The GitHub queue is in memory.
+  // The signed 501 decision and GitHub queue stay in this fixture.
   async function restartFromPhone() {
     const cyberdeckPath = join(root, "cyberdeck");
     put(cyberdeckPath, "#!/bin/sh" + newline + `exec '${process.execPath}' '${
       fileURLToPath(new URL("./strigoi-cli-fixture.mjs", import.meta.url))}' "$@"` + newline, 0o700);
-    const other = await rpc("session.start", { kind: "worker", detached: true, name: "bystander", cwd: work,
-      provider: "codex", model: "fixture-local", sandbox: "workspace-write", approvalMode: "prompt" }, 30_000);
-    await until("second live session", () => existsSync(join(root, "worker")));
-    const workerPid = Number(readFileSync(join(root, "worker"), "utf8"));
     const running = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
-    assert.ok(running(workerPid));
+    let other, workerPid;
+    if (!solo) {
+      other = await rpc("session.start", { kind: "worker", detached: true, name: "bystander", cwd: work,
+        provider: "codex", model: "fixture-local", sandbox: "workspace-write", approvalMode: "prompt" }, 30_000);
+      await until("second live session", () => existsSync(join(root, "worker")));
+      workerPid = Number(readFileSync(join(root, "worker"), "utf8"));
+      assert.ok(running(workerPid));
+    }
 
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const config = { ownerId: 17, repoId: 1001, armedAt: 1, targets: {}, cyberdeckPath, direct: { maintenance: true, brokerSocket: socket,
@@ -221,29 +234,33 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
       };
       const ask = stopOtherSessions => ({ kind: "cyberdeck-pilot-v1", id: randomUUID(), action: "maintain-strigoi",
         approval: "paired", conversationId: randomUUID(), stopOtherSessions });
-      const strict = await send(ask(false));
-      assert.equal(strict.status, "rejected");
-      assert.match(strict.text, /worker bystander/);
-      assert.ok(running(workerPid));
+      if (!solo) {
+        const strict = await send(ask(false));
+        assert.equal(strict.status, "rejected");
+        assert.match(strict.text, /worker bystander/);
+        assert.ok(running(workerPid));
+      }
 
-      const command = ask(true);
+      const command = ask(!solo);
       const approval = JSON.parse((await send(command)).text);
-      assert.deepEqual(approval.stopping, ["worker bystander"]);
+      assert.deepEqual(approval.stopping, solo ? [] : ["worker bystander"]);
       const serving = (await status()).pid;
       await send(signDecision(privateKey, { command, approval, quote: "yes", channel: "text",
         conversationId: command.conversationId }));
       const answer = published.filter(packet => packet.id === command.id).at(-1);
       assert.equal(answer.status, "completed", answer.text);
       assert.notEqual((await status()).pid, serving);
-      assert.deepEqual(builds(), [fail, request, command.id]);
-      await until("other session exit", () => !running(workerPid));
-      const row = (await rpc("session.list", {}, 10_000)).find(session => session.id === other.id);
-      assert.ok(!["active", "starting"].includes(row?.executionState), JSON.stringify(row));
+      assert.deepEqual(builds(), solo ? [fail, command.id] : [fail, request, command.id]);
+      if (!solo) {
+        await until("other session exit", () => !running(workerPid));
+        const row = (await rpc("session.list", {}, 10_000)).find(session => session.id === other.id);
+        assert.ok(!["active", "starting"].includes(row?.executionState), JSON.stringify(row));
+      }
       const kept = await inspect();
       assert.deepEqual([kept.ownership, kept.runtime.id, kept.runtime.pid, kept.runtime.generation, kept.state.incarnation],
         ["owned", id, first.runtime.pid, first.runtime.generation, first.state.incarnation]);
       assert.equal(readFileSync(join(root, "launches"), "utf8"), launch);
-      t.diagnostic("Verified a signed 501 restart past one live worker");
+      t.diagnostic(solo ? "Verified a signed 501 restart with no other sessions" : "Verified a signed 501 restart past one live worker");
     } finally { ledger.close(); }
   }
 });

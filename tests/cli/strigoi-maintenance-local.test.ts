@@ -174,13 +174,47 @@ it.each(["success", "fail-build", "fail-start"])("stages with real synthetic chi
   expect(supervisor.exitCode).toBeNull();
   const receipt = join(f.state, "strigoi-maintenance", f.requestId + ".json");
   expect(lstatSync(receipt).mode & 0o777).toBe(0o600);
-  expect(MaintenanceJournal.parse(JSON.parse(readFileSync(receipt, "utf8"))).step).toBe(outcome);
+  const record = MaintenanceJournal.parse(JSON.parse(readFileSync(receipt, "utf8")));
+  expect(record).toMatchObject({ step: outcome, rollback: mode === "fail-start" });
+  if (mode === "fail-start") {
+    expect(record.childPid).toBe(report.brokerPid);
+    expect(record.staged?.digest).toEqual(expect.any(String));
+    expect(record.staged?.digest).not.toBe(record.original.digest);
+    expect(f.host.current()).toEqual(record.backup);
+  }
   const { args, keys } = JSON.parse(readFileSync(join(f.root, "arguments"), "utf8"));
   expect(args).toEqual(["build", "--offline", "--release", "--locked", "--manifest-path", join(f.root, "native/Cargo.toml"),
     "--target-dir", expect.stringContaining(f.host.directory + "/build-"), "-p", "cyberdeck-broker", "--bin", "cyberdeck-broker"]);
   expect(keys).not.toContain("NODE_OPTIONS");
   expect((await new LocalMaintenance(f.installation, f.requestId).run("rebuild-and-restart")).outcome).toBe(outcome);
   expect(readFileSync(join(f.root, "events"), "utf8").trim().split("\n")).toEqual(events);
+});
+
+it("holds an unresolved startup at the replay deadline and adopts that same child on retry", { timeout: 30_000 }, async () => {
+  const f = fixture();
+  await f.start();
+  const save = f.host.save.bind(f.host);
+  vi.spyOn(f.host, "save").mockImplementation(record => {
+    save(record);
+    if (record.step === "launched") {
+      // The spawn callback records the PID immediately before launch starts
+      // polling for a listener. Advance only the deadline and first poll.
+      const start = Date.now();
+      vi.spyOn(Date, "now").mockReturnValueOnce(start).mockReturnValueOnce(start + 180_001);
+    }
+  });
+  expect(await f.host.run("rebuild-and-restart")).toMatchObject({
+    outcome: "held", reason: expect.stringContaining("Startup outcome unknown"),
+  });
+  const pending = f.host.load();
+  expect(pending).toMatchObject({ step: "launched", rollback: false, childPid: expect.any(Number) });
+  expect(f.host.current()).toEqual(pending?.staged);
+  await vi.waitFor(() => expect(existsSync(f.socket)).toBe(true), { timeout: 5000 });
+  expect(await f.host.run("rebuild-and-restart")).toMatchObject({ outcome: "completed", brokerPid: pending?.childPid });
+  const events = readFileSync(join(f.root, "events"), "utf8").trim().split("\n");
+  expect(events.filter(line => line.startsWith("new-start-"))).toEqual([`new-start-${pending?.childPid}`]);
+  expect(events.filter(line => line === "new-adopt")).toHaveLength(1);
+  expect(events).not.toContain("old-abort");
 });
 
 it("refuses symlinked or writable launcher artifacts", () => {

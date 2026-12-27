@@ -48,6 +48,7 @@ printf 'outage-%s\n' "$first"
 : > alive
 IFS= read -r second
 printf '%s-%s-%s' "$$" "$first" "$second" > proof
+: > proof-ready
 while IFS= read -r line; do :; done
 "#
                     .into(),
@@ -71,10 +72,29 @@ async fn resident_broker_child() {
         broker_socket_path: root.join("broker.sock"),
         app_state_directory: root.join("state"),
     };
-    let startup = tokio::task::spawn_blocking(move || Startup::recover(paths))
-        .await
-        .unwrap()
-        .unwrap();
+    let startup = tokio::task::spawn_blocking(move || {
+        if !root.join("drift").exists() {
+            return Startup::recover(paths);
+        }
+        let log = root.join(JOURNAL);
+        Startup::with_runtime(paths, |step| {
+            if let RuntimeStep::Coordination(shared) = step {
+                // In the replacement process only, force metadata to change
+                // after the writer's fstat and before its fsync. No byte edits.
+                let log = log.clone();
+                *shared.publication.get().unwrap().before_sync.lock() = Some(Box::new(move || {
+                    let file = fs::File::open(&log)?;
+                    if file.metadata()?.modified()? != std::time::UNIX_EPOCH {
+                        file.set_modified(std::time::UNIX_EPOCH)?;
+                    }
+                    Ok(())
+                }));
+            }
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
     startup
         .methods
         .runtime()
@@ -82,8 +102,11 @@ async fn resident_broker_child() {
         .register_adapter(Arc::new(Shell));
     startup.listen(BrokerServer::bind).await.unwrap();
 }
-fn until(mut test: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
+fn until(test: impl FnMut() -> bool) {
+    until_timeout(10, test);
+}
+fn until_timeout(seconds: u64, mut test: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(seconds);
     while !test() {
         assert!(Instant::now() < end, "fixture timed out");
         std::thread::sleep(Duration::from_millis(20));
@@ -147,7 +170,7 @@ impl Fixture<'_> {
         self.child = Some(cmd.spawn().unwrap());
         // bind(2) makes the pathname visible before listen(2) can accept a connection.
         let mut connected = None;
-        until(|| {
+        until_timeout(if root.join("drift").exists() { 180 } else { 10 }, || {
             assert!(
                 self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
                 "fixture failed before listen"
@@ -184,6 +207,54 @@ impl Fixture<'_> {
 
 #[test]
 fn separate_broker_outage_preserves_conversation() {
+    outage(None);
+}
+
+#[test]
+fn startup_liveness_survives_timestamp_drift() {
+    outage(Some(0));
+}
+
+#[test]
+#[ignore = "generates a 337 MB synthetic coordination journal, use --release"]
+fn scaled_startup_liveness_survives_timestamp_drift() {
+    outage(Some(337_000_000));
+}
+
+const JOURNAL: &str = "state/orchestration/worker-coordination-v1.jsonl";
+
+fn seed_recovery(root: &Path, bytes: u64) -> u64 {
+    let path = root.join(JOURNAL);
+    let mut file = crate::store::files::open_private_append_file(&path).unwrap();
+    // A vanished binding requires one startup disconnect even with no workers.
+    // Include old sparse v1 envelopes with enough retained receipts to exercise
+    // real replay without compacting away the workload.
+    let when = "2026-12-15T00:00:00.000Z";
+    let mut row = json!({"schemaVersion":1,"recordType":"worker-coordination.transaction",
+        "transactionId":Uuid::new_v4(),"persistedAt":when,
+        "liveness":[{"controller":{"controllerId":"fixture","familyId":"fixture",
+        "scope":{"kind":"fleet","scopeId":"fleet"}},"state":"connected","observedAt":when,
+        "reason":"fixture","session":{"sessionId":Uuid::new_v4(),"generation":1}}]});
+    writeln!(file, "{row}").unwrap();
+    row["liveness"] = json!([]);
+    row["receipts"] = json!([{"mutationId":"seed","operation":"event-submit",
+        "recordedAt":when,"result":"x".repeat(8192)}]);
+    let template = row.to_string();
+    let transaction = row["transactionId"].as_str().unwrap();
+    let mut length = file.metadata().unwrap().len();
+    while length < bytes {
+        let line = template
+            .replace(transaction, &Uuid::new_v4().to_string())
+            .replace("seed", &format!("seed-{length}"));
+        writeln!(file, "{line}").unwrap();
+        length += line.len() as u64 + 1;
+    }
+    crate::store::files::sync_and_close(file).unwrap();
+    fs::write(root.join("drift"), []).unwrap();
+    length
+}
+
+fn outage(drift: Option<u64>) {
     let tmp = tempfile::Builder::new()
         .prefix("cd-pty-")
         .tempdir_in("/tmp")
@@ -223,7 +294,29 @@ fn separate_broker_outage_preserves_conversation() {
     fixture.shutdown(wire);
     fs::write(root.join("continue"), []).unwrap();
     until(|| root.join("alive").exists());
+    let cut = drift.map(|bytes| seed_recovery(root, bytes));
+    let start = Instant::now();
     let mut wire = fixture.start();
+    if let Some(cut) = cut {
+        use std::io::{Seek, SeekFrom};
+        eprintln!("replayed {cut} bytes to listen in {:?}", start.elapsed());
+        let mut file = fs::File::open(root.join(JOURNAL)).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+        file.seek(SeekFrom::Start(cut)).unwrap();
+        let recovered = BufReader::new(file)
+            .lines()
+            .filter(|line| {
+                let row: Value = serde_json::from_str(line.as_ref().unwrap()).unwrap();
+                row["liveness"][0]["controller"]["controllerId"] == "fixture"
+                    && row["liveness"][0]["state"] == "disconnected"
+                    && row["receipts"][0]["operation"] == "liveness"
+            })
+            .count();
+        assert_eq!(recovered, 1);
+    }
     let adopt = wire.rpc(
         "strigoi.maintenance",
         json!({"action":"adopt","requestId":request}),
@@ -238,7 +331,7 @@ fn separate_broker_outage_preserves_conversation() {
     let replay = STANDARD.decode(attach["data"].as_str().unwrap()).unwrap();
     assert!(String::from_utf8_lossy(&replay).contains("outage-alpha"));
     wire.input(id, "beta\n");
-    until(|| root.join("proof").exists());
+    until(|| root.join("proof-ready").exists());
     assert_eq!(
         fs::read_to_string(root.join("proof")).unwrap(),
         format!("{}-alpha-beta", before["runtime"]["pid"])

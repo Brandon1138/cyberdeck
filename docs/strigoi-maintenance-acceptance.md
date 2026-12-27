@@ -49,6 +49,18 @@ The same harness then starts a second live session and restarts the private brok
 without `stopOtherSessions`, that the second session ends, and that the resident keeps its
 process, session and launch record.
 
+To exercise a signed upgrade with only the resident present, run the first harness
+again in its single-session mode. Use distinct trusted test binaries. This variant
+submits `maintain-strigoi` with `stopOtherSessions=false`, requires an empty stopping
+list and signs the exact challenge. It verifies the new PID and digest, continuity
+of the original resident and a fresh PTY response. Run both variants to cover
+the refusal and stop paths as well.
+
+```sh
+CYBERDECK_TEST_PREVIOUS_BROKER="$previous_test_binary" CYBERDECK_TEST_SIGNED_SOLO=1 \
+  node --test scripts/prove-strigoi-cli.mjs
+```
+
 The second harness pairs synthetic keys and a simulated issue queue with the real local broker.
 It covers both roles with both text and voice-transcript approval, altered-channel refusal,
 reopened ledgers, direct follow-up, exact results and duplicate prevention. It never uses an

@@ -82,7 +82,7 @@ struct Projection<T> {
     repair: Option<Arc<()>>,
 }
 
-fn matches(file: &File, size: u64, expected: &Sha256) -> Result<bool> {
+pub(super) fn matches(file: &File, size: u64, expected: &Sha256) -> Result<bool> {
     let mut buffer = vec![0; size.min(1024 * 1024) as usize];
     let mut hash = Sha256::new();
     let mut position = 0;
