@@ -233,6 +233,17 @@ pub(crate) fn trust_root(cwd: &str) -> Option<String> {
     Some(primary.into())
 }
 
+// Nothing to trust yet: private, empty and outside every repository.
+fn empty_folder(path: &Path) -> bool {
+    private_checkout(path)
+        && path.ancestors().all(|dir| {
+            dir.join(".git")
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 // A folder that Cyberdeck has just made holds nothing to trust yet. Its maker
 // leaves a receipt in the private broker state for the length of one launch.
 // The receipt names the exact directory, so neither a request nor a folder
@@ -243,14 +254,7 @@ fn created_empty(root: &Path, cwd: &str) -> bool {
     let Some(leaf) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    if uuid::Uuid::parse_str(leaf).is_err()
-        || !private_checkout(path)
-        || path.ancestors().any(|dir| {
-            !dir.join(".git")
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        })
-    {
+    if uuid::Uuid::parse_str(leaf).is_err() || !empty_folder(path) {
         return false;
     }
     let uid = nix::unistd::getuid().as_raw();
@@ -276,7 +280,58 @@ fn created_empty(root: &Path, cwd: &str) -> bool {
         receipt["cwd"] == cwd
             && receipt["dev"].as_str() == Some(m.dev().to_string().as_str())
             && receipt["ino"].as_str() == Some(m.ino().to_string().as_str())
-    }) && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+    })
+}
+
+/// A folder that a live agent made during its own session, held in memory for
+/// the one launch that the agent asked for. Only the broker can add an entry,
+/// after it has identified the agent, so a request cannot claim one.
+#[derive(Default)]
+pub(crate) struct Vouched(Mutex<Vec<(Uuid, String, u64, u64)>>);
+pub(crate) struct Vouch(Arc<Vouched>, Uuid);
+impl Drop for Vouch {
+    fn drop(&mut self) {
+        self.0.0.lock().retain(|entry| entry.0 != self.1);
+    }
+}
+impl Vouched {
+    /// `since` is when the agent's session was created. An older folder is the
+    /// operator's, or somebody else's, and keeps its provider prompt.
+    pub(super) fn hold(self: &Arc<Self>, cwd: &str, since: Option<i64>) -> Option<Vouch> {
+        use std::os::unix::fs::MetadataExt;
+        let path = Path::new(cwd);
+        if !empty_folder(path) {
+            return None;
+        }
+        let m = path.symlink_metadata().ok()?;
+        let born = m
+            .created()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+        if i64::try_from(born).ok()? < since? {
+            return None;
+        }
+        let token = Uuid::new_v4();
+        self.0
+            .lock()
+            .push((token, cwd.to_owned(), m.dev(), m.ino()));
+        Some(Vouch(self.clone(), token))
+    }
+    /// Checked again right before the provider's settings are written.
+    pub(super) fn allows(&self, cwd: &str) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let path = Path::new(cwd);
+        let Ok(m) = path.symlink_metadata() else {
+            return false;
+        };
+        self.0
+            .lock()
+            .iter()
+            .any(|(_, held, dev, ino)| held == cwd && (*dev, *ino) == (m.dev(), m.ino()))
+            && empty_folder(path)
+    }
 }
 
 pub(super) fn granted(root: &Path, cwd: &str) -> bool {

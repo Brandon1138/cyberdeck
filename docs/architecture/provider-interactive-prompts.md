@@ -43,8 +43,8 @@ triggers it, and its disposition. Three dispositions exist:
 - **avoid** — Cyberdeck prevents the prompt from ever appearing, by registering the exact worktree
   in the provider's own trust store before the worker spawns. Gated on the operator's
   `cyberdeck modal-answers on --root <repo>` grant; without the grant nothing is written and the
-  prompt surfaces exactly as before. The one exception needs no grant: an empty folder that
-  Cyberdeck has just made (below).
+  prompt surfaces exactly as before. The one exception needs no grant: a new empty folder
+  that Cyberdeck, or the agent asking for the launch, has just made (below).
 - **answer** — the prompt is recognized into a structured descriptor
   (`src/domain/modal-descriptor.ts`) carried on worker truth, and an orchestrator holding the lease
   may press one *enumerated* answer through `worker_ctl answer_modal`, policy- and
@@ -67,8 +67,16 @@ A folder that Cyberdeck itself made for one launch is trusted without a reposito
 still empty. Its maker leaves `orchestration/created-workspaces/<folder uuid>.json` in the private
 state directory for the length of that launch, with the path, device and inode of the directory. The
 broker requires an exact match, an owner-only receipt, an empty private folder and no `.git` in any
-parent. A request cannot claim this, and nor can a folder that an agent made for itself. The write is
-journaled in the same way. The 501 relay is the only maker today, through `direct.brokerState`.
+parent. A request cannot claim this. The write is journaled in the same way. The 501 relay is the only maker
+that leaves a receipt, through `direct.brokerState`.
+
+A folder that an agent made for itself is trusted for one launch too, when that agent asks Cyberdeck
+for the worker or peer Orc. The broker identifies the agent from its live session, so there is no
+receipt to forge. The folder must have been created after the agent's session, and it must be
+private to the operator, empty and outside every repository when the broker writes the decision. A
+folder with any file in it, an older folder, a linked path and the operator's own launches keep the
+provider's question. An existing repository keeps its `modal-answers` grant as the only route. The
+provider remembers the decision for that path, so files added later run under it.
 
 If a prompt remains, inspect the worker's `truth.modal` or the peer's
 `target.truth.modal`. Both surfaces use `blocked-modal`, `modalOpen: true` and

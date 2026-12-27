@@ -7,6 +7,18 @@ pub(crate) fn granted(root: &Path, cwd: &str) -> bool {
 }
 
 impl SessionCore {
+    /// Trust an empty folder that this live agent made, for one launch.
+    pub(crate) fn vouch(&self, agent: &str, cwd: &str) -> Option<workspace::Vouch> {
+        let session = self.registry().session(agent).ok()?;
+        let since = {
+            let r = session.lock();
+            if r.record["executionState"] != "active" || r.stop_requested {
+                return None;
+            }
+            jsjson::date_parse_ms(text(&r.record["createdAt"]))
+        };
+        self.vouched.hold(cwd, since)
+    }
     pub(crate) fn native_observation(
         &self,
         input: &CaptureWorkerTurns,

@@ -285,6 +285,10 @@ impl Live {
             .filter(|_| native)
             .map(|_| text(&p["brief"]).to_owned());
         let initial = instruction.filter(|_| native).map(str::to_owned);
+        // Only a peer names its launching agent. The operator's own launches
+        // keep the provider's folder question.
+        let _vouch =
+            depth.and_then(|_| self.core.vouch(text(&p["actorSessionId"]), text(&p["cwd"])));
         let launch = block(
             self.core
                 .start(req, prompt, initial, None, Some(hook.clone())),

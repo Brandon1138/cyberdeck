@@ -27,6 +27,17 @@ and persisted schemas remain under active alpha development.
 
 ### Fixed
 
+- Claude orchestrators start again. They skip user settings, so they drew Claude's plain screen
+  instead of the operator's full-screen one, and Cyberdeck could not read it. It now reads the plain
+  screen and the Remote Control row under it, and passes the operator's `tui` choice to orchestrators.
+
+- An Antigravity orchestrator gets its first message. `agy` discards anything sent before Remote
+  Control has started, so the message now waits for that.
+
+- An agent can start a Codex or Claude session in an empty private folder that it has just made
+  without the operator answering the folder trust question. Older folders, folders with files and
+  repositories still ask.
+
 - A notice held because Strigoi's composer was busy no longer blocks every later message to it. The
   hold was recorded as a possible write. The operator can also withdraw a broker notice whose
   outcome is unknown. Ordinary messages with an unknown outcome still cannot be withdrawn.

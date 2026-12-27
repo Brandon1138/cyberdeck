@@ -45,6 +45,8 @@ pub(super) fn escape(s: &str) -> (Escape<'_>, usize) {
             b'(' | b')' if matches!(b.get(2), Some(b'0'..=b'9' | b'A'..=b'Z')) => {
                 return (Escape::Other(next), 3);
             }
+            // DECSC and DECRC: save and restore the cursor.
+            b'7' | b'8' => return (Escape::Other(next), 2),
             b'@'..=b'_' => return (Escape::Other(next), 2),
             _ => {}
         }
