@@ -29,18 +29,22 @@ const WORK: &str = "\x1b[2J\x1b[H→ Add a follow-up  ctrl+c to stop";
 const IDLE: &str = "\x1b[2J\x1b[Hanswer\r\n→ ";
 
 #[derive(Default)]
-struct Terminal {
+pub(super) struct Terminal {
     sink: Mutex<Option<Sink>>,
     frame: Mutex<Bytes>,
     writes: Mutex<Vec<Bytes>>,
     signals: Mutex<Vec<Option<Signal>>>,
 }
 impl Terminal {
-    fn emit(&self, frame: &'static str) {
+    // Process::emit updates the transport replay before calling the registry.
+    pub(super) fn pending_output(&self, frame: &'static str) -> impl FnOnce() {
         let bytes = Bytes::from_static(frame.as_bytes());
         *self.frame.lock() = bytes.clone();
         let sink = self.sink.lock().clone().unwrap();
-        sink(RuntimeEvent::Output(bytes));
+        move || sink(RuntimeEvent::Output(bytes))
+    }
+    pub(super) fn emit(&self, frame: &'static str) {
+        self.pending_output(frame)();
     }
     fn exit(&self) {
         let sink = self.sink.lock().clone().unwrap();
@@ -157,7 +161,7 @@ async fn terminal_gap_blocks_retirement_and_resume_until_exact_screen_is_recover
         .join(format!("threads/claude-conversations/{id}.json"));
     fs::create_dir_all(binding.parent().unwrap()).unwrap();
     fs::write(&binding, b"{").unwrap();
-    *old.frame.lock() = Bytes::from_static(b"exact old answer");
+    old.emit("exact old answer");
     {
         let mut r = session.lock();
         r.inputs.remember(InstructionTurnTarget {
@@ -188,6 +192,39 @@ async fn terminal_gap_blocks_retirement_and_resume_until_exact_screen_is_recover
     assert_eq!(session.lock().epoch, epoch + 1);
     new.exit();
     exited(core.registry(), id).await;
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn frozen_turn_excludes_a_pending_transport_redraw() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path());
+    let core = reg.sessions().unwrap();
+    let row = cursor_row(dir.path());
+    let id = text(&row["id"]);
+    let session = core.registry().insert(row.clone(), false).unwrap();
+    let handle = Arc::new(Terminal::default());
+    let epoch = core.registry().adopt(id, handle.clone()).unwrap();
+    handle.emit(READY);
+    handle.emit(WORK);
+    handle.emit(IDLE);
+    assert_eq!(session.lock().gate.deferred, 1);
+
+    // Freeze the idle revision while the next repaint is waiting to publish.
+    let publish =
+        handle.pending_output("\x1b[2J\x1b[Hnext answer\r\n→ Add a follow-up  ctrl+c to stop");
+    core.freeze_turns(&mut session.lock());
+    publish();
+    handle.emit("\x1b[2J\x1b[Hnext answer\r\n→ ");
+    core.freeze_turns(&mut session.lock());
+    assert_eq!(session.lock().gate.deferred, 2);
+
+    core.stage(Stage::Reconcile, session, epoch).await.unwrap();
+    let ledger = core.ledger(id).unwrap();
+    assert_eq!(ledger["completedTurns"], 2);
+    assert_eq!(ledger["turns"][0]["text"], "answer\n→");
+    assert_eq!(ledger["turns"][1]["text"], "next answer\n→");
+    core.registry().remove(id);
     core.shutdown().await.unwrap();
 }
 
