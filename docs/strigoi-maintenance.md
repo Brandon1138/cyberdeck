@@ -69,6 +69,21 @@ operator proof. This design assumes a trusted local user account.
 The [501 relay](../contrib/workspace-operator/PILOT.md#restart-cyberdeck-from-chat) can run the
 operator command after a signed yes in chat. It uses the same request ID, checks and receipts.
 
+### After a broker was closed on its own
+
+Strigoi outlives a broker that was stopped by hand or crashed. A broker started afterwards keeps
+it detached and refuses new sessions with `STRIGOI_MAINTENANCE`. `maintain` cannot help, because
+it needs an attached resident to begin. Start the broker, then run this from the operator shell:
+
+```sh
+cyberdeck strigoi reconnect
+```
+
+It verifies the same session, incarnation and generation through the supervisor, claims the
+stream once and restarts nothing. It reuses the last request the supervisor reserved, which it
+finds in the private receipts. An unfinished maintenance request must be settled with its own ID
+first. The command is safe to repeat.
+
 ### Other live sessions
 
 By default any other live session holds the operation. When the operator's request accepts that

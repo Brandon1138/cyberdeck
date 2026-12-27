@@ -25,12 +25,12 @@ function privateFile(path: string) {
   return stat;
 }
 
-function readPrivate(path: string) {
+export function readPrivate(path: string) {
   requireProof(privateFile(path).size <= 16_384, "Invalid maintenance file");
   return readFileSync(path, "utf8");
 }
 
-function createPrivate(path: string, value: string) {
+export function createPrivate(path: string, value: string) {
   const fd = openSync(path, "wx", 0o600);
   try {
     writeFileSync(fd, value);
@@ -39,7 +39,7 @@ function createPrivate(path: string, value: string) {
   } finally { closeSync(fd); }
 }
 
-async function acquire(directory: string) {
+export async function acquire(directory: string) {
   privateDirectory(directory);
   const lock = join(directory, "lock.sqlite");
   if (missing(lock)) {
@@ -62,7 +62,7 @@ async function acquire(directory: string) {
 }
 
 /** The broker authenticates the socket peer against this PID. The approval text conveys no authority. */
-function operatorProof(path: string) {
+export function operatorProof(path: string) {
   if (!missing(path)) {
     const value = readPrivate(path);
     requireProof(/^[1-9]\d{0,9}$/.test(value) && Number(value) <= 0x7fff_ffff && gone(Number(value)),
@@ -83,6 +83,19 @@ function privateSocket(path: string) {
   requireProof(socket.isSocket() && socket.uid === process.getuid!() && (socket.mode & 0o777) === 0o600,
     "Expected a private operator broker socket");
   return socket;
+}
+
+export async function connectBroker(path: string): Promise<BrokerChannel> {
+  const before = privateSocket(path);
+  const client = await RpcClient.connect(path, 3000);
+  try {
+    const after = privateSocket(path);
+    requireProof(after.dev === before.dev && after.ino === before.ino, "Broker socket changed");
+    return client;
+  } catch (error) {
+    client.close();
+    throw error;
+  }
 }
 
 interface Installation {
@@ -160,18 +173,8 @@ export class LocalMaintenance extends BrokerArtifacts implements MaintenanceHost
     return super.preflight(original);
   }
 
-  async connect(): Promise<BrokerChannel> {
-    const path = this.installation.socket;
-    const before = privateSocket(path);
-    const client = await RpcClient.connect(path, 3000);
-    try {
-      const after = privateSocket(path);
-      requireProof(after.dev === before.dev && after.ino === before.ino, "Broker socket changed");
-      return client;
-    } catch (error) {
-      client.close();
-      throw error;
-    }
+  connect(): Promise<BrokerChannel> {
+    return connectBroker(this.installation.socket);
   }
 
   requireVacant(pid: number) {

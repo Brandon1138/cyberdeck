@@ -110,6 +110,7 @@ export function createProgram(options: CreateProgramOptions = {}) {
 
   const context: CliProgramContext = {
     maintainStrigoi: options.maintainStrigoi ?? (async request => (await import("./strigoi-maintenance-local.js")).maintainStrigoi(request)),
+    reconnectStrigoi: options.reconnectStrigoi ?? (async () => (await import("./strigoi-reconnect.js")).reconnectStrigoi()),
     strigoiWatch: options.strigoiWatch ?? (() => withClient(client => watchStrigoi(client))),
     strigoi: options.strigoi ?? ((method, params) => withClient(client => client.request(`strigoi.${method}`, params))),
     runDefault,

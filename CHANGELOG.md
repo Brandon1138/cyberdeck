@@ -8,6 +8,10 @@ and persisted schemas remain under active alpha development.
 
 ### Added
 
+- `cyberdeck strigoi reconnect` brings Strigoi back after its broker was closed by hand or
+  crashed. Until then the new broker refused every new session. The conversation is kept and
+  nothing is restarted.
+
 - The 501 relay can rebuild and restart Cyberdeck from a phone with `maintain-strigoi`. It
   names every session that will end and needs one signed yes. Strigoi keeps its session. It is
   off until `direct.maintenance` is set on a paired relay.
