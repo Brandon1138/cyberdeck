@@ -31,6 +31,7 @@ async fn unavailable_terminal_evidence_blocks_replacement_until_exact_screen_dra
             .as_deref(),
         Some("source-error")
     );
+    old.emit("frozen outgoing answer");
     {
         let mut r = session.lock();
         let target = InstructionTurnTarget {
@@ -42,7 +43,6 @@ async fn unavailable_terminal_evidence_blocks_replacement_until_exact_screen_dra
         r.inputs
             .rendered
             .push(crate::runtime::input::RenderedInstruction::restored(target));
-        *old.frame.lock() = Bytes::from_static(b"frozen outgoing answer");
         r.readiness.starting = false;
         r.gate.observed_working = true;
         r.activity = ProviderTerminalActivity::AwaitingInput;

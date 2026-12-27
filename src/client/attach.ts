@@ -1,4 +1,4 @@
-import type { ClientFrame, ServerFrame } from "../protocol/frames.js";
+import type { ClientFrame, ServerFrame, SessionEndedFrame, SessionFailedFrame } from "../protocol/frames.js";
 import { attachmentReplay } from "./attachment-replay.js";
 
 export interface AttachTransport {
@@ -67,7 +67,7 @@ export interface AttachSessionOptions {
   detachIdentity?: string;
   /** Presentation callback invoked only after an explicit keyboard detach has released control. */
   onExplicitDetach?: (() => void | Promise<void>) | undefined;
-  /** The attachment was claimed and its initial replay was actually presented. */
+  /** The session was still attached after its initial replay was presented. */
   onAttached?: (() => void) | undefined;
 }
 
@@ -81,6 +81,7 @@ export async function attachSession(options: AttachSessionOptions): Promise<numb
 
   return new Promise<number>((resolve, reject) => {
     const liveBeforeReplay: Buffer[] = [];
+    let endBeforeReplay: SessionEndedFrame | SessionFailedFrame | undefined;
     const previousRawMode = input.isRaw === true;
     let replayWritten = false;
     let rawModeChanged = false;
@@ -94,19 +95,25 @@ export async function attachSession(options: AttachSessionOptions): Promise<numb
     let insidePaste = false;
     let pasteEndMatched = 0;
 
-    const onFrame = (frame: ServerFrame) => {
-      if (frame.type === "session-ended" && frame.sessionId === options.sessionId) {
-        finish(0, false);
-        return;
-      }
-      if (frame.type === "session-failed" && frame.sessionId === options.sessionId) {
+    const endSession = (frame: SessionEndedFrame | SessionFailedFrame) => {
+      if (frame.type === "session-failed") {
         output.write(`\r\nCyberdeck ${frame.code}: ${frame.message}\r\n`);
-        finish(1, false);
-        return;
       }
+      finish(frame.type === "session-ended" ? 0 : 1, false);
+    };
+
+    const onFrame = (frame: ServerFrame) => {
       if (frame.type === "protocol-error") {
         output.write(`\r\nCyberdeck ${frame.code}: ${frame.message}\r\n`);
         finish(1, false);
+        return;
+      }
+      if (endBeforeReplay !== undefined) return;
+      if (frame.type === "session-ended" || frame.type === "session-failed") {
+        if (frame.sessionId !== options.sessionId) return;
+        // Even a response and exit in the same socket read run before the replay continuation.
+        if (replayWritten) endSession(frame);
+        else endBeforeReplay = frame;
         return;
       }
       if (frame.type !== "output" || frame.sessionId !== options.sessionId) return;
@@ -303,7 +310,11 @@ export async function attachSession(options: AttachSessionOptions): Promise<numb
       });
     };
 
-    const unsubscribeClose = options.transport.onClose(() => finish(1, false));
+    const unsubscribeClose = options.transport.onClose(() => {
+      // No replay can arrive now. Preserve any session status or diagnostic already received.
+      if (endBeforeReplay !== undefined) endSession(endBeforeReplay);
+      else finish(1, false);
+    });
     const method = options.mode === "control" ? "session.attach" : "session.watch";
     void options.transport.request<{
       data: string;
@@ -317,9 +328,11 @@ export async function attachSession(options: AttachSessionOptions): Promise<numb
         attachmentClaimed = true;
         detachOnLeftArrow = options.detachOnLeftArrow ?? (session?.kind !== "orchestrator");
         output.write(attachmentReplay(Buffer.from(data, "base64")));
-        replayWritten = true;
         for (const chunk of liveBeforeReplay) output.write(chunk);
         liveBeforeReplay.length = 0;
+        replayWritten = true;
+        // An already ended session cannot accept input or count as an open Fleet visit.
+        if (endBeforeReplay !== undefined) return endSession(endBeforeReplay);
         options.onAttached?.();
 
         if (options.mode === "control") {

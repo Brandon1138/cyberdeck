@@ -40,7 +40,7 @@ impl Screens {
             && r.activity == AwaitingInput
             && r.gate.observed_working
         {
-            let bytes = r.runtime().map(|h| h.snapshot()).unwrap_or_default();
+            let bytes = r.published_snapshot();
             self.save(
                 r,
                 Adapter::fallback_terminal(&String::from_utf8_lossy(&bytes)),

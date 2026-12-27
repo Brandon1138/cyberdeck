@@ -1,30 +1,5 @@
+use super::timing::Terminal;
 use super::*;
-use bytes::Bytes;
-
-#[derive(Default)]
-struct Screen(Mutex<Bytes>);
-impl ProviderSessionTerminal for Screen {
-    fn snapshot(&self) -> Bytes {
-        self.0.lock().clone()
-    }
-    fn write(&self, _: Bytes) -> Result<()> {
-        unreachable!()
-    }
-}
-impl SessionRuntime for Screen {
-    fn pid(&self) -> u32 {
-        0
-    }
-    fn kill(&self, _: Option<nix::sys::signal::Signal>) -> Result<()> {
-        unreachable!()
-    }
-    fn resize(&self, _: u16, _: u16) -> Result<()> {
-        unreachable!()
-    }
-    fn subscribe(&self, _: Sink) -> (Bytes, Subscription) {
-        unreachable!()
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn debounced_screens_keep_their_own_text_while_writer_is_held() {
@@ -35,24 +10,16 @@ async fn debounced_screens_keep_their_own_text_while_writer_is_held() {
     row["provider"] = "cursor".into();
     let id = text(&row["id"]);
     let session = core.registry().insert(row.clone(), false).unwrap();
-    let screen = Arc::new(Screen::default());
-    session.lock().handle = Some(screen.clone());
+    let screen = Arc::new(Terminal::default());
+    let epoch = core.registry().adopt(id, screen.clone()).unwrap();
     let show = |frame: &'static str| {
+        screen.emit(frame);
         let mut r = session.lock();
-        *screen.0.lock() = Bytes::from_static(frame.as_bytes());
-        r.revision += 1;
+        r.readiness.starting = false;
         r.activity = ProviderTerminalActivity::AwaitingInput;
         r.gate.observed_working = true;
         core.output(&mut r);
-    };
-    let frozen = || async {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while session.lock().gate.observed_working {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap()
+        core.freeze_turns(&mut r);
     };
     let (release, wait) = std::sync::mpsc::channel();
     let (held, start) = tokio::sync::oneshot::channel();
@@ -63,18 +30,16 @@ async fn debounced_screens_keep_their_own_text_while_writer_is_held() {
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
     });
     start.await.unwrap();
-    show("first frozen answer");
-    frozen().await;
-    let owner = core.clone();
-    let live = session.clone();
-    let reconcile = tokio::spawn(async move { owner.stage(Stage::Reconcile, live, 0).await });
-    show("later frozen answer");
-    frozen().await;
+    show("\x1b[2J\x1b[Hfirst frozen answer");
+    let reconcile = core.stage(Stage::Reconcile, session.clone(), epoch);
+    tokio::pin!(reconcile);
+    assert!(futures::poll!(&mut reconcile).is_pending());
+    show("\x1b[2J\x1b[Hlater frozen answer");
     assert_eq!(session.lock().gate.deferred, 2);
-    *screen.0.lock() = Bytes::from_static(b"unrelated redraw");
+    let redraw = screen.pending_output("unrelated redraw");
     release.send(()).unwrap();
     lock.await.unwrap();
-    assert!(reconcile.await.unwrap().unwrap());
+    assert!(reconcile.await.unwrap());
     let ledger = core.ledger(id).unwrap();
     assert_eq!(ledger["completedTurns"], 2, "{ledger}");
     assert_eq!(ledger["canonicalTurns"], 0);
@@ -85,12 +50,12 @@ async fn debounced_screens_keep_their_own_text_while_writer_is_held() {
         assert_eq!(ledger["turns"][i]["text"], *body);
         assert_eq!(ledger["turns"][i]["data"]["turnNumber"], i + 1);
     }
-    {
-        let mut r = session.lock();
-        assert_eq!(r.latest_result.as_deref(), Some("later frozen answer"));
-        r.handle = None;
-        r.record["exitCode"] = 0.into();
-    }
+    assert_eq!(
+        session.lock().latest_result.as_deref(),
+        Some("later frozen answer")
+    );
+    redraw();
+    core.registry().remove(id);
     core.shutdown().await.unwrap();
 }
 

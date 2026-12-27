@@ -183,6 +183,14 @@ impl RuntimeSession {
     pub fn watcher_count(&self) -> usize {
         self.watchers.len()
     }
+    /// Replay at the locked session revision. The transport can be one callback ahead.
+    pub(crate) fn published_snapshot(&self) -> Bytes {
+        if self.handle.is_some() {
+            self.published.snapshot()
+        } else {
+            Bytes::new()
+        }
+    }
     pub fn headless(&self) -> bool {
         self.record["scout"]["transport"] == "headless-stream-json"
     }
@@ -443,13 +451,7 @@ impl LiveRegistry {
             .collect()
     }
     pub fn snapshot(&self, id: &str) -> Result<Bytes> {
-        let session = self.session(id)?;
-        let r = session.lock();
-        Ok(if r.handle.is_some() {
-            r.published.snapshot()
-        } else {
-            Bytes::new()
-        })
+        Ok(self.session(id)?.lock().published_snapshot())
     }
     pub fn owns_process(&self, id: &str) -> Result<bool> {
         Ok(self
