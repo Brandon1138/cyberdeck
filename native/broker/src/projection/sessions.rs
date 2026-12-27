@@ -277,6 +277,9 @@ impl Sessions {
     }
 
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
+        if let Some(p) = self.shared.publication.get() {
+            p.check_cache(&self.shared)?;
+        }
         let mut cache = self.activity.lock();
         let revision = self.shared.generation(Cache::Activity);
         let view = self.view()?;
@@ -341,6 +344,9 @@ impl View {
         if let Some((g, value)) = &*cached
             && *g == generation
         {
+            if let Some(p) = self.shared.publication.get() {
+                p.check_cache(&self.shared)?;
+            }
             return Ok(value.clone());
         }
         // load() would acquire a SQLite lock and repair permissions in the copy.

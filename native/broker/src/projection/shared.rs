@@ -240,6 +240,24 @@ impl Shared {
         history
     }
 
+    // Under the publication fence, advance only a private unpinned reader.
+    // A concurrent read, partial fold or cache gap forces fresh SQL replay.
+    pub(crate) fn sql_replay_commit(&self, row: &Value) {
+        let previous = self.generation(Cache::Replay);
+        self.invalidate(Cache::Replay);
+        if let Some(mut slot) = self.replay.try_lock()
+            && let Some(cache) = slot.as_mut()
+            && cache.generation == previous
+            && let Some(history) = Arc::get_mut(&mut cache.history)
+        {
+            if history.get_mut().startup_row(row).is_ok() {
+                cache.generation = previous.wrapping_add(1);
+            } else {
+                *slot = None;
+            }
+        }
+    }
+
     pub(super) fn with_replay<T>(
         &self,
         read: impl FnOnce(&mut History, u64) -> Result<T>,

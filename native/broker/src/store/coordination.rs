@@ -1,3 +1,4 @@
+use super::coordination_write::sqlite;
 pub(crate) use super::replay::CoordinationCursor;
 use super::{
     JournalFold, Result, append_synced, files, number, replay::Log, require, string, wire,
@@ -255,6 +256,7 @@ fn select_evidence<'a>(
 pub struct WorkerCoordinationStore {
     pub path: PathBuf,
     evidence: parking_lot::Mutex<super::ValidatedJournal<EvidenceFold>>,
+    sql_evidence: parking_lot::Mutex<Option<(super::lines::Version, EvidenceIndex)>>,
 }
 fn transactions(path: &Path, file: Option<&std::fs::File>, mode: Mode) -> Result<Replay> {
     let mut ids = super::seen_ids::SeenIds::default();
@@ -294,6 +296,7 @@ impl WorkerCoordinationStore {
     pub fn new(state: &Path) -> Self {
         let path = state.join("orchestration/worker-coordination-v1.jsonl");
         Self {
+            sql_evidence: Default::default(),
             evidence: parking_lot::Mutex::new(super::ValidatedJournal::new(
                 &path,
                 EvidenceFold(path.clone()),
@@ -306,8 +309,18 @@ impl WorkerCoordinationStore {
         self.replay_mode(Mode::Full)
     }
     fn replay_mode(&self, mode: Mode) -> Result<WorkerCoordinationState> {
-        let file = files::optional(std::fs::File::open(&self.path))?;
-        let r = transactions(&self.path, file.as_ref(), mode)?;
+        let r = if let Some(selection) = sqlite::selected(&self.path)? {
+            let db = selection.reader(&self.path)?;
+            let mut replay = Replay::default();
+            db.validate_rows(|_, _, row| replay.apply(row.into_value(), mode))?;
+            replay
+                .events
+                .sort_by(|_, a, _, b| number(a, "ordinal").cmp(&number(b, "ordinal")));
+            replay
+        } else {
+            let file = files::optional(std::fs::File::open(&self.path))?;
+            transactions(&self.path, file.as_ref(), mode)?
+        };
         Ok(WorkerCoordinationState {
             subjects: r.subjects.into_values().collect(),
             events: r.events.into_values().collect(),
@@ -327,9 +340,33 @@ impl WorkerCoordinationStore {
     pub fn load_for_activity(&self) -> Result<WorkerCoordinationState> {
         files::with_journal_exclusivity(&self.path, || self.replay_mode(Mode::Activity))
     }
+    // Keep all evidence, including audited past ownership, on the same cut
+    // as the current event revisions. Called inside the journal lock.
+    fn with_evidence<T>(&self, cut: bool, read: impl FnOnce(&EvidenceIndex) -> T) -> Result<T> {
+        let Some(selection) = sqlite::selected(&self.path)? else {
+            return if cut {
+                self.evidence.lock().read_cut(read)
+            } else {
+                self.evidence.lock().read_selected(read)
+            };
+        };
+        let db = selection.reader(&self.path)?;
+        let mut cached = self.sql_evidence.lock();
+        if cached
+            .as_ref()
+            .is_none_or(|(stamp, _)| *stamp != db.version())
+        {
+            let mut index = EvidenceIndex::default();
+            db.validate_rows(|_, _, row| index.replay.apply(row.into_value(), Mode::Evidence))?;
+            *cached = Some((db.version(), index));
+        }
+        let value = read(&cached.as_ref().ok_or_else(super::corrupt)?.1);
+        db.check()?;
+        Ok(value)
+    }
     pub fn read_evidence(&self) -> Result<CoordinationEvidence> {
         files::with_journal_exclusivity(&self.path, || {
-            self.evidence.lock().read_selected(|e| {
+            self.with_evidence(false, |e| {
                 let mut events: Vec<_> = e.replay.events.values().cloned().collect();
                 events.sort_by_key(|event| number(event, "ordinal"));
                 CoordinationEvidence {
@@ -347,7 +384,7 @@ impl WorkerCoordinationStore {
         controller: Option<&str>,
     ) -> Result<Value> {
         files::with_journal_exclusivity(&self.path, || {
-            self.evidence.lock().read_selected(|index| {
+            self.with_evidence(false, |index| {
                 let r = &index.replay;
                 select_evidence(
                     r.subjects.values(),
@@ -370,7 +407,7 @@ impl WorkerCoordinationStore {
         expand: impl FnOnce(&mut HashSet<String>),
     ) -> Result<Value> {
         files::with_journal_exclusivity(&self.path, || {
-            self.evidence.lock().read_cut(|index| {
+            self.with_evidence(true, |index| {
                 let r = &index.replay;
                 let initial = select_evidence(
                     r.subjects.values(),
@@ -399,7 +436,7 @@ impl WorkerCoordinationStore {
     }
     pub fn has_evidence_ownership(&self, ids: &HashSet<String>, controller: &str) -> Result<bool> {
         files::with_journal_exclusivity(&self.path, || {
-            self.evidence.lock().read_selected(|e| {
+            self.with_evidence(false, |e| {
                 e.replay.subjects.values().any(|s| {
                     ids.contains(s["resources"]["sessionId"].as_str().unwrap_or_default())
                         && owns(s, controller)

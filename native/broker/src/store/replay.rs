@@ -201,6 +201,17 @@ impl CoordinationCursor {
         new: impl Fn() -> Result<T>,
         mut fold: impl FnMut(&mut T, Value) -> Result<()>,
     ) -> Result<(Self, T)> {
+        if let Some(selection) = super::coordination_write::sqlite::selected(path)? {
+            let db = selection.reader(path)?;
+            let mut state = new()?;
+            let mut cursor = Self::default();
+            db.validate_rows(|_, _, mut row| {
+                cursor.observe(&row)?;
+                jsjson::discard(row["receipts"].take());
+                fold(&mut state, row.into_value())
+            })?;
+            return Ok((cursor, state));
+        }
         for _ in 0..3 {
             let Some(file) = super::files::optional(File::open(path))? else {
                 return Ok((Self::default(), new()?));

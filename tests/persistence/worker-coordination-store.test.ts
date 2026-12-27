@@ -1,8 +1,9 @@
-import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WorkerCoordinationRuntime } from "../../src/persistence/worker-coordination-runtime.js";
+import { withJournalExclusivity } from "../../src/persistence/journal-exclusivity.js";
 import type { SessionRecord } from "../../src/domain/session.js";
 import { OrchestratorStore } from "../../src/persistence/orchestrator-store.js";
 import {
@@ -63,6 +64,69 @@ function session(overrides: Partial<SessionRecord> = {}): SessionRecord {
 }
 
 describe("WorkerCoordinationStore and migration", () => {
+  it.each(["directory", "selector", "file-link", "dangling", "pending", "guard-link", "missing"])(
+    "refuses %s for direct writes, replay and cached evidence", async kind => {
+      const root = await directory();
+      const store = new WorkerCoordinationStore(root);
+      await store.append({});
+      await store.readEvidence();
+      const guard = join(root, "orchestration", "coordination-sqlite.guard");
+      const saved = store.path + ".saved";
+      const bytes = await readFile(store.path);
+      if (kind !== "pending" && kind !== "guard-link") await rename(store.path, saved);
+      switch (kind) {
+        case "directory": await mkdir(store.path); break;
+        case "selector": await symlink(root, store.path); break;
+        case "file-link": await symlink(saved, store.path); break;
+        case "dangling": await symlink(saved + ".absent", store.path); break;
+        case "guard-link": await symlink(saved, guard); break;
+        default: await writeFile(guard, "", { mode: 0o600 });
+      }
+      const refusal = { code: "SCHEMA_VERSION_UNSUPPORTED" };
+      await expect(store.load()).rejects.toMatchObject(refusal);
+      await expect(store.readEvidence()).rejects.toMatchObject(refusal);
+      await expect(store.readEvidenceFor(new Set(), new Set(), undefined)).rejects.toMatchObject(refusal);
+      await expect(store.hasEvidenceOwnership([], "test")).rejects.toMatchObject(refusal);
+      await expect(store.append({})).rejects.toMatchObject(refusal);
+      expect(await readFile(kind === "pending" || kind === "guard-link" ? store.path : saved)).toEqual(bytes);
+      if (kind === "missing") await expect(lstat(store.path)).rejects.toMatchObject({ code: "ENOENT" });
+      if (kind === "dangling") await expect(lstat(saved + ".absent")).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
+
+  it("rechecks authority after waiting on migration and resumes only after downgrade", async () => {
+    const root = await directory();
+    let signal!: () => void;
+    const queued = new Promise<void>(resolve => { signal = resolve; });
+    const store = new WorkerCoordinationStore(root, { onTiming: ({ stage }) => {
+      if (stage === "append-queue") signal();
+    } });
+    const guard = join(root, "orchestration", "coordination-sqlite.guard");
+    let append!: Promise<void>;
+    await withJournalExclusivity(store.path, async () => {
+      append = store.append({});
+      await queued;
+      await writeFile(guard, "pending", { mode: 0o600 });
+    });
+    await expect(append).rejects.toMatchObject({ code: "SCHEMA_VERSION_UNSUPPORTED" });
+    await expect(lstat(store.path)).rejects.toMatchObject({ code: "ENOENT" });
+    await unlink(guard);
+    await store.append({});
+    expect((await readFile(store.path, "utf8")).trim().split("\n")).toHaveLength(1);
+  });
+
+  it.each(["generation", "shadow"])("does not initialize over a surviving %s after selector loss", async kind => {
+    const root = await directory();
+    const store = new WorkerCoordinationStore(root);
+    const parent = join(root, "orchestration");
+    await mkdir(parent, { mode: 0o700 });
+    if (kind === "generation") await mkdir(join(parent, "coordination-sqlite-" + crypto.randomUUID()));
+    else await writeFile(join(parent, "coordination-sqlite.shadow"), "{}");
+    await expect(store.load()).rejects.toMatchObject({ code: "SCHEMA_VERSION_UNSUPPORTED" });
+    await expect(store.append({})).rejects.toMatchObject({ code: "SCHEMA_VERSION_UNSUPPORTED" });
+    await expect(lstat(store.path)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("reports queue, lock, fsync and replay timings without allowing observer failure to affect durability", async () => {
     const samples: Array<{ stage: string; durationMs: number }> = [];
     const store = new WorkerCoordinationStore(await directory(), { onTiming: sample => { samples.push(sample); throw new Error("observer failed"); } });

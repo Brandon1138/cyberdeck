@@ -1,6 +1,6 @@
 import { ValidatedJournal } from "./validated-journal.js";
 import { randomUUID } from "node:crypto";
-import { link, open, rename, stat, unlink } from "node:fs/promises";
+import { link, lstat, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import {
@@ -112,21 +112,44 @@ export class WorkerCoordinationStore {
     this.checkpointAt = this.options.checkpointBytes ?? 64 * 1024 * 1024;
   }
 
+  /** Selection can change while waiting for the native migrator. Check under its
+   * journal lock, including direct appends and previously cached evidence. */
+  private withJsonl<T>(operation: () => Promise<T>): Promise<T> {
+    return withJournalExclusivity(this.path, async () => {
+      const entry = (path: string) => lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      const directory = dirname(this.path);
+      const guard = await entry(join(directory, "coordination-sqlite.guard"));
+      const journal = await entry(this.path);
+      // Missing v1 can mean a new root or a damaged selector. Never initialize
+      // over an orphaned generation, even if the guard itself was also lost.
+      if (guard || (journal ? !journal.isFile() : (await readdir(directory)).some(
+        name => name.startsWith("coordination-sqlite-") || name === "coordination-sqlite.shadow",
+      ))) {
+        throw new WorkerCoordinationStoreError("SCHEMA_VERSION_UNSUPPORTED",
+          "Worker coordination requires native store verification or downgrade before JSONL access");
+      }
+      return operation();
+    });
+  }
+
   /** Evidence readers validate the full log but need neither mutation receipts nor checkpoint maintenance. */
   readEvidence() {
-    return withJournalExclusivity(this.path, () => this.evidence.read());
+    return this.withJsonl(() => this.evidence.read());
   }
 
   /** Startup and deletion checks must still consult durable evidence. */
   hasEvidenceOwnership(sessionIds: readonly string[], controller: string): Promise<boolean> {
-    return withJournalExclusivity(this.path, () => this.evidence.readSelected(({ subjects }) =>
+    return this.withJsonl(() => this.evidence.readSelected(({ subjects }) =>
       subjects.some(s => sessionIds.includes(s.resources.sessionId ?? "")
         && (s.lease.controller?.controllerId === controller || s.origin.creatorControllerId === controller))));
   }
 
   /** Select inside the validated projection. Preserve event order without cloning unrelated history. */
   readEvidenceFor(ids: ReadonlySet<string>, residentIds: ReadonlySet<string>, controller: string | undefined) {
-    return withJournalExclusivity(this.path, () => this.evidence.readSelected(evidence => {
+    return this.withJsonl(() => this.evidence.readSelected(evidence => {
       const audited = controller === undefined ? undefined : evidence.auditedSubjects.get(controller);
       const subjects = evidence.subjects.filter(s => ids.has(s.resources.sessionId ?? "")
         || residentIds.has(s.origin.creatorSessionId ?? "") || audited?.has(s.subjectId)
@@ -155,7 +178,7 @@ export class WorkerCoordinationStore {
     const write = (): Promise<void> => {
       this.timing("append-queue", queuedAt);
       const lockAt = performance.now();
-      return withJournalExclusivity(this.path, async () => {
+      return this.withJsonl(async () => {
         this.timing("lock", lockAt);
         const appendAt = performance.now();
         const handle = await openPrivateAppendFile(this.path);
@@ -180,7 +203,7 @@ export class WorkerCoordinationStore {
     const load = () => {
       this.timing("load-queue", queuedAt);
       const lockAt = performance.now();
-      return withJournalExclusivity(this.path, async () => {
+      return this.withJsonl(async () => {
         this.timing("lock", lockAt);
         const replayAt = performance.now();
         const { state, retainedBytes } = await this.replay();

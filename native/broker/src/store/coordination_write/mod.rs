@@ -4,6 +4,7 @@ mod events;
 mod journal;
 mod packed;
 mod publication;
+pub(crate) mod sqlite;
 pub(crate) use super::wire::zod_len;
 pub(crate) use events::{History, pinned};
 pub(crate) use journal::{Error, Journal, Writer};

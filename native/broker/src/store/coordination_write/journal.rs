@@ -7,6 +7,7 @@ mod tests;
 use super::{
     State,
     publication::{self, Publication, Uncertain},
+    sqlite,
 };
 use crate::{
     jsjson::{self, Document},
@@ -50,6 +51,17 @@ struct Current {
 }
 
 impl Current {
+    fn project(&mut self, row: &Document) {
+        let projection = self.startup.get_or_insert_with(History::new);
+        if let Ok(reader) = projection
+            && let Err(error) = reader.startup_row(row)
+        {
+            // Never publish a partial reader. Keep validating the authority
+            // even if its disposable projection ran out of scratch space.
+            *projection = Err(error);
+        }
+    }
+
     fn apply(&mut self, row: Document) -> store::Result<()> {
         for entry in store::list(&row, "audits") {
             self.retained += wire::stringify(entry)?.len() as u64;
@@ -92,14 +104,7 @@ impl JournalFold for Fold {
         let row = Log::Coordination(&self.path).record(line, n, &mut current.ids)?;
         let row = Document(row);
         if self.loading.load(Ordering::Relaxed) {
-            let projection = current.startup.get_or_insert_with(History::new);
-            if let Ok(reader) = projection
-                && let Err(error) = reader.startup_row(&row)
-            {
-                // Never publish a partial reader. Keep validating the authority
-                // even if its disposable projection ran out of scratch space.
-                *projection = Err(error);
-            }
+            current.project(&row);
         }
         current.apply(row)
     }
@@ -107,6 +112,10 @@ impl JournalFold for Fold {
 
 struct Session {
     log: ValidatedJournal<Fold>,
+    database: Option<sqlite::db::Database>,
+    shadow: Option<sqlite::Shadow>,
+    shadow_checked: bool,
+    starting: bool,
     policy: checkpoint::Policy,
     published: Option<(Option<lines::Version>, Arc<Mutex<Current>>)>,
 }
@@ -135,7 +144,10 @@ impl Writer {
         let slot = self.session.lock();
         let session = slot.as_ref()?;
         let (stamp, state) = session.published.as_ref()?;
-        if lines::version(session.log.path()).ok()? != *stamp {
+        if let Some(db) = &session.database {
+            db.check().ok()?;
+        }
+        if sqlite::stamp(session.log.path()).ok()? != *stamp {
             return None;
         }
         Some(state.lock().state.notification_subject(id))
@@ -147,6 +159,10 @@ impl Writer {
         let path = publication::path(shared);
         let loading = Arc::new(AtomicBool::new(true));
         *self.session.lock() = Some(Session {
+            database: None,
+            shadow: None,
+            shadow_checked: false,
+            starting: true,
             log: ValidatedJournal::new(
                 &path,
                 Fold {
@@ -159,6 +175,7 @@ impl Writer {
         });
         self.locked(&shared.ctx.state_dir, shared, |journal| {
             loading.store(false, Ordering::Relaxed);
+            journal.session.starting = false;
             let mut reader = match journal.current.startup.take().unwrap_or_else(History::new) {
                 Ok(reader) => reader,
                 Err(StoreError::Sqlite(_)) => {
@@ -169,8 +186,9 @@ impl Writer {
                 }
                 Err(error) => return Err(error.into()),
             };
-            let snapshot = journal.first.as_ref().expect("initial selection");
-            reader.seal(snapshot, journal.session.log.validated_digest());
+            if let Some(snapshot) = journal.first.as_ref() {
+                reader.seal(snapshot, journal.session.log.validated_digest());
+            }
             Ok(Some(shared.seed_replay(reader)))
         })
     }
@@ -187,12 +205,17 @@ impl Writer {
         let publication = shared.publication.get_or_init(Publication::default);
         let mut pending = publication.pending.lock();
         files::with_journal_exclusivity(&path, || {
+            let selection = publication.bind(&path)?;
             publication.recover(shared, &path, &mut pending)?;
             // A panic or failed fold cannot leave behind partially advanced state.
             let mut session = slot
                 .take()
                 .filter(|s| s.log.path() == path)
                 .unwrap_or_else(|| Session {
+                    database: None,
+                    shadow: None,
+                    shadow_checked: false,
+                    starting: false,
                     log: ValidatedJournal::new(
                         &path,
                         Fold {
@@ -203,9 +226,65 @@ impl Writer {
                     policy: checkpoint::Policy::default(),
                     published: None,
                 });
+            if let Some(selection) = selection {
+                // The broker's registry serializes decisions. The adjacent
+                // v1 lock also excludes migration and cooperating old writers.
+                let current = if let Some(db) = &session.database {
+                    db.check()?;
+                    let (version, current) = session.published.take().ok_or(store::corrupt())?;
+                    if version != Some(db.version()) {
+                        return Err(store::corrupt());
+                    }
+                    current
+                } else {
+                    let db = selection.open(&path)?;
+                    let mut current = Current::default();
+                    db.validate_rows(|_, _, row| {
+                        if !current.ids.insert(store::string(&row, "transactionId")?)? {
+                            return Err(store::corrupt());
+                        }
+                        if session.starting {
+                            current.project(&row);
+                        }
+                        current.apply(row)
+                    })?;
+                    if current.lines != db.len() {
+                        return Err(store::corrupt());
+                    }
+                    publication.sql_committed(db.version());
+                    session.database = Some(db);
+                    Arc::new(Mutex::new(current))
+                };
+                let version = sqlite::stamp(&path)?;
+                publication.check_sql(&path)?;
+                let mut ownership = publication.take_ownership(version, &current.lock().state);
+                let mut journal = Journal {
+                    digest: None,
+                    ownership: &mut ownership,
+                    current: &mut current.lock(),
+                    session: &mut session,
+                    version,
+                    publication,
+                    pending: &mut pending,
+                    first: None,
+                    shared,
+                    failed: false,
+                    maintenance: false,
+                };
+                let result = operation(&mut journal);
+                journal.current.state.events.finish_batch();
+                if !journal.failed {
+                    publication.check_sql(&path)?;
+                    let version = journal.version;
+                    publication.publish_ownership(ownership, version);
+                    session.published = Some((version, current.clone()));
+                    *slot = Some(session);
+                }
+                return Ok(result);
+            }
             // Fold::fold must regain exclusive access before validating or
             // extending the cached selection. Never carry it past a failure.
-            session.published = None;
+            let prior = session.published.take().and_then(|(version, _)| version);
             let (mut current, mut snapshot) = session.log.read_snapshot(Arc::clone)?;
             let retained = current.lock().retained;
             if session.policy.consider(&path, retained)
@@ -215,6 +294,13 @@ impl Writer {
                 // validation token. Do not repair a suffix from the old inode.
                 drop(current);
                 (current, snapshot) = session.log.read_snapshot(Arc::clone)?;
+            }
+            // Revalidate a live shadow after an independent v1 append,
+            // repair or checkpoint, before mirroring another mutation.
+            if !session.shadow_checked || (session.shadow.is_some() && prior != snapshot.version())
+            {
+                session.shadow_checked = true;
+                session.shadow = sqlite::shadow_result(sqlite::Shadow::start(&path));
             }
             #[cfg(test)]
             publication
@@ -284,7 +370,7 @@ impl Journal<'_> {
     pub(crate) fn can_continue(&self) -> bool {
         !self.failed
             && !self.maintenance
-            && lines::version(self.session.log.path()).is_ok_and(|v| v == self.version)
+            && sqlite::stamp(self.session.log.path()).is_ok_and(|v| v == self.version)
     }
 
     pub(crate) fn append(&mut self, transaction: Value) -> Result<(), Error> {
@@ -338,24 +424,53 @@ impl Journal<'_> {
             }
         }
         let path = log.path().to_owned();
-        log.append_with(&row, None, |file, body| {
-            // Extend only from the validated cut and our exact serialized
-            // lines. A failed append discards this whole selection.
-            if let Some(hash) = &mut self.digest {
-                hash.update(&body);
+        if let Some(db) = &mut self.session.database {
+            let bytes = wire::stringify(&row)?;
+            self.publication.check_sql(&path)?;
+            // Arm before calling SQLite. An error (including after COMMIT)
+            // cannot leak old cached answers or allow the batch to advance.
+            self.publication
+                .uncertain_sql
+                .store(true, Ordering::Release);
+            db.append(&row, bytes.as_bytes())?;
+            #[cfg(test)]
+            if let Some(hook) = &*self.publication.after_sql_commit.lock() {
+                hook()?;
             }
-            let after = self.publication.write(
-                self.pending,
-                &path,
-                self.version,
-                self.digest.as_ref(),
-                file,
-                body,
-            )?;
-            self.version = Some(after);
-            Ok(self.version)
-        })?;
-        self.shared.invalidate(Cache::Replay);
+            self.version = Some(db.version());
+            if sqlite::stamp(&path)? != self.version {
+                return Err(StoreError::Changed("SQLite moved during commit").into());
+            }
+        } else {
+            log.append_with(&row, None, |file, body| {
+                // Extend only from the validated cut and our exact serialized
+                // lines. A failed append discards this whole selection.
+                if let Some(hash) = &mut self.digest {
+                    hash.update(&body);
+                }
+                let after = self.publication.write(
+                    self.pending,
+                    &path,
+                    self.version,
+                    self.digest.as_ref(),
+                    file,
+                    body,
+                )?;
+                self.version = Some(after);
+                Ok(self.version)
+            })?;
+            if let Some(mut shadow) = self.session.shadow.take() {
+                self.session.shadow = sqlite::shadow_result((|| {
+                    shadow.append(&path, &row, wire::stringify(&row)?.as_bytes())?;
+                    Ok(Some(shadow))
+                })());
+            }
+        }
+        if self.session.database.is_some() {
+            self.shared.sql_replay_commit(&row);
+        } else {
+            self.shared.invalidate(Cache::Replay);
+        }
         self.ownership
             .update(&self.current.state, store::list(&row, "subjects"));
         // Only the canonical append path reaches here, after the durability
@@ -366,10 +481,15 @@ impl Journal<'_> {
         self.current.apply(row)?;
         self.failed = false;
         // A maintenance failure cannot undo the just-fsynced mutation.
-        if self.session.policy.consider(log.path(), 0) {
+        if let Some(db) = &self.session.database {
+            self.publication.sql_committed(db.version());
+        } else if self.session.policy.consider(log.path(), 0) {
             // A successful checkpoint replaces the inode. Never carry the
             // old descriptor proof through another append in the batch.
             self.maintenance = true;
+            if self.session.shadow.is_some() {
+                self.session.shadow = sqlite::shadow_result(sqlite::Shadow::start(&path));
+            }
             self.digest = None;
             self.version = lines::version(log.path()).ok().flatten();
         }

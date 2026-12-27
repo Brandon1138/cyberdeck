@@ -149,6 +149,15 @@ impl Service {
             queue: Default::default(),
         }
     }
+    // Public offline helpers have no registry lease. Match the lifetime
+    // ownership order used by broker startup and offline store transitions.
+    fn standalone(state_dir: &Path, run: impl FnOnce(Self) -> MethodResult) -> MethodResult {
+        let _owner = store::files::try_acquire_file_lock(&state_dir.join("broker.lock.sqlite"))
+            .map_err(store_error)?
+            .ok_or_else(|| internal("Broker owns this state directory"))?;
+        run(Self::startup(state_dir))
+    }
+
     fn startup(state_dir: &Path) -> Self {
         Self::new(Shared::new(Arc::new(ReadContext {
             state_dir: state_dir.into(),

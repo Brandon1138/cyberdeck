@@ -1,5 +1,6 @@
 //! The registry owns this fence across writer sessions. Acquire it before
 //! the replay cache and SQLite. A shadow projection has no fence.
+use super::sqlite;
 use crate::{
     projection::shared::{Cache, Shared},
     store::{
@@ -21,12 +22,17 @@ type SyncHook = Box<dyn Fn() -> Result<()> + Send>;
 
 #[derive(Default)]
 pub(crate) struct Publication {
+    binding: std::sync::OnceLock<Option<sqlite::Selection>>,
+    committed: Mutex<Option<Version>>,
+    pub(super) uncertain_sql: std::sync::atomic::AtomicBool,
     ownership: Mutex<Option<Ownership>>,
     pub(super) pending: Mutex<Option<Uncertain>>,
     #[cfg(test)]
     pub(crate) selections: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) before_sync: Mutex<Option<SyncHook>>,
+    #[cfg(test)]
+    pub(crate) after_sql_commit: Mutex<Option<SyncHook>>,
 }
 
 pub(super) struct Uncertain {
@@ -55,6 +61,52 @@ pub(super) fn path(shared: &Shared) -> std::path::PathBuf {
 }
 
 impl Publication {
+    // The first writer selection pins the authority until process exit.
+    // No apparent change of mode, external edit or ambiguous commit may
+    // be silently adopted from an old projection by another request.
+    pub(super) fn bind(&self, path: &Path) -> Result<Option<sqlite::Selection>> {
+        let selection = sqlite::selected(path)?;
+        if self.binding.get_or_init(|| selection.clone()) != &selection {
+            return Err(changed!("authority changed"));
+        }
+        self.check_sql(path)?;
+        Ok(selection)
+    }
+
+    // A page can already hold the replay mutex. Cache hits must never
+    // acquire pending recursively, or return a pre-commit view while held.
+    pub(crate) fn check_cache(&self, shared: &Shared) -> Result<()> {
+        if matches!(self.binding.get(), Some(Some(_))) {
+            self.check_sql(&path(shared))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_sql(&self, path: &Path) -> Result<()> {
+        if self
+            .uncertain_sql
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(changed!("uncertain SQLite commit requires restart"));
+        }
+        if let Some(Some(s)) = self.binding.get()
+            && (sqlite::selected(path)?.as_ref() != Some(s)
+                || self
+                    .committed
+                    .lock()
+                    .is_some_and(|stamp| sqlite::stamp(path).ok().flatten() != Some(stamp)))
+        {
+            return Err(changed!("SQLite selection changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn sql_committed(&self, version: Version) {
+        *self.committed.lock() = Some(version);
+        self.uncertain_sql
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn refresh<T>(shared: &Shared, load: impl FnOnce() -> Result<T>) -> Result<T> {
         if shared.publication.get().is_some() {
             files::with_journal_exclusivity(&path(shared), load)
@@ -215,6 +267,7 @@ impl Publication {
             let path = path(shared);
             files::with_journal_exclusivity(&path, || self.recover(shared, &path, &mut pending))?;
         }
+        self.check_sql(&path(shared))?;
         Ok(pending)
     }
 }
@@ -299,23 +352,26 @@ impl Publication {
         shared: &Shared,
         ids: &[String],
         controller: &str,
-    ) -> Option<bool> {
+    ) -> Result<Option<bool>> {
         let pending = self.pending.lock();
+        self.check_sql(&path(shared))?;
         if pending.is_some() {
-            return None;
+            return Ok(None);
         }
         let index = self.ownership.lock();
-        let ownership = index.as_ref()?;
-        if version(&path(shared)).ok()? != ownership.version {
-            return None;
+        let Some(ownership) = index.as_ref() else {
+            return Ok(None);
+        };
+        if sqlite::stamp(&path(shared))? != ownership.version {
+            return Ok(None);
         }
-        Some(ids.iter().any(|id| {
+        Ok(Some(ids.iter().any(|id| {
             ownership.sessions.get(id).is_some_and(|subjects| {
                 subjects
                     .values()
                     .flatten()
                     .any(|s| s.as_deref() == Some(controller))
             })
-        }))
+        })))
     }
 }

@@ -4,7 +4,9 @@ use store::coordination::{LegacyWorkerCoordination, migrate_legacy_worker_sessio
 /// Call after registry recovery, with the retained original (pre-interruption)
 /// catalog entries, before session liveness and before exposing the registry.
 pub fn run_startup_migration(state_dir: &Path, sessions: &[Value]) -> MethodResult {
-    Service::startup(state_dir).run(Vec::new(), |cx| migrate(cx, sessions))
+    Service::standalone(state_dir, |service| {
+        service.run(Vec::new(), |cx| migrate(cx, sessions))
+    })
 }
 
 /// Broker startup: migrate through the registry's shared writer session so
