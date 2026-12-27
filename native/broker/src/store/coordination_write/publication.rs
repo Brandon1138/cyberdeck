@@ -8,7 +8,7 @@ use crate::{
         lines::{Version, version},
     },
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use sha2::Sha256;
 use std::{
     fs::{File, Metadata},
@@ -23,16 +23,29 @@ type SyncHook = Box<dyn Fn() -> Result<()> + Send>;
 #[derive(Default)]
 pub(crate) struct Publication {
     binding: std::sync::OnceLock<Option<sqlite::Selection>>,
-    committed: Mutex<Option<Version>>,
-    pub(super) uncertain_sql: std::sync::atomic::AtomicBool,
+    sql: Mutex<SqlPublication>,
     ownership: Mutex<Option<Ownership>>,
     pub(super) pending: Mutex<Option<Uncertain>>,
     #[cfg(test)]
     pub(crate) selections: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    pub(crate) blocked_sql_readers: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     pub(crate) before_sync: Mutex<Option<SyncHook>>,
     #[cfg(test)]
     pub(crate) after_sql_commit: Mutex<Option<SyncHook>>,
+}
+
+// Cache readers may already hold replay. They must not take pending, since
+// another reader can hold pending while waiting for replay. The SQLite
+// writer instead holds this smaller lock from arming through publication.
+// Its only access to the replay slot during this interval is try_lock.
+#[derive(Default)]
+pub(super) enum SqlPublication {
+    #[default]
+    Empty,
+    Committed(Version),
+    Uncertain,
 }
 
 pub(super) struct Uncertain {
@@ -82,29 +95,47 @@ impl Publication {
         Ok(())
     }
 
-    pub(super) fn check_sql(&self, path: &Path) -> Result<()> {
-        if self
-            .uncertain_sql
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+    fn checked_sql(&self, path: &Path) -> Result<MutexGuard<'_, SqlPublication>> {
+        #[cfg(test)]
+        let state = self.sql.try_lock().unwrap_or_else(|| {
+            self.blocked_sql_readers
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.sql.lock()
+        });
+        #[cfg(not(test))]
+        let state = self.sql.lock();
+        if matches!(*state, SqlPublication::Uncertain) {
             return Err(changed!("uncertain SQLite commit requires restart"));
         }
         if let Some(Some(s)) = self.binding.get()
             && (sqlite::selected(path)?.as_ref() != Some(s)
-                || self
-                    .committed
-                    .lock()
-                    .is_some_and(|stamp| sqlite::stamp(path).ok().flatten() != Some(stamp)))
+                || matches!(*state, SqlPublication::Committed(version)
+                    if sqlite::stamp(path)? != Some(version)))
         {
             return Err(changed!("SQLite selection changed"));
+        }
+        Ok(state)
+    }
+
+    pub(super) fn check_sql(&self, path: &Path) -> Result<()> {
+        if matches!(self.binding.get(), Some(Some(_))) {
+            drop(self.checked_sql(path)?);
         }
         Ok(())
     }
 
+    pub(super) fn begin_sql(&self, path: &Path) -> Result<MutexGuard<'_, SqlPublication>> {
+        let mut state = self.checked_sql(path)?;
+        *state = SqlPublication::Uncertain;
+        Ok(state)
+    }
+
+    pub(super) fn hold_sql(&self) {
+        *self.sql.lock() = SqlPublication::Uncertain;
+    }
+
     pub(super) fn sql_committed(&self, version: Version) {
-        *self.committed.lock() = Some(version);
-        self.uncertain_sql
-            .store(false, std::sync::atomic::Ordering::Release);
+        *self.sql.lock() = SqlPublication::Committed(version);
     }
 
     pub(crate) fn refresh<T>(shared: &Shared, load: impl FnOnce() -> Result<T>) -> Result<T> {

@@ -6,7 +6,7 @@ mod tests;
 
 use super::{
     State,
-    publication::{self, Publication, Uncertain},
+    publication::{self, Publication, SqlPublication, Uncertain},
     sqlite,
 };
 use crate::{
@@ -399,9 +399,7 @@ impl Journal<'_> {
                     // Never continue the batch, serve the cached view, or reuse
                     // this registry after a failed lookup of a proven receipt.
                     self.failed.set(true);
-                    self.publication
-                        .uncertain_sql
-                        .store(true, Ordering::Release);
+                    self.publication.hold_sql();
                 })?
                 .map(std::borrow::Cow::Owned));
         }
@@ -480,17 +478,14 @@ impl Journal<'_> {
             }
         }
         let path = log.path().to_owned();
-        let mut sql_digest = None;
+        let mut sql_commit = None;
         if let Some(db) = &mut self.session.database {
             let bytes = wire::stringify(&row)?;
-            self.publication.check_sql(&path)?;
-            // Arm before calling SQLite. An error (including after COMMIT)
-            // cannot leak old cached answers or allow the batch to advance.
-            self.publication
-                .uncertain_sql
-                .store(true, Ordering::Release);
+            // Errors and unwinding leave Uncertain installed. A cache hit
+            // waits until all projections advance or the failure is final.
+            let guard = self.publication.begin_sql(&path)?;
             db.append(&row, bytes.as_bytes())?;
-            sql_digest = Some(Sha256::digest(bytes).into());
+            sql_commit = Some((guard, Sha256::digest(bytes).into(), db.version()));
             #[cfg(test)]
             if let Some(hook) = &*self.publication.after_sql_commit.lock() {
                 hook()?;
@@ -536,16 +531,15 @@ impl Journal<'_> {
         if let Some(recorder) = self.shared.coordination.activity.lock().as_mut() {
             recorder.committed(&row, &self.current.state.subjects);
         }
-        if let Some(digest) = sql_digest {
+        if let Some((mut guard, digest, version)) = sql_commit {
             self.current.apply_sql(row, digest)?;
+            *guard = SqlPublication::Committed(version);
         } else {
             self.current.apply(row)?;
         }
         self.failed.set(false);
         // A maintenance failure cannot undo the just-fsynced mutation.
-        if let Some(db) = &self.session.database {
-            self.publication.sql_committed(db.version());
-        } else if self.session.policy.consider(log.path(), 0) {
+        if self.session.database.is_none() && self.session.policy.consider(log.path(), 0) {
             // A successful checkpoint replaces the inode. Never carry the
             // old descriptor proof through another append in the batch.
             self.maintenance = true;

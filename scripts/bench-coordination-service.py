@@ -182,7 +182,7 @@ def workload(path, count, committed):
     return dict(readMs=reads, writeMs=writes, mixedMs=elapsed)
 
 
-def trial(binary, candidate, state, env, cache, writes, committed, sample):
+def trial(binary, candidate, state, env, cache, writes, committed, sample, *, exercise=workload):
     path = state.parent / "broker.sock"
     check(not os.path.lexists(path), "Unexpected preexisting listener")
     prepare_cache(state, cache)
@@ -199,7 +199,7 @@ def trial(binary, candidate, state, env, cache, writes, committed, sample):
             sample["observedStartupMs"] = sample.get("healthyMs", ms(start))
         sample["stage"] = "workload"
         offline(candidate, state, env, "verify", expect_busy=True)
-        sample.update(workload(path, writes, committed))
+        sample.update(exercise(path, writes, committed))
         sample["stage"] = "shutdown"
         shutdown, _ = request(path, "broker.shutdown", {})
         check(shutdown["shuttingDown"] is True, "Shutdown was not acknowledged")

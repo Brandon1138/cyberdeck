@@ -56,6 +56,104 @@ fn full_service_oracle_matches_typescript_on_sqlite_and_shadow() {
 }
 
 #[test]
+fn warmed_fleet_reader_waits_for_sql_publication_and_holds_on_failed_ack() {
+    use crate::projection::sessions::Sessions;
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+    for fail in [false, true] {
+        let (dir, service, _) = setup();
+        activate(&dir);
+        let _owner = store::files::try_acquire_file_lock(&dir.path().join("broker.lock.sqlite"))
+            .unwrap()
+            .unwrap();
+        let service = Arc::new(service);
+        let shared = &service.shared;
+        shared.coordination.startup(shared).unwrap();
+        let sessions = Arc::new(Sessions::from_shared(shared.clone()).unwrap());
+        let activity = || sessions.activity(Some((WORKER, true, 0, 100)));
+        assert_eq!(sessions.worker_coordination().unwrap(), json!([]));
+        assert_eq!(activity().unwrap()["events"], json!([]));
+        let generation = shared.generation(Cache::Replay);
+        let publication = shared.publication.get().unwrap();
+        let blocked = &publication.blocked_sql_readers;
+        let baseline = blocked.load(Ordering::Acquire);
+
+        // The COMMIT has returned but the new projection and grants must
+        // remain invisible. Dropping release also unblocks a failed test.
+        let (committed, paused) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *publication.after_sql_commit.lock() = Some(Box::new(move || {
+            if committed.send(()).is_err() || resume.recv_timeout(WAIT * 3).is_err() {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            if fail {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+            }
+            Ok(())
+        }));
+        let (send_result, result) = mpsc::channel();
+        let writer = service.clone();
+        let writing = thread::spawn(move || {
+            let _ = send_result.send(call(&writer, HANDOFF, &first_handoff()));
+        });
+        paused.recv_timeout(WAIT).unwrap();
+        let (send_page, page) = mpsc::channel();
+        let reader = sessions.clone();
+        let reading = thread::spawn(move || {
+            let _ = send_page.send(reader.worker_coordination());
+        });
+
+        // Observe the actual contended lock, not a scheduling delay. Release
+        // the writer before any assertion, including a missed wait or early read.
+        let deadline = Instant::now() + WAIT;
+        while blocked.load(Ordering::Acquire) == baseline
+            && !reading.is_finished()
+            && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        let waited = blocked.load(Ordering::Acquire) > baseline;
+        let early = page.try_recv();
+        let during = shared.generation(Cache::Replay);
+        release.send(()).unwrap();
+        assert!(waited, "warmed reader bypassed the SQL publication fence");
+        assert!(matches!(early, Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(during, generation);
+        let transfer = result.recv_timeout(WAIT).unwrap();
+        let page = page.recv_timeout(WAIT).unwrap();
+        writing.join().unwrap();
+        reading.join().unwrap();
+
+        if fail {
+            assert_eq!(transfer.unwrap_err().code, "EIO");
+            assert!(page.is_err());
+            assert!(sessions.worker_coordination().is_err());
+            assert!(activity().is_err());
+            assert_eq!(shared.generation(Cache::Replay), generation);
+            assert!(service.local.lock().credentials.is_empty());
+        } else {
+            let transfer = transfer.unwrap();
+            assert_eq!(transfer["committed"], true);
+            assert_eq!(shared.generation(Cache::Replay), generation + 1);
+            for view in [page.unwrap(), sessions.worker_coordination().unwrap()] {
+                assert_eq!(array(&view).len(), 2);
+                for id in [WORKER, MANUAL] {
+                    assert!(array(&view).iter().any(|s| s["sessionId"] == id));
+                }
+            }
+            assert!(array(&activity().unwrap()["events"]).iter().any(|e| {
+                e["kind"] == "worker.handoff" && e["causationId"] == transfer["handoffId"]
+            }));
+        }
+    }
+}
+
+#[test]
 fn failed_ack_after_sql_commit_holds_queue_and_pages_until_restart() {
     let (dir, service, f) = setup();
     activate(&dir);

@@ -75,14 +75,11 @@ impl Fleet {
         clock: impl Fn() -> i64,
     ) -> Result<FleetReply> {
         let matched = base.is_some() && base == retained.as_deref();
+        let (replay, custody) = model.0.custody()?;
         let generation = crate::projection::shared::Generation {
             catalog: model.0.generation,
-            replay: model
-                .0
-                .shared
-                .generation(crate::projection::shared::Cache::Replay),
+            replay,
         };
-        let custody = model.0.custody()?;
         let live = (!model.1.rows.is_empty()).then_some(model.1.revision);
         let now = clock();
         let validate = self.generation != Some(generation) || !matched || now >= self.validate_at;

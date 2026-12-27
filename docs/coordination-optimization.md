@@ -411,3 +411,33 @@ replay. These are process exits on the bundled Unix pager. They do not
 simulate torn sectors or prove recovery after power loss. The benchmark
 points above precede this change. No open with an unsealed journal is
 included in those timing distributions.
+
+## Warmed fleet cache regression
+
+The paired mixed workload above reads event pages. A warmed
+`fleet.workerCoordination` lookup has a separate cache path. At `2c3aee5`
+that path could observe the temporary uncertainty flag between arming a
+write and finishing publication, even when the commit succeeded. A writer
+now holds the SQLite publication mutex until its receipt and projections
+advance. On error the mutex releases with the uncertain state intact.
+Readers wait on that mutex, then check the replay generation. They must
+never take the outer pending lock while pinned to replay. The writer only
+tries the replay slot without blocking. The fleet response carries the
+generation selected with the actual custody view.
+
+Run the deterministic paused-writer success and failure test and the
+separate socket probe from the checkout root on an isolated test build.
+
+```sh
+cargo test --locked --manifest-path native/Cargo.toml -p cyberdeck-broker --lib -- \
+  warmed_fleet_reader_waits_for_sql_publication_and_holds_on_failed_ack
+cargo build --locked --manifest-path native/Cargo.toml -p cyberdeck-broker --bin cyberdeck-broker
+python3 scripts/prove-coordination-cache.py --broker "$PWD/native/target/debug/cyberdeck-broker"
+```
+
+The socket probe uses four independent reader loops, fifty successful
+adoptions, an exact retry and a conflicting request. The reader count
+depends on scheduling. Every attempted fleet call must return a complete
+page. A clean shutdown, export and receipt verification must also pass.
+This is a correctness regression. The historical timing samples predate
+the cache fix and cannot qualify the revised path for release.
