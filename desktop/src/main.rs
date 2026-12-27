@@ -442,6 +442,15 @@ impl Deck {
                 events,
                 more,
             } if epoch == self.epoch && Some(&id) == self.selected.as_ref() => {
+                // Output-only pages advance the adapter cursor without adding chat rows.
+                // A reload, error recovery or loading transition still needs a redraw.
+                if events.is_empty()
+                    && !self.replace_history
+                    && self.history_error.is_empty()
+                    && self.loading == more
+                {
+                    return;
+                }
                 self.history_error.clear();
                 self.loading = more;
                 if std::mem::take(&mut self.replace_history) {
