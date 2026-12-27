@@ -123,8 +123,13 @@ impl Trial<'_> {
     }
 
     fn child(&self, stage: &str, n: usize) -> Result<()> {
-        let executable = match (self.mode, env::var_os("CD_BENCH_JSONL_BIN")) {
-            ("jsonl", Some(baseline)) => fs::canonicalize(baseline)?,
+        self.child_image(stage, n, None)
+    }
+
+    fn child_image(&self, stage: &str, n: usize, image: Option<&Path>) -> Result<()> {
+        let executable = match (self.mode, image, env::var_os("CD_BENCH_JSONL_BIN")) {
+            ("sqlite", Some(previous), _) => fs::canonicalize(previous)?,
+            ("jsonl", _, Some(baseline)) => fs::canonicalize(baseline)?,
             _ => env::current_exe()?,
         };
         eprintln!("BROKER_ATTEMPT {} {} {stage}", self.round, self.mode);

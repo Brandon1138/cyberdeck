@@ -37,15 +37,26 @@ fn compare_cloned_storage() -> Result<()> {
     }
     files::sync_and_close(file.into_inner()?)?;
     eprintln!("BROKER_SEED {class} {n} {total} {:x}", hash.finalize());
-    let mut modes = ["jsonl", "sqlite"];
+    // An optional third arm runs the prior SQLite implementation through
+    // its own activation, crash and recovery on a separate clone of the seed.
+    let previous = env::var_os("CD_BENCH_PREVIOUS_SQL_BIN").map(std::path::PathBuf::from);
+    let mut modes = vec!["jsonl", "sqlite"];
+    if previous.is_some() {
+        modes.insert(0, "previous");
+    }
     if env::var("CD_BENCH_FIRST").as_deref() == Ok("sqlite") {
         modes.reverse();
     }
     for round in 1..=rounds {
         let pair = tempfile::tempdir_in(tmp.path())?;
         let mut digest = None;
-        for mode in modes {
-            let root = pair.path().join(mode);
+        for &label in &modes {
+            let (mode, image) = match label {
+                "previous" => ("sqlite", previous.as_deref()),
+                _ => (label, None),
+            };
+            eprintln!("BROKER_ARM {round} {label}");
+            let root = pair.path().join(label);
             let path = WorkerCoordinationStore::new(&root).path;
             files::write_atomic_private_file(
                 &root.join("synthetic.marker"),
@@ -61,14 +72,14 @@ fn compare_cloned_storage() -> Result<()> {
                 round,
             };
             if mode == "sqlite" {
-                trial.child("activate", n)?;
+                trial.child_image("activate", n, image)?;
             }
-            trial.child(if round == rounds { "crash" } else { "work" }, n)?;
+            trial.child_image(if round == rounds { "crash" } else { "work" }, n, image)?;
             if mode == "jsonl" {
                 assert_eq!(before != path.metadata()?.ino(), class == "due");
             }
             if round == rounds {
-                trial.child("recover", n + STEP)?;
+                trial.child_image("recover", n + STEP, image)?;
                 let result = fs::read(root.join("readback"))?;
                 assert_eq!(result.len(), 32);
                 assert_eq!(&result, digest.get_or_insert_with(|| result.clone()));
