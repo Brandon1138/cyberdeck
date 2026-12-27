@@ -357,3 +357,18 @@ fn report_summary_follows_reassignment_resolution_and_reordering() {
     update("one", "a", 9, true);
     update("two", "a", 10, false);
 }
+
+#[test]
+fn borrowed_projection_matches_js_order_and_presence() {
+    let row = jsjson::parse(r#"{"actor":{"name":"\ud800","9":1.0,"4":[1e-7,"𝄞"]},"subjectId":null,"operation":"test","extra":42}"#).unwrap();
+    let keys = ["auditId", "operation", "actor", "subjectId", "occurredAt"];
+    let prior = Value::Object(
+        keys.iter()
+            .filter_map(|&k| row.get(k).map(|v| (k.into(), v.clone())))
+            .collect(),
+    );
+    assert_eq!(
+        encode_fields(&row, &keys).unwrap(),
+        jsjson::stringify(&prior).unwrap()
+    );
+}

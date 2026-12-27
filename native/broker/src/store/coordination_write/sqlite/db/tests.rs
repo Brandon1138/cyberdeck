@@ -315,7 +315,16 @@ fn revalidation_refuses_structurally_valid_but_inconsistent_state() -> Result<()
         let alter = Connection::open(&copy)?;
         alter.execute_batch(sql)?;
         drop(alter);
-        let result = Database::open(&copy, f.id).and_then(|db| db.validate(|_, _| Ok(())));
+        let mut visited = 0;
+        let result = Database::open(&copy, f.id).and_then(|db| {
+            db.validate(|_, _| {
+                visited += 1;
+                Ok(())
+            })
+        });
+        if sql == "UPDATE metadata SET seq=seq+1" {
+            assert_eq!(visited, 0);
+        }
         assert!(result.is_err(), "{sql}");
     }
     // Also reject physical truncation and trailing garbage, even if the

@@ -23,6 +23,9 @@ pub(super) fn trim(s: &str) -> &str {
 // Zod string bounds count Unicode code points. Each unpaired JS unit
 // contributes one error item, and a surrogate pair contributes one scalar.
 pub(crate) fn zod_len(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
     char::decode_utf16(crate::jsjson::utf16_units(s)).count()
 }
 
@@ -175,7 +178,11 @@ fn normalize_inner(schema: &Value, value: &Value, key: &str, catalog: bool) -> R
 
 fn object(schema: &Value, input: &Value, key: &str, catalog: bool) -> Result<Value> {
     let fields = input.as_object().ok_or_else(corrupt)?;
-    let mut row = crate::jsjson::Document(Value::Object(Map::new()));
+    // Preallocate only for declared properties, never for unknown input.
+    let capacity = schema["properties"]
+        .as_object()
+        .map_or(0, |p| p.len().min(fields.len()));
+    let mut row = crate::jsjson::Document(Value::Object(Map::with_capacity(capacity)));
     let result = row.as_object_mut().ok_or_else(corrupt)?;
     if let Some(properties) = schema["properties"].as_object() {
         for (name, rule) in properties {

@@ -226,6 +226,14 @@ pub(super) fn validate(
 ) -> Result<SeenIds> {
     #[cfg(test)]
     let mut phases = phases::Profile::new();
+    // Traverse the history table's leaf pages in key order before the
+    // integrity checker probes its unique index and follows foreign keys.
+    // This checks cardinality early and allows sequential readahead on a
+    // cold database, using the same pinned snapshot and SQLite descriptor.
+    let rows: usize = db.query_row("SELECT count(*) FROM history NOT INDEXED", [], |r| r.get(0))?;
+    require(rows == tip.seq)?;
+    #[cfg(test)]
+    phases.mark("history_count");
     let status: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
     require(status == "ok")?;
     #[cfg(test)]

@@ -80,6 +80,30 @@ fn retain(row: &mut Value, keys: &[&str]) {
     }
 }
 
+// The scratch tables keep fixed, ordered subsets of each envelope. Borrow
+// nested values while encoding so an audit or event never needs a second tree.
+fn encode_fields(row: &Value, keys: &[&str]) -> serde_json::Result<String> {
+    struct Fields<'a>(&'a Value, &'a [&'a str]);
+
+    impl serde::Serialize for Fields<'_> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(None)?;
+            for &key in self.1 {
+                if let Some(value) = self.0.get(key) {
+                    map.serialize_entry(key, &jsjson::Js(value))?;
+                }
+            }
+            map.end()
+        }
+    }
+
+    String::from_utf8(jsjson::to_vec(&Fields(row, keys))?).map_err(serde::ser::Error::custom)
+}
+
 impl History {
     pub(crate) fn new() -> Result<Self> {
         let db = Connection::open("")?;
@@ -273,42 +297,33 @@ impl History {
                 .execute([text(&c["workerId"]), text(&c["correlationId"])])?;
         }
         for audit in super::rows(&row["audits"]) {
-            let a = Value::Object(
-                ["auditId", "operation", "actor", "subjectId", "occurredAt"]
-                    .into_iter()
-                    .filter_map(|k| audit.get(k).map(|v| (k.to_owned(), v.clone())))
-                    .collect(),
-            );
+            let body = encode_fields(
+                audit,
+                &["auditId", "operation", "actor", "subjectId", "occurredAt"],
+            )?;
             self.db
                 .prepare_cached("INSERT INTO audits VALUES (?)")?
-                .execute([jsjson::stringify(&a)?])?;
+                .execute([body])?;
         }
         for e in super::rows(&row["events"]) {
             // UPSERT preserves the first rowid even when the ordinal changes.
             // TS sorts a Map stably by latest ordinal, then first insertion.
             let page = jsjson::stringify(&compact(e))?;
             // The notification feed (p2-notify) needs these uncompacted fields.
-            let mut feed = serde_json::Map::new();
-            for key in FEED_EVENT_FIELDS {
-                if let Some(v) = e.get(key) {
-                    feed.insert(key.into(), v.clone());
-                }
-            }
-            let mut report = serde_json::Map::new();
-            for key in [
-                "workerId",
-                "eventId",
-                "timestamp",
-                "submissionHash",
-                "controllerLeaseVersion",
-                "state",
-                "resolvedBy",
-                "resolvedAt",
-            ] {
-                if let Some(v) = e.get(key) {
-                    report.insert(key.into(), v.clone());
-                }
-            }
+            let feed = encode_fields(e, &FEED_EVENT_FIELDS)?;
+            let report = encode_fields(
+                e,
+                &[
+                    "workerId",
+                    "eventId",
+                    "timestamp",
+                    "submissionHash",
+                    "controllerLeaseVersion",
+                    "state",
+                    "resolvedBy",
+                    "resolvedAt",
+                ],
+            )?;
             self.db
                 .prepare_cached(
                     "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)
@@ -327,8 +342,8 @@ impl History {
                     text(&e["kind"]),
                     text(&e["severity"]),
                     page,
-                    jsjson::stringify(&Value::Object(report))?,
-                    jsjson::stringify(&Value::Object(feed))?
+                    report,
+                    feed
                 ])?;
         }
         Ok(())
