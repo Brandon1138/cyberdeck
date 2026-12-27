@@ -128,6 +128,7 @@ function request(overrides: Partial<StartSessionRequest> = {}): StartSessionRequ
 
 function harness(options: {
   failAttachJournal?: boolean;
+  onAttachJournal?: () => Promise<void>;
   maxConcurrentWorkers?: number | null;
   exitOnKill?: boolean;
   workerStallSeconds?: number;
@@ -236,6 +237,7 @@ function harness(options: {
       if (options.failAttachJournal === true && event.type === "session.attached") {
         throw new Error("journal unavailable");
       }
+      if (event.type === "session.attached" && options.onAttachJournal) await options.onAttachJournal();
       if (options.failJournal?.(event) === true) throw new Error("journal unavailable");
       events.push(event);
     } },
@@ -1386,6 +1388,29 @@ describe("SessionRegistry", () => {
       source: "human",
       text: "Inspect the failure",
     }));
+  });
+
+  it.each(["control", "watch"] as const)("keeps %s replay separate from live bytes during attach persistence", async mode => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const { registry, ptys } = harness({
+      onAttachJournal: () => { entered.resolve(); return release.promise; },
+    });
+    const record = await registry.start(request());
+    const pty = ptys[0]!;
+    const repeat = "ready\r\n";
+    pty.emitOutput(repeat);
+    const history = pty.snapshot();
+    const live: Buffer[] = [];
+    const attaching = registry.attach(record.id, "client", mode, chunk => live.push(chunk));
+    await entered.promise;
+    pty.emitOutput(repeat);
+    pty.emitOutput("→ ");
+    release.resolve();
+    const replay = await attaching;
+    expect(replay).toEqual(history);
+    expect(live).toEqual([Buffer.from(repeat), Buffer.from("→ ")]);
+    expect(Buffer.concat([replay, ...live])).toEqual(pty.snapshot());
   });
 
   it("allows one controller and multiple watchers and broadcasts output", async () => {

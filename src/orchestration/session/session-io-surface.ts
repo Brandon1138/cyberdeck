@@ -89,14 +89,16 @@ export class SessionIoSurface {
     }
     updateAttachmentState(runtime);
     try {
+      // The sink is live. Snapshot before the journal can yield to another output callback.
+      const replay = sessionRuntime.snapshot();
       await this.catalog.appendEvent("session.attached", sessionId, { clientId, mode });
+      return replay;
     } catch (error) {
       if (runtime.controller?.clientId === clientId) delete runtime.controller;
       runtime.watchers.delete(clientId);
       updateAttachmentState(runtime);
       throw error;
     }
-    return sessionRuntime.snapshot();
   }
 
   async detach(sessionId: string, clientId: string): Promise<void> {

@@ -27,6 +27,7 @@ class FakeTransport implements AttachTransport {
   readonly requests: Array<{ method: string; params: unknown }> = [];
   /** Requests and the close, in the order they happened. */
   readonly events: string[] = [];
+  attachGate: Promise<void> | undefined;
   /** Held open to observe what the attachment does while a detach is still in flight. */
   detachGate: Promise<unknown> | undefined;
   detachFailure: Error | undefined;
@@ -55,6 +56,7 @@ class FakeTransport implements AttachTransport {
       sessionId: TEST_SESSION_ID,
       data: Buffer.from("LIVE").toString("base64"),
     });
+    if (this.attachGate !== undefined) await this.attachGate;
     return {
       data: Buffer.from(this.replay).toString("base64"),
       ...(this.sessionKind === undefined ? {} : { session: { kind: this.sessionKind } }),
@@ -93,6 +95,65 @@ const inputFrames = (transport: FakeTransport) => transport.sent
   .map((frame) => Buffer.from((frame as { data: string }).data, "base64"));
 
 describe("attachSession", () => {
+  it.each(["control", "watch"] as const)("drains %s replay and queued output before an early exit", async mode => {
+    const input = new FakeInput();
+    const output = new FakeOutput();
+    const transport = new FakeTransport("worker", "\u001b[6nready\r\n");
+    let release!: () => void;
+    transport.attachGate = new Promise<void>(resolve => { release = resolve; });
+    const onAttached = vi.fn();
+    const attached = attachSession({ sessionId: TEST_SESSION_ID, mode, transport,
+      input, output, signals: new EventEmitter(), onAttached });
+    const tail = Buffer.from("→ done\r\n");
+    for (const chunk of [tail.subarray(0, 1), tail.subarray(1)]) {
+      transport.emitFrame({ type: "output", sessionId: TEST_SESSION_ID, data: chunk.toString("base64") });
+    }
+    transport.emitFrame({ type: "session-ended", sessionId: TEST_SESSION_ID, exitCode: 0 });
+    expect(output.chunks).toHaveLength(0);
+    release();
+
+    await expect(attached).resolves.toBe(0);
+    expect(Buffer.concat(output.chunks).toString()).toBe("ready\r\nLIVE→ done\r\n");
+    expect(onAttached).not.toHaveBeenCalled();
+    expect(input.setRawMode).not.toHaveBeenCalled();
+    expect(input.resume).not.toHaveBeenCalled();
+    expect(transport.sent).toEqual([]);
+    expect(transport.close).toHaveBeenCalledOnce();
+  });
+
+  it("prints a failure from the same read as the response after replay and live output", async () => {
+    const input = new FakeInput();
+    const output = new FakeOutput();
+    const transport = new FakeTransport();
+    const attached = attachSession({ sessionId: TEST_SESSION_ID, mode: "control", transport,
+      input, output, signals: new EventEmitter(), closeTransport: false });
+    // RpcClient dispatches the whole read before the resolved request's .then can run.
+    transport.emitFrame({ type: "session-failed", sessionId: TEST_SESSION_ID,
+      code: "SESSION_ERRORED", message: "provider failed" });
+    transport.emitFrame({ type: "session-ended", sessionId: TEST_SESSION_ID, exitCode: 1 });
+    await expect(attached).resolves.toBe(1);
+    expect(Buffer.concat(output.chunks).toString()).toBe("REPLAYLIVE\r\nCyberdeck SESSION_ERRORED: provider failed\r\n");
+    expect(input.setRawMode).not.toHaveBeenCalled();
+    expect(transport.sent).toEqual([]);
+    expect(transport.close).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { type: "session-ended", exitCode: 0 },
+    { type: "session-failed", code: "SESSION_ERRORED", message: "provider failed" },
+  ] as const)("preserves $type if the connection closes before replay", async frame => {
+    const output = new FakeOutput();
+    const transport = new FakeTransport();
+    const attached = attachSession({ sessionId: TEST_SESSION_ID, mode: "watch", transport,
+      input: new FakeInput(), output, signals: new EventEmitter() });
+    transport.emitFrame({ ...frame, sessionId: TEST_SESSION_ID });
+    transport.emitClose();
+    const failed = frame.type === "session-failed";
+    await expect(attached).resolves.toBe(failed ? 1 : 0);
+    expect(Buffer.concat(output.chunks).toString()).toBe(failed ? "\r\nCyberdeck SESSION_ERRORED: provider failed\r\n" : "");
+    expect(transport.close).toHaveBeenCalledOnce();
+  });
+
   it("filters historical terminal probes while preserving live queries and control input", async () => {
     const input = new FakeInput();
     const output = new FakeOutput();
