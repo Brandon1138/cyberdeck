@@ -46,3 +46,13 @@ Budget polling and update callbacks share a scheduler. Scheduled checks recheck
 the last refresh time and in-flight work before starting another measurement,
 preventing periodic checks from racing observation-triggered follow-up timers.
 Explicit refreshes and durable soft/hard enforcement retain their behavior.
+
+## Native publication
+
+After a successful coordination append, sync and close, a changed timestamp
+can be confirmed once under the same lock. The broker requires the same
+private file identity and length, a stable scan matching the entire validated
+prefix and exact new line, and a second successful sync, close and path check.
+A stale selection, missing proof or unresolved change still blocks publication.
+See the [restart reproduction and storage proposal](../coordination-storage-review.md)
+and [isolated benchmark](../coordination-benchmark.md).
