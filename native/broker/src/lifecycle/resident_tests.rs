@@ -74,7 +74,20 @@ async fn resident_broker_child() {
     };
     let startup = tokio::task::spawn_blocking(move || {
         if !root.join("drift").exists() {
-            return Startup::recover(paths);
+            let mut startup = Startup::recover(paths)?;
+            if root.join("selected").exists() && !root.join("continue").exists() {
+                // The first broker records the observation through its own
+                // writer. The replacement must observe the lost binding.
+                let state = root.join("state");
+                let shared = startup.methods.reads(Arc::new(ReadContext {
+                    state_dir: state.clone(),
+                }));
+                shared
+                    .coordination
+                    .locked(&state, &shared, |journal| journal.append(connected()))
+                    .unwrap();
+            }
+            return Ok(startup);
         }
         let log = root.join(JOURNAL);
         Startup::with_runtime(paths, |step| {
@@ -171,7 +184,7 @@ impl Fixture<'_> {
         // bind(2) makes the pathname visible before listen(2) can accept a connection.
         let mut connected = None;
         until_timeout(
-            if root.join("drift").exists() || root.join("scaled").exists() {
+            if root.join("drift").exists() || root.join("selected").exists() {
                 180
             } else {
                 10
@@ -241,22 +254,29 @@ fn scaled_sqlite_startup_disconnect_preserves_conversation() {
 
 const JOURNAL: &str = "state/orchestration/worker-coordination-v1.jsonl";
 
-fn seed_recovery(root: &Path, bytes: u64) -> u64 {
+const WHEN: &str = "2026-12-15T00:00:00.000Z";
+
+fn connected() -> Value {
+    json!({"schemaVersion":1,"recordType":"worker-coordination.transaction",
+        "transactionId":Uuid::new_v4(),"persistedAt":WHEN,
+        "liveness":[{"controller":{"controllerId":"fixture","familyId":"fixture",
+        "scope":{"kind":"fleet","scopeId":"fleet"}},"state":"connected","observedAt":WHEN,
+        "reason":"fixture","session":{"sessionId":Uuid::new_v4(),"generation":1}}]})
+}
+
+fn seed_recovery(root: &Path, bytes: u64, sqlite: bool) -> u64 {
     let path = root.join(JOURNAL);
     let mut file = crate::store::files::open_private_append_file(&path).unwrap();
     // A vanished binding requires one startup disconnect even with no workers.
     // Include old sparse v1 envelopes with enough retained receipts to exercise
     // real replay without compacting away the workload.
-    let when = "2026-12-15T00:00:00.000Z";
-    let mut row = json!({"schemaVersion":1,"recordType":"worker-coordination.transaction",
-        "transactionId":Uuid::new_v4(),"persistedAt":when,
-        "liveness":[{"controller":{"controllerId":"fixture","familyId":"fixture",
-        "scope":{"kind":"fleet","scopeId":"fleet"}},"state":"connected","observedAt":when,
-        "reason":"fixture","session":{"sessionId":Uuid::new_v4(),"generation":1}}]});
-    writeln!(file, "{row}").unwrap();
+    let mut row = connected();
+    if !sqlite {
+        writeln!(file, "{row}").unwrap();
+    }
     row["liveness"] = json!([]);
     row["receipts"] = json!([{"mutationId":"seed","operation":"event-submit",
-        "recordedAt":when,"result":"x".repeat(8192)}]);
+        "recordedAt":WHEN,"result":"x".repeat(8192)}]);
     let template = row.to_string();
     let transaction = row["transactionId"].as_str().unwrap();
     let mut length = file.metadata().unwrap().len();
@@ -268,7 +288,9 @@ fn seed_recovery(root: &Path, bytes: u64) -> u64 {
         length += line.len() as u64 + 1;
     }
     crate::store::files::sync_and_close(file).unwrap();
-    fs::write(root.join("drift"), []).unwrap();
+    if !sqlite {
+        fs::write(root.join("drift"), []).unwrap();
+    }
     length
 }
 
@@ -283,6 +305,16 @@ fn outage(seed: Option<u64>, sqlite: bool) {
         std::os::unix::net::UnixListener::bind(root.join("probe.sock"))
             .expect("requires local AF_UNIX bind"),
     );
+    let state = root.join("state");
+    // Select offline before either broker starts. An outstanding supervised
+    // handoff intentionally forbids a store transition, even between PIDs.
+    let mut cut = None;
+    if sqlite {
+        crate::store::files::ensure_private_directory(&state).unwrap();
+        cut = seed.map(|bytes| seed_recovery(root, bytes, true));
+        maintain_coordination(&state, "activate").unwrap();
+        fs::write(root.join("selected"), []).unwrap();
+    }
     let mut fixture = Fixture { root, child: None };
     let mut wire = fixture.start();
     let request = Uuid::new_v4();
@@ -312,14 +344,15 @@ fn outage(seed: Option<u64>, sqlite: bool) {
     fixture.shutdown(wire);
     fs::write(root.join("continue"), []).unwrap();
     until(|| root.join("alive").exists());
-    let cut = seed.map(|bytes| seed_recovery(root, bytes));
-    let state = root.join("state");
     if sqlite {
-        // SQLite never opens the v1 path for an append. Only the v1 run
-        // can inject the timestamp change at that publication barrier.
-        fs::remove_file(root.join("drift")).unwrap();
-        maintain_coordination(&state, "activate").unwrap();
-        fs::write(root.join("scaled"), []).unwrap();
+        assert!(matches!(
+            maintain_coordination(&state, "downgrade"),
+            Err(BrokerError::Store(crate::store::StoreError::Changed(
+                "Resolve pending broker maintenance before changing the coordination store"
+            )))
+        ));
+    } else {
+        cut = seed.map(|bytes| seed_recovery(root, bytes, false));
     }
     let start = Instant::now();
     let mut wire = fixture.start();

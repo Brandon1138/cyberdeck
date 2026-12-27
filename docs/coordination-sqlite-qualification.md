@@ -100,15 +100,20 @@ CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   scaled_startup_liveness_survives_timestamp_drift --ignored --nocapture --test-threads=1
 ```
 
-One Linux release-mode pair used a 337,007,569-byte v1 seed, a supervised fake
-provider, a broker outage and a new listener. The corrected JSONL arm injected a
-timestamp change at the original sync boundary. It reached the listener in 14.35 s.
-The SQLite arm imported the seed offline and reached the listener in 12.31 s after
-the import. Both recovered the conversation and checked the startup disconnect.
-These times cover the replacement process up to socket connection for this particular
-fixture. They exclude import, full signed maintenance, the separate instruction
-workload and the historical archive. This seed differs from the high-receipt
-[storage workload](coordination-qualification-benchmark.md). Do not combine samples.
+The scaled rehearsal uses a 337 MB v1 seed, a supervised fake provider, a broker
+outage and a new listener. The JSONL arm injects timestamp drift at the original
+sync boundary. The SQLite arm imports offline **before the first launch**. The
+first broker commits a connected observation through its own selected writer.
+Between processes the test requires an attempted downgrade to fail because the
+handoff is outstanding. It then requires exactly one recovery disconnect and its
+receipt, the same session, generation, incarnation and supervisor, one provider
+launch and an answer that depends on the original conversation.
+
+The timer covers replacement process start through socket connection. It excludes
+import, full signed maintenance, the separate instruction workload and the historical
+archive. This seed differs from the high-receipt
+[storage workload](coordination-qualification-benchmark.md). Do not combine samples
+or use an earlier run which selected SQLite between broker processes.
 
 The SQL path also runs the activity stream and cursor oracle from `p2-replay` and the
 `small` and `retirement` histories from `p2-startup`. The latter compare the complete
