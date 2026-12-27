@@ -170,27 +170,34 @@ impl Fixture<'_> {
         self.child = Some(cmd.spawn().unwrap());
         // bind(2) makes the pathname visible before listen(2) can accept a connection.
         let mut connected = None;
-        until_timeout(if root.join("drift").exists() { 180 } else { 10 }, || {
-            assert!(
-                self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
-                "fixture failed before listen"
-            );
-            match UnixStream::connect(root.join("broker.sock")) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    true
+        until_timeout(
+            if root.join("drift").exists() || root.join("scaled").exists() {
+                180
+            } else {
+                10
+            },
+            || {
+                assert!(
+                    self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+                    "fixture failed before listen"
+                );
+                match UnixStream::connect(root.join("broker.sock")) {
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        true
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        false
+                    }
+                    Err(error) => panic!("fixture connect failed: {error}"),
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    false
-                }
-                Err(error) => panic!("fixture connect failed: {error}"),
-            }
-        });
+            },
+        );
         let stream = connected.unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -207,18 +214,29 @@ impl Fixture<'_> {
 
 #[test]
 fn separate_broker_outage_preserves_conversation() {
-    outage(None);
+    outage(None, false);
 }
 
 #[test]
 fn startup_liveness_survives_timestamp_drift() {
-    outage(Some(0));
+    outage(Some(0), false);
 }
 
 #[test]
 #[ignore = "generates a 337 MB synthetic coordination journal, use --release"]
 fn scaled_startup_liveness_survives_timestamp_drift() {
-    outage(Some(337_000_000));
+    outage(Some(337_000_000), false);
+}
+
+#[test]
+fn sqlite_startup_disconnect_preserves_conversation() {
+    outage(Some(0), true);
+}
+
+#[test]
+#[ignore = "imports 337 MB of v1 history and recovers from SQLite, use --release"]
+fn scaled_sqlite_startup_disconnect_preserves_conversation() {
+    outage(Some(337_000_000), true);
 }
 
 const JOURNAL: &str = "state/orchestration/worker-coordination-v1.jsonl";
@@ -254,7 +272,7 @@ fn seed_recovery(root: &Path, bytes: u64) -> u64 {
     length
 }
 
-fn outage(drift: Option<u64>) {
+fn outage(seed: Option<u64>, sqlite: bool) {
     let tmp = tempfile::Builder::new()
         .prefix("cd-pty-")
         .tempdir_in("/tmp")
@@ -294,10 +312,42 @@ fn outage(drift: Option<u64>) {
     fixture.shutdown(wire);
     fs::write(root.join("continue"), []).unwrap();
     until(|| root.join("alive").exists());
-    let cut = drift.map(|bytes| seed_recovery(root, bytes));
+    let cut = seed.map(|bytes| seed_recovery(root, bytes));
+    let state = root.join("state");
+    if sqlite {
+        // SQLite never opens the v1 path for an append. Only the v1 run
+        // can inject the timestamp change at that publication barrier.
+        fs::remove_file(root.join("drift")).unwrap();
+        maintain_coordination(&state, "activate").unwrap();
+        fs::write(root.join("scaled"), []).unwrap();
+    }
     let start = Instant::now();
     let mut wire = fixture.start();
-    if let Some(cut) = cut {
+    if sqlite {
+        eprintln!(
+            "SQLite with {} imported bytes to listen in {:?}",
+            cut.unwrap(),
+            start.elapsed()
+        );
+        assert!(maintain_coordination(&state, "downgrade").is_err());
+        let store = crate::store::WorkerCoordinationStore::new(&state);
+        let selection = crate::store::coordination_write::sqlite::selected(&store.path)
+            .unwrap()
+            .unwrap();
+        let db = selection.reader(&store.path).unwrap();
+        let mut recovered = 0;
+        db.validate_rows(|_, _, row| {
+            if row["liveness"][0]["controller"]["controllerId"] == "fixture"
+                && row["liveness"][0]["state"] == "disconnected"
+            {
+                assert_eq!(row["receipts"][0]["operation"], "liveness");
+                recovered += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(recovered, 1);
+    } else if let Some(cut) = cut {
         use std::io::{Seek, SeekFrom};
         eprintln!("replayed {cut} bytes to listen in {:?}", start.elapsed());
         let mut file = fs::File::open(root.join(JOURNAL)).unwrap();

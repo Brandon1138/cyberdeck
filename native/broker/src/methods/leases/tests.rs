@@ -3,6 +3,7 @@ mod batches;
 mod projection;
 mod publication;
 mod socket;
+mod sqlite;
 use super::*;
 use crate::projection::shared::Cache;
 use std::fs;
