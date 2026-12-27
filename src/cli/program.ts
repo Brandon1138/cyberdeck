@@ -15,6 +15,7 @@ import type {
 
 export interface CreateProgramOptions {
   maintainStrigoi?: typeof import("./strigoi-maintenance-local.js").maintainStrigoi;
+  reconnectStrigoi?: typeof import("./strigoi-reconnect.js").reconnectStrigoi;
   strigoi?: import("./toolkit.js").StrigoiCliRequest;
   strigoiWatch?: () => Promise<number>;
   runDefault?: () => Promise<void>;

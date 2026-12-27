@@ -80,7 +80,7 @@ impl LiveRegistry {
         let session = self.session(id)?;
         let serial = session.lock().attachment_tail.clone();
         let _owned = serial.lock().await;
-        let (handle, epoch) = {
+        let (replay, epoch) = {
             let mut r = session.lock();
             r.settled()?;
             if !r.active() {
@@ -89,7 +89,7 @@ impl LiveRegistry {
                     "Session is not active; resume it before attaching",
                 ));
             }
-            let handle = r.runtime()?.clone();
+            r.runtime()?;
             match mode {
                 AttachmentMode::Control => {
                     if r.controller.is_some() && r.controller() != Some(client) {
@@ -106,7 +106,9 @@ impl LiveRegistry {
                 }
             }
             r.attachment_state();
-            (handle, r.epoch)
+            // Snapshot under the same lock that selects live recipients, before
+            // persisting the attachment can yield to another output callback.
+            (r.published.snapshot(), r.epoch)
         };
         let mode = if mode == AttachmentMode::Control {
             "control"
@@ -127,7 +129,7 @@ impl LiveRegistry {
             }
             return Err(e);
         }
-        Ok(handle.snapshot())
+        Ok(replay)
     }
     pub async fn detach(&self, id: &str, client: &str) -> Result<()> {
         let session = self.session(id)?;

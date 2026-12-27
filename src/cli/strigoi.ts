@@ -36,6 +36,13 @@ export function registerStrigoiCommands(program: Command, context: CliProgramCon
       print(report);
       if (report.outcome === "held" || (options.confirmRebuildAndRestart && report.outcome !== "completed")) process.exitCode = 1;
     });
+  root.command("reconnect")
+    .description("Reconnect a Strigoi that outlived its broker. Keeps the conversation and restarts nothing.")
+    .action(async () => {
+      const report = await context.reconnectStrigoi();
+      print(report);
+      if (report.outcome === "held") process.exitCode = 1;
+    });
   // The operator's standing choice: always the newest Astra, at its persistent effort.
   root.command("enable").description("Configure Strigoi; a running Strigoi takes a new model or effort at its next renewal")
     .option("--provider <provider>", "provider", "codex").option("--model <id>", `model id, or ${STRIGOI_LATEST_ASTRA} for the newest Astra at every launch`, STRIGOI_LATEST_ASTRA)
