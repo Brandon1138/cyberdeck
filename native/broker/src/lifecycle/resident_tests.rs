@@ -48,6 +48,7 @@ printf 'outage-%s\n' "$first"
 : > alive
 IFS= read -r second
 printf '%s-%s-%s' "$$" "$first" "$second" > proof
+printf 'fresh-%s-%s-%s\n' "$$" "$first" "$second"
 : > proof-ready
 while IFS= read -r line; do :; done
 "#
@@ -356,11 +357,62 @@ fn outage(seed: Option<u64>, sqlite: bool) {
     }
     let start = Instant::now();
     let mut wire = fixture.start();
+    let listen = start.elapsed();
+    let adopt = wire.rpc(
+        "strigoi.maintenance",
+        json!({"action":"adopt","requestId":request}),
+    );
+    assert_eq!(adopt["phase"], "attached", "{adopt}");
+    assert_eq!(adopt["ready"], true);
+    for field in ["sessionId", "incarnation", "generation", "supervisorPid"] {
+        assert_eq!(adopt[field], prepare[field]);
+    }
+    assert_ne!(adopt["brokerPid"], prepare["brokerPid"]);
+    let attach = wire.rpc("session.attach", target.clone());
+    let replay = STANDARD.decode(attach["data"].as_str().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&replay).contains("outage-alpha"));
+    wire.input(id, "beta\n");
+    // Observe new output on the replacement socket, not a fixture side effect.
+    let expected = format!("fresh-{}-alpha-beta", before["runtime"]["pid"]);
+    let mut response = Vec::new();
+    while !String::from_utf8_lossy(&response).contains(&expected) {
+        let mut line = String::new();
+        assert!(wire.0.read_line(&mut line).unwrap() > 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["type"], "output");
+        assert_eq!(&frame["sessionId"], id);
+        response.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
+        assert!(response.len() < 64 * 1024);
+    }
+    let fresh = start.elapsed();
+    until(|| root.join("proof-ready").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("proof")).unwrap(),
+        format!("{}-alpha-beta", before["runtime"]["pid"])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    if let Some(bytes) = cut {
+        eprintln!(
+            "BROKER_OUTAGE {}",
+            json!({
+                "mode":if sqlite {"sqlite"} else {"jsonl-drift"},
+                "seed_bytes":bytes, "listen_ms":listen.as_secs_f64()*1e3,
+                "fresh_ms":fresh.as_secs_f64()*1e3
+            })
+        );
+    }
+    // Do independent full-history checks after the reply timer.
     if sqlite {
         eprintln!(
             "SQLite with {} imported bytes to listen in {:?}",
             cut.unwrap(),
-            start.elapsed()
+            listen
         );
         assert!(maintain_coordination(&state, "downgrade").is_err());
         let store = crate::store::WorkerCoordinationStore::new(&state);
@@ -382,7 +434,7 @@ fn outage(seed: Option<u64>, sqlite: bool) {
         assert_eq!(recovered, 1);
     } else if let Some(cut) = cut {
         use std::io::{Seek, SeekFrom};
-        eprintln!("replayed {cut} bytes to listen in {:?}", start.elapsed());
+        eprintln!("replayed {cut} bytes to listen in {:?}", listen);
         let mut file = fs::File::open(root.join(JOURNAL)).unwrap();
         assert_eq!(
             file.metadata().unwrap().modified().unwrap(),
@@ -400,32 +452,6 @@ fn outage(seed: Option<u64>, sqlite: bool) {
             .count();
         assert_eq!(recovered, 1);
     }
-    let adopt = wire.rpc(
-        "strigoi.maintenance",
-        json!({"action":"adopt","requestId":request}),
-    );
-    assert_eq!(adopt["phase"], "attached", "{adopt}");
-    assert_eq!(adopt["ready"], true);
-    for field in ["sessionId", "incarnation", "generation", "supervisorPid"] {
-        assert_eq!(adopt[field], prepare[field]);
-    }
-    assert_ne!(adopt["brokerPid"], prepare["brokerPid"]);
-    let attach = wire.rpc("session.attach", target.clone());
-    let replay = STANDARD.decode(attach["data"].as_str().unwrap()).unwrap();
-    assert!(String::from_utf8_lossy(&replay).contains("outage-alpha"));
-    wire.input(id, "beta\n");
-    until(|| root.join("proof-ready").exists());
-    assert_eq!(
-        fs::read_to_string(root.join("proof")).unwrap(),
-        format!("{}-alpha-beta", before["runtime"]["pid"])
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("launches"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
     wire.rpc("session.detach", target);
     fixture.shutdown(wire);
 }
