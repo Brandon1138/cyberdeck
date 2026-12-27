@@ -8,7 +8,13 @@ use crate::{
     },
 };
 use parking_lot::Mutex;
-use std::{fs::File, io::Write, os::unix::fs::FileExt, path::Path};
+use sha2::Sha256;
+use std::{
+    fs::{File, Metadata},
+    io::Write,
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 
 #[cfg(test)]
 type SyncHook = Box<dyn Fn() -> Result<()> + Send>;
@@ -29,8 +35,16 @@ pub(super) struct Uncertain {
     body: Vec<u8>,
 }
 
-fn changed() -> StoreError {
-    StoreError::Changed("Worker coordination journal changed during publication")
+// Retain the public error code and message prefix. A shared broker log
+// should distinguish the guard that failed without exposing any record.
+macro_rules! changed {
+    ($stage:literal) => {
+        StoreError::Changed(concat!(
+            "Worker coordination journal changed during publication (",
+            $stage,
+            ")"
+        ))
+    };
 }
 
 pub(super) fn path(shared: &Shared) -> std::path::PathBuf {
@@ -62,12 +76,14 @@ impl Publication {
         pending: &mut Option<Uncertain>,
         path: &Path,
         expected: Option<Version>,
+        digest: Option<&Sha256>,
         mut file: File,
         body: Vec<u8>,
     ) -> Result<Version> {
-        let before = Version::from(file.metadata()?);
+        let original = file.metadata()?;
+        let before = Version::from(original.clone());
         if expected.map_or(before.size != 0, |v| v != before) || version(path)? != Some(before) {
-            return Err(changed());
+            return Err(changed!("before write"));
         }
         // Arm before the first byte. Even an ambiguous write_all / close
         // error must not allow the next selector to trust an LF by itself.
@@ -80,14 +96,72 @@ impl Publication {
         let after = Version::from(file.metadata()?);
         proof.written = Some(after);
         if after.size != before.size + proof.body.len() as u64 {
-            return Err(changed());
+            return Err(changed!("append size"));
         }
         self.sync(file)?;
-        if version(path)? != Some(after) {
-            return Err(changed());
+        let current = version(path)?.ok_or(changed!("missing after sync"))?;
+        if current != after {
+            self.confirm_drift(path, &original, proof, digest, current)?;
         }
         *pending = None;
-        Ok(after)
+        Ok(current)
+    }
+
+    // Only after a successful sync AND close. A timestamp can move between
+    // write_all's fstat and the publication check. Under the same exclusive
+    // selection, prove every byte of the original cut plus our exact line,
+    // then sync and close once more. Never retry the mutation or bless growth.
+    fn confirm_drift(
+        &self,
+        path: &Path,
+        original: &Metadata,
+        proof: &mut Uncertain,
+        digest: Option<&Sha256>,
+        current: Version,
+    ) -> Result<()> {
+        let written = proof.written.ok_or(changed!("missing write proof"))?;
+        let private = |m: &Metadata| {
+            m.is_file()
+                && m.nlink() == 1
+                && m.mode() & 0o7777 == 0o600
+                && m.uid() == nix::unistd::geteuid().as_raw()
+                && m.gid() == original.gid()
+        };
+        if (current.dev, current.ino, current.size) != (written.dev, written.ino, written.size)
+            || !private(original)
+            || !private(&path.symlink_metadata()?)
+        {
+            return Err(changed!("identity or privacy"));
+        }
+        let digest = digest.ok_or(changed!("missing prefix proof"))?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !private(&meta)
+            || Version::from(meta) != current
+            || !crate::store::journal::matches(&file, current.size, digest)?
+            || Version::from(file.metadata()?) != current
+            || version(path)? != Some(current)
+        {
+            return Err(changed!("confirmation bytes or version"));
+        }
+        // If this second barrier fails, recovery must re-sync the version
+        // just authenticated, never accept a complete LF on its own.
+        proof.written = Some(current);
+        self.sync(file)?;
+        let final_meta = path.symlink_metadata()?;
+        if !private(&final_meta) || Version::from(final_meta) != current {
+            return Err(changed!("confirmation sync"));
+        }
+        tracing::warn!(
+            pid = std::process::id(),
+            bytes = current.size,
+            "Confirmed worker coordination journal bytes after timestamp change"
+        );
+        Ok(())
     }
 
     // Only under BEGIN IMMEDIATE. Never truncate or adopt a replacement, a
@@ -103,18 +177,21 @@ impl Publication {
         let file = File::options().read(true).write(true).open(path)?;
         let current = Version::from(file.metadata()?);
         let before = proof.before;
-        let len = current.size.checked_sub(before.size).ok_or_else(changed)?;
+        let len = current
+            .size
+            .checked_sub(before.size)
+            .ok_or(changed!("recovery size"))?;
         if (current.dev, current.ino) != (before.dev, before.ino)
             || proof.written.is_some_and(|v| v != current)
             || len > proof.body.len() as u64
             || version(path)? != Some(current)
         {
-            return Err(changed());
+            return Err(changed!("recovery version"));
         }
         let mut bytes = vec![0; len as usize];
         file.read_exact_at(&mut bytes, before.size)?;
         if !proof.body.starts_with(&bytes) || Version::from(file.metadata()?) != current {
-            return Err(changed());
+            return Err(changed!("recovery bytes"));
         }
         let complete = len == proof.body.len() as u64;
         if complete {
@@ -123,7 +200,7 @@ impl Publication {
             files::close(file)?;
         }
         if version(path)? != Some(current) {
-            return Err(changed());
+            return Err(changed!("recovery sync"));
         }
         if complete {
             shared.invalidate(Cache::Replay);

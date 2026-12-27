@@ -21,6 +21,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -221,7 +222,18 @@ impl Writer {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut ownership =
                 publication.take_ownership(snapshot.version(), &current.lock().state);
+            // Keep a proof for this entire selection, including a batch that
+            // creates the file or repairs its mode (neither keeps a replay cache).
+            // A torn suffix is in the scan digest but not the repaired file.
+            let digest = if snapshot.has_tail() {
+                None
+            } else if snapshot.version().is_none() {
+                Some(Sha256::new())
+            } else {
+                session.log.validated_digest()
+            };
             let mut journal = Journal {
+                digest,
                 ownership: &mut ownership,
                 current: &mut current.lock(),
                 session: &mut session,
@@ -252,6 +264,7 @@ pub(crate) struct Journal<'a> {
     current: &'a mut Current,
     session: &'a mut Session,
     version: Option<lines::Version>,
+    digest: Option<Sha256>,
     ownership: &'a mut publication::Ownership,
     publication: &'a Publication,
     pending: &'a mut Option<Uncertain>,
@@ -326,9 +339,19 @@ impl Journal<'_> {
         }
         let path = log.path().to_owned();
         log.append_with(&row, None, |file, body| {
-            let after = self
-                .publication
-                .write(self.pending, &path, self.version, file, body)?;
+            // Extend only from the validated cut and our exact serialized
+            // lines. A failed append discards this whole selection.
+            if let Some(hash) = &mut self.digest {
+                hash.update(&body);
+            }
+            let after = self.publication.write(
+                self.pending,
+                &path,
+                self.version,
+                self.digest.as_ref(),
+                file,
+                body,
+            )?;
             self.version = Some(after);
             Ok(self.version)
         })?;
@@ -347,6 +370,7 @@ impl Journal<'_> {
             // A successful checkpoint replaces the inode. Never carry the
             // old descriptor proof through another append in the batch.
             self.maintenance = true;
+            self.digest = None;
             self.version = lines::version(log.path()).ok().flatten();
         }
         Ok(())
