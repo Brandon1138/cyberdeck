@@ -35,6 +35,10 @@ impl PtyReplayBuffer {
             data: VecDeque::new(),
         }
     }
+    pub(super) fn reset(&mut self, prior: &[u8]) {
+        self.data.clear();
+        self.append(prior);
+    }
     pub fn append(&mut self, chunk: &[u8]) {
         let retained = &chunk[chunk.len().saturating_sub(self.capacity)..];
         let drop = self

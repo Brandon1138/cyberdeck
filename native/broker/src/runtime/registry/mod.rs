@@ -5,7 +5,7 @@ mod observer;
 mod retire;
 mod submit;
 mod verify;
-use super::{ReplayDigest, SessionUpdateBus, contract::*, input::*, timestamp};
+use super::{PtyReplayBuffer, ReplayDigest, SessionUpdateBus, contract::*, input::*, timestamp};
 use bytes::Bytes;
 use indexmap::IndexMap;
 use parking_lot::{Mutex, RwLock};
@@ -64,6 +64,9 @@ pub struct RuntimeSession {
     pub record: SessionRecord,
     pub handle: Option<RuntimeHandle>,
     pub replay: ReplayDigest,
+    // Transport replay may include an output callback still waiting for this lock.
+    // Keep the exact bytes published to clients at the registry's own boundary.
+    published: PtyReplayBuffer,
     pub epoch: u64,
     pub revision: u64,
     pub stop_requested: bool,
@@ -120,6 +123,7 @@ impl RuntimeSession {
             record,
             handle: None,
             replay: ReplayDigest::new(capacity),
+            published: PtyReplayBuffer::new(capacity),
             epoch: 0,
             revision: 0,
             stop_requested: false,
@@ -439,12 +443,13 @@ impl LiveRegistry {
             .collect()
     }
     pub fn snapshot(&self, id: &str) -> Result<Bytes> {
-        Ok(self
-            .session(id)?
-            .lock()
-            .handle
-            .as_ref()
-            .map_or_else(Bytes::new, |p| p.snapshot()))
+        let session = self.session(id)?;
+        let r = session.lock();
+        Ok(if r.handle.is_some() {
+            r.published.snapshot()
+        } else {
+            Bytes::new()
+        })
     }
     pub fn owns_process(&self, id: &str) -> Result<bool> {
         Ok(self

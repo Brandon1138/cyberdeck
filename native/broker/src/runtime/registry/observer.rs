@@ -148,6 +148,7 @@ impl LiveRegistry {
             }
         }));
         r.subscription = Some(guard);
+        r.published.reset(&prior);
         r.replay.reset(&String::from_utf8_lossy(&prior));
         r.readiness.reset();
         r.refresh();
@@ -169,6 +170,7 @@ impl LiveRegistry {
             let id = r.id().to_owned();
             let now = timestamp();
             r.record["updatedAt"] = now.clone().into();
+            r.published.append(&chunk);
             r.replay.append_bytes(&chunk);
             let mut failure = None;
             let sinks = r.listeners();

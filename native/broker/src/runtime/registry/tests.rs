@@ -83,14 +83,19 @@ impl ProviderSessionAdapter for AdapterFake {
 struct Effects {
     log: Mutex<Vec<Effect>>,
     wait: Mutex<Option<Stage>>,
+    hold_attach: AtomicBool,
     started: Notify,
     go: Notify,
     fail: AtomicBool,
 }
 impl SessionEffects for Effects {
     fn apply(&self, effect: Effect) -> Task<'_> {
+        let attaching = matches!(&effect, Effect::Event(e) if e["type"] == "session.attached");
         self.log.lock().push(effect);
         Box::pin(async move {
+            if attaching && self.hold_attach.load(Ordering::SeqCst) {
+                self.go.notified().await;
+            }
             if self.fail.load(Ordering::SeqCst) {
                 return Err(RegistryError::new("FAKE", "append failed"));
             }
@@ -143,6 +148,69 @@ fn instruction() -> Instruction {
     i.instruction_id = Some("i".into());
     i
 }
+
+fn output_sink() -> (Sink, Arc<Mutex<Vec<Bytes>>>) {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let out = frames.clone();
+    let sink = Arc::new(move |event| {
+        let RuntimeEvent::Output(bytes) = event else {
+            panic!("unexpected {event:?}")
+        };
+        out.lock().push(bytes);
+    });
+    (sink, frames)
+}
+
+#[tokio::test]
+async fn attach_replay_does_not_duplicate_a_pending_transport_callback() {
+    let (reg, p, _) = fixture();
+    let banner = Bytes::from_static(b"Fixture ready\r\n");
+    // Process::emit updates the transport replay before invoking the registry.
+    // Pause between those two operations until both clients have attached.
+    *p.snapshot.lock() = banner.clone();
+    let pending = p.sink.lock().clone().unwrap();
+    let mut clients = vec![];
+    for (id, mode) in [("a", AttachmentMode::Control), ("b", AttachmentMode::Watch)] {
+        let (sink, frames) = output_sink();
+        let replay = reg.attach(ID, id, mode, sink).await.unwrap();
+        clients.push((replay, frames));
+    }
+    pending(RuntimeEvent::Output(banner.clone()));
+    p.emit("hello");
+    for (replay, frames) in clients {
+        let mut bytes = replay.to_vec();
+        for frame in frames.lock().iter() {
+            bytes.extend_from_slice(frame);
+        }
+        assert_eq!(Bytes::from(bytes), "Fixture ready\r\nhello");
+        assert_eq!(
+            frames.lock().as_slice(),
+            &[banner.clone(), Bytes::from_static(b"hello")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn attach_replay_excludes_live_bytes_during_event_persistence() {
+    let (reg, old, effects) = fixture();
+    old.emit("previous generation");
+    let p = Arc::new(Fake::default());
+    *p.snapshot.lock() = Bytes::from_static(b"hello");
+    reg.adopt(ID, p.clone()).unwrap();
+    effects.hold_attach.store(true, Ordering::SeqCst);
+    let (sink, frames) = output_sink();
+    let watch = reg.attach(ID, "c", AttachmentMode::Watch, sink);
+    tokio::pin!(watch);
+    assert!(futures::poll!(&mut watch).is_pending());
+    // A genuine repeat of the same bytes must still be delivered live.
+    *p.snapshot.lock() = Bytes::from_static(b"hellohello");
+    p.sink.lock().clone().unwrap()(RuntimeEvent::Output(Bytes::from_static(b"hello")));
+    effects.go.notify_one();
+    assert_eq!(watch.await.unwrap(), "hello");
+    assert_eq!(frames.lock().as_slice(), &["hello"]);
+    assert_eq!(reg.snapshot(ID).unwrap(), "hellohello");
+}
+
 #[tokio::test]
 async fn controller_watchers_rollback_and_raw_focus() {
     let (reg, p, effects) = fixture();
