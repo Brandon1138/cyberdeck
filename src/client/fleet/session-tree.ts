@@ -1,6 +1,6 @@
 import { prepared } from "./frame-cache.js";
 import { activityLabel } from "./activity.js";
-import { projectRootFor, sectionPath } from "./list-groups.js";
+import { inferredProjectRoot } from "./list-groups.js";
 import { isLiveThread, threadRuntimePresence } from "./runtime-presence.js";
 import type { FleetSnapshot, FleetThread } from "./state.js";
 
@@ -18,6 +18,16 @@ export interface SessionGroup { key: string; label: string; nodes: SessionNode[]
 
 export function visibleInLive(thread: FleetThread): boolean {
   return isLiveThread(thread) || (thread.strigoi?.canonical === true && thread.strigoi.desired === "enabled");
+}
+
+function groupKey(thread: FleetThread, projects: ReadonlySet<string>): string {
+  if (thread.strigoi?.canonical) return FLEET_ORCS_KEY;
+  const { record } = thread;
+  const orc = record.kind === "orchestrator";
+  const fallback = orc ? FLEET_ORCS_KEY : OTHER_WORKERS_KEY;
+  if (record.projectRoot !== undefined) return record.projectRoot ?? fallback;
+  if (orc && record.orchestratorScope === "fleet") return FLEET_ORCS_KEY;
+  return inferredProjectRoot(thread, projects) ?? fallback;
 }
 
 /** Only recorded native edges and current lease holders establish parentage. */
@@ -50,18 +60,13 @@ export function sessionTree(snapshot: FleetSnapshot, liveOnly = false, stopId?: 
     const groups = new Map<string, SessionGroup>([[FLEET_ORCS_KEY, {
       key: FLEET_ORCS_KEY, label: "Fleet Orcs", nodes: [],
     }]]);
-    for (const root of snapshot.projects ?? []) groups.set(root, { key: root, label: root, nodes: [] });
+    // Explicit placements can create extra groups, but cannot register roots for later rows.
+    const projects = new Set(snapshot.projects);
+    for (const root of projects) groups.set(root, { key: root, label: root, nodes: [] });
     for (const [id, node] of nodes) {
       const parent = parents.get(id);
       if (parent !== undefined) { nodes.get(parent)!.children.push(node); continue; }
-      const record = node.thread.record;
-      const project = projectRootFor(sectionPath(node.thread), snapshot.projects ?? [])
-        ?? projectRootFor(record.cwd, snapshot.projects ?? []);
-      const fallbackKey = record.kind === "orchestrator" && (record.orchestratorScope === "fleet" || project === undefined)
-        ? FLEET_ORCS_KEY : project ?? OTHER_WORKERS_KEY;
-      const key = node.thread.strigoi?.canonical ? FLEET_ORCS_KEY : record.projectRoot === null
-        ? record.kind === "orchestrator" ? FLEET_ORCS_KEY : OTHER_WORKERS_KEY
-        : record.projectRoot ?? fallbackKey;
+      const key = groupKey(node.thread, projects);
       if (!groups.has(key)) groups.set(key, { key, label: key === OTHER_WORKERS_KEY ? "Standalone / Unattributed workers" : key, nodes: [] });
       groups.get(key)!.nodes.push(node);
     }

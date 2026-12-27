@@ -208,13 +208,21 @@ export interface FleetFolder {
  * Longest wins so a project nested inside another still claims its own threads, and the match is
  * taken at a path separator so `/repo-two` is never swallowed by `/repo`.
  */
-export function projectRootFor(cwd: string, projects: readonly string[]): string | undefined {
-  let match: string | undefined;
-  for (const root of projects) {
-    if (cwd !== root && !cwd.startsWith(`${root}/`)) continue;
-    if (match === undefined || root.length > match.length) match = root;
+function projectRootFor(path: string, projects: ReadonlySet<string>): string | undefined {
+  // Probe only exact prefixes ending at a separator. Do not normalize recorded paths.
+  while (!projects.has(path)) {
+    const slash = path.lastIndexOf("/");
+    if (slash < 0) return undefined;
+    path = path.slice(0, slash);
   }
-  return match;
+  return path;
+}
+
+export function inferredProjectRoot(thread: FleetThread, projects: ReadonlySet<string>): string | undefined {
+  if (!projects.size) return undefined;
+  const path = sectionPath(thread);
+  return projectRootFor(path, projects)
+    ?? (path === thread.record.cwd ? undefined : projectRootFor(thread.record.cwd, projects));
 }
 
 /**
@@ -269,11 +277,12 @@ export function groupThreads(snapshot: FleetSnapshot): FleetFolder[] {
       .map(([cwd, entries]) => ({ cwd, threads: entries.sort(byRecency) }))
       .sort((left, right) => left.cwd.localeCompare(right.cwd));
   }
-  const roots = [...new Set(projects)].sort((left, right) => left.localeCompare(right));
+  const registered = new Set(projects);
+  const roots = [...registered].sort((left, right) => left.localeCompare(right));
   const groups = new Map<string, FleetThread[]>(roots.map((root) => [root, []]));
   const unregistered: FleetThread[] = [];
   for (const thread of workers) {
-    const root = projectRootFor(sectionPath(thread), roots) ?? projectRootFor(thread.record.cwd, roots);
+    const root = inferredProjectRoot(thread, registered);
     if (root === undefined) unregistered.push(thread);
     else groups.get(root)!.push(thread);
   }
