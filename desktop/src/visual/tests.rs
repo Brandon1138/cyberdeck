@@ -4,6 +4,7 @@ use super::*;
 // `use gpui::*` also brings in gpui::test, which would otherwise replace the
 // built-in attribute that #[gpui::test] expands to and recurse.
 use core::prelude::v1::test;
+use std::{cell::Cell, rc::Rc};
 
 const ORC: &str = "11111111-1111-4111-8111-111111111111";
 const WORKER: &str = "22222222-2222-4222-8222-222222222222";
@@ -28,6 +29,14 @@ fn page(epoch: u64, text: &str) -> Update {
         json!({"kind":"page","id":ORC,"epoch":epoch,"more":false,"events":[{"id":text,
         "kind":"turn","source":"provider","text":text,"time":"2026-01-01T00:00:00Z"}]}),
     )
+}
+fn empty_page(epoch: u64, more: bool) -> Update {
+    Update::Page {
+        id: ORC.into(),
+        epoch,
+        events: vec![],
+        more,
+    }
 }
 
 fn act<R>(
@@ -298,6 +307,88 @@ fn keyboard_search_selects_without_sending_or_changing_a_draft(cx: &mut TestAppC
     assert_eq!(draft(&deck, cx), "Keep this draft");
     cx.simulate_keystrokes("cmd-k escape");
     act(&deck, cx, |d, _, _| assert!(!d.searching));
+}
+
+fn count_notifications(deck: &Entity<Deck>, cx: &mut VisualTestContext) -> Rc<Cell<usize>> {
+    let notifications = Rc::new(Cell::new(0));
+    cx.update(|_, app| {
+        let count = notifications.clone();
+        app.observe(deck, move |_, _| count.set(count.get() + 1))
+            .detach();
+    });
+    notifications
+}
+
+#[gpui::test]
+fn empty_history_pages_notify_only_when_the_view_changes(cx: &mut TestAppContext) {
+    let (deck, cx) = open(cx);
+    let epoch = act(&deck, cx, |d, _, _| d.epoch);
+    let notifications = count_notifications(&deck, cx);
+    let mut deliver = |update| {
+        act(&deck, cx, |d, w, c| d.receive(update, w, c));
+        notifications.replace(0)
+    };
+
+    // The adapter advances over terminal output even when chat has no new rows.
+    assert_eq!(deliver(empty_page(epoch, true)), 0);
+    assert_eq!(deliver(empty_page(epoch, false)), 1);
+    assert_eq!(deliver(empty_page(epoch, false)), 0);
+    assert_eq!(deliver(page(epoch, "visible")), 1);
+    assert_eq!(deliver(empty_page(epoch, true)), 1);
+    assert_eq!(deliver(empty_page(epoch, true)), 0);
+    assert_eq!(
+        deliver(Update::HistoryError {
+            id: ORC.into(),
+            epoch,
+            message: "Reading failed".into(),
+        }),
+        1
+    );
+    assert_eq!(deliver(empty_page(epoch, false)), 1, "clear the error");
+    act(&deck, cx, |d, _, _| {
+        assert!(d.history_error.is_empty() && !d.loading);
+        assert_eq!(d.events.len(), 1);
+        assert_eq!(d.events[0].text, "visible");
+    });
+
+    cx.simulate_keystrokes("cmd-r");
+    notifications.set(0);
+    act(&deck, cx, |d, w, c| {
+        d.receive(empty_page(epoch, false), w, c)
+    });
+    assert_eq!(notifications.get(), 0, "ignore stale pages during reload");
+    act(&deck, cx, |d, w, c| {
+        assert!(d.loading && d.replace_history && d.events.len() == 1);
+        d.receive(empty_page(d.epoch, true), w, c);
+        assert!(d.loading && !d.replace_history && d.events.is_empty());
+    });
+    assert_eq!(notifications.get(), 1, "replace the preserved transcript");
+}
+
+#[gpui::test]
+#[ignore = "manual timing, run with --ignored --nocapture"]
+fn benchmark_empty_history_pages(cx: &mut TestAppContext) {
+    let (deck, cx) = open(cx);
+    let epoch = act(&deck, cx, |d, w, c| {
+        d.receive(page(d.epoch, "visible"), w, c);
+        d.epoch
+    });
+    let notifications = count_notifications(&deck, cx);
+    // Each run starts and ends with loading off. Flush GPUI after every page.
+    for transitions in [0, 10, 100] {
+        let pages: Vec<_> = (1..=100)
+            .map(|i| empty_page(epoch, (i * transitions / 100) % 2 == 1))
+            .collect();
+        let start = std::time::Instant::now();
+        for update in pages {
+            act(&deck, cx, |d, w, c| d.receive(update, w, c));
+        }
+        eprintln!(
+            "{transitions} loading transitions: {:?}, {} notifications",
+            start.elapsed(),
+            notifications.replace(0)
+        );
+    }
 }
 
 #[gpui::test]
