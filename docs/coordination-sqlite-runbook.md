@@ -5,6 +5,14 @@ synthetic state. Production cutover requires the [release gates](coordination-st
 and separate operator authorization. A signed broker restart grants no permission to
 change storage. The maintenance coordinator never performs an automatic migration.
 
+The [optimization evidence](coordination-optimization.md) and
+[independent restore drill](coordination-backup-rehearsal.md) describe the
+latest test scope. A fresh generation uses 8 KiB SQLite pages. A preexisting
+4 KiB store stays in that format. Do not vacuum a selected store to change its
+geometry. A receipt lookup that disagrees with the validated history holds
+the registry. Preserve the complete generation, stop admission and investigate
+the mismatch. Only a fresh, fully validated owner may resume.
+
 ## Establish the authority
 
 Paths below are relative to the private state's `orchestration/` directory. The native
@@ -57,6 +65,19 @@ CYBERDECK_TEST_COORDINATION_STORE=incompatible CYBERDECK_TEST_SIGNED_SOLO=1 \
 CYBERDECK_TEST_COORDINATION_STORE=rollback CYBERDECK_TEST_SIGNED_SOLO=1 \
   node --test scripts/prove-strigoi-cli.mjs
 node --test scripts/prove-501-native.mjs
+```
+
+For a generation written by the pre-optimization candidate, set
+`prior_sql` to a separately compiled test binary from `8768ee7`. This
+variant checks the header with both brokers stopped on each side of the
+signed upgrade. It refuses a predecessor that did not create 4 KiB pages.
+
+```sh
+CYBERDECK_TEST_PREVIOUS_BROKER="${prior_sql:?set prior_sql to the earlier SQL test binary}" \
+  CYBERDECK_TEST_PREVIOUS_4K=1 CYBERDECK_TEST_COORDINATION_STORE=activate \
+  CYBERDECK_TEST_SIGNED_SOLO=1 CYBERDECK_TEST_V1_BROKER="$v1" \
+  node --test scripts/prove-strigoi-cli.mjs
+node --test scripts/prove-coordination-backup.mjs
 ```
 
 The first signed run exercises the v1 upgrade. The next two use the candidate on both

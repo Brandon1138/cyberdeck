@@ -34,7 +34,7 @@ const incompatible = scenario === "incompatible";
 const mode = rollback || incompatible ? "activate" : scenario;
 if (mode !== undefined) assert.ok(["activate", "shadow"].includes(mode), "Unknown coordination test scenario");
 const legacy = process.env.CYBERDECK_TEST_V1_BROKER;
-const offline = (state, action, env) => execFileSync(artifact, ["--state-dir", state, "--coordination-store", action],
+const offline = (state, action, env, binary = artifact) => execFileSync(binary, ["--state-dir", state, "--coordination-store", action],
   { env, cwd: state, stdio: "pipe", timeout: 30_000 });
 const put = (path, text, mode = 0o600) => writeFileSync(path, text, { flag: "wx", mode });
 async function until(description, check) {
@@ -94,6 +94,9 @@ test("CLI hands off a resident, unwinds a broken build and replaces exactly one 
   const solo = process.env.CYBERDECK_TEST_SIGNED_SOLO === "1";
   const previous = process.env.CYBERDECK_TEST_PREVIOUS_BROKER;
   const originalImage = previous ? resolve(previous) : artifact;
+  const previousLayout = process.env.CYBERDECK_TEST_PREVIOUS_4K === "1";
+  if (previousLayout) assert.ok(scenario === "activate" && solo && previous,
+    "4 KiB import requires a signed solo upgrade from an explicit predecessor");
   if (rollback || incompatible) assert.ok(solo && !previous, "Failure probes require signed solo and no previous override");
   if (incompatible) assert.ok(legacy && lstatSync(legacy).isFile(), "A trusted v1 test image is required");
   assert.ok(lstatSync(artifact).isFile() && lstatSync(originalImage).isFile());
@@ -197,7 +200,14 @@ esac
         session: { sessionId: randomUUID(), generation: 1 },
       }] });
       put(instructions, obligations.map(row => JSON.stringify(row) + newline).join(""));
-      offline(state, mode, cleanEnv);
+      // Create a genuine old layout when requested. Read the header only
+      // while both brokers are stopped, never on an active SQLite inode.
+      offline(state, mode, cleanEnv, previousLayout ? originalImage : artifact);
+      if (previousLayout) {
+        assert.notEqual(baseline, candidate);
+        assert.equal(readFileSync(join(store.path, "store.sqlite")).readUInt16BE(16), 4096);
+        t.diagnostic("Predecessor created a 4 KiB selected generation");
+      }
       offline(state, "verify", cleanEnv);
       assert.equal(lstatSync(store.path).isSymbolicLink(), mode === "activate");
       if (scenario === "activate" && legacy) {
@@ -328,6 +338,10 @@ esac
       return true;
     });
     offline(state, "verify", cleanEnv);
+    if (previousLayout) {
+      assert.equal(readFileSync(join(store.path, "store.sqlite")).readUInt16BE(16), 4096);
+      t.diagnostic("Optimized broker retained the 4 KiB page size");
+    }
     offline(state, mode === "activate" ? "downgrade" : "off", cleanEnv);
     offline(state, "verify", cleanEnv);
     const replay = await store.load();
