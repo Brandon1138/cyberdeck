@@ -48,6 +48,7 @@ printf 'outage-%s\n' "$first"
 : > alive
 IFS= read -r second
 printf '%s-%s-%s' "$$" "$first" "$second" > proof
+: > proof-ready
 while IFS= read -r line; do :; done
 "#
                     .into(),
@@ -330,7 +331,7 @@ fn outage(drift: Option<u64>) {
     let replay = STANDARD.decode(attach["data"].as_str().unwrap()).unwrap();
     assert!(String::from_utf8_lossy(&replay).contains("outage-alpha"));
     wire.input(id, "beta\n");
-    until(|| root.join("proof").exists());
+    until(|| root.join("proof-ready").exists());
     assert_eq!(
         fs::read_to_string(root.join("proof")).unwrap(),
         format!("{}-alpha-beta", before["runtime"]["pid"])
