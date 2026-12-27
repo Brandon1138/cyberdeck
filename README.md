@@ -14,6 +14,8 @@ Our design goal is that the operator can delegate work and walk away. Read the
 [autonomy manifesto](MANIFESTO.md), [ADR 0002](docs/adr/0002-unattended-operation.md)
 and [open reliability issues](docs/architecture/autonomy-issues.md).
 
+[Cyberdeck Desktop](desktop/README.md) is the Rust/GPUI macOS client. It opens the same Fleet and conversations as the CLI. You can close it while the broker continues running your sessions.
+
 ## Requirements and installation
 
 Cyberdeck supports native macOS and glibc Linux (Ubuntu, Debian and Arch), including Linux distributions running in WSL2. It requires Node.js 24.18 or newer in the Node 24 release line. Install and authenticate each provider CLI inside the system running Cyberdeck. The cockpit requires the native system `tmux` binary, version 3.3 or newer; Cyberdeck does not bundle or silently install it. The plain Fleet remains usable without it. The optional nvim integration requires Neovim 0.10 or newer.
