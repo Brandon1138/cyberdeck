@@ -4,10 +4,11 @@
 use super::{Tip, private, same_file, schema, stable, stamp};
 use crate::store::{self, Result, files, lines::Version, require};
 use rusqlite::{Connection, Transaction, TransactionBehavior, ffi};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -23,6 +24,45 @@ pub(super) struct Orphan {
     path: PathBuf,
     version: Version,
     header: [u8; 28],
+    root_pin: Option<RootPin>,
+}
+
+// SQLite's Unix VFS calls robustFchown on MAIN_JOURNAL as uid 0. Even
+// assigning the same owner can advance ctime. Pin the open inode and all
+// its bytes over exactly that window, before permitting a new ctime.
+struct RootPin {
+    file: File,
+    digest: [u8; 32],
+}
+
+impl RootPin {
+    fn digest(file: &mut File, version: Version) -> Result<[u8; 32]> {
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        stable(std::io::copy(&mut file.take(version.size), &mut hash)? == version.size)?;
+        stable(Version::from(file.metadata()?) == version)?;
+        Ok(hash.finalize().into())
+    }
+
+    fn capture(mut file: File, version: Version) -> Result<Self> {
+        let digest = Self::digest(&mut file, version)?;
+        Ok(Self { file, digest })
+    }
+
+    fn recheck(mut self, path: &Path, before: Version) -> Result<Version> {
+        let after = private::version(path)?.ok_or_else(private::changed)?;
+        stable(
+            after
+                == Version {
+                    ctime_ns: after.ctime_ns,
+                    ..before
+                },
+        )?;
+        stable(Self::digest(&mut self.file, after)? == self.digest)?;
+        files::close(self.file)?;
+        stable(private::version(path)? == Some(after))?;
+        Ok(after)
+    }
 }
 
 fn word(bytes: &[u8]) -> u32 {
@@ -39,8 +79,6 @@ pub(super) fn inspect(db: &Connection, path: &Path, main: Version) -> Result<Jou
     stable((version.dev, version.ino) != (main.dev, main.ino))?;
     let mut header = [0; 28];
     file.read_exact(&mut header)?;
-    files::close(file)?;
-    stable(private::version(&path)? == Some(version))?;
     let sector = word(&header[20..]);
     let page = word(&header[24..]);
     require((32..=65536).contains(&sector) && sector.is_power_of_two())?;
@@ -48,7 +86,17 @@ pub(super) fn inspect(db: &Connection, path: &Path, main: Version) -> Result<Jou
     require(version.size >= u64::from(sector))?;
     let pages = word(&header[16..]);
     require(pages > 0 && u64::from(pages) * u64::from(page) <= main.size)?;
+    let root_pin = if header[..12] == [0; 12] && nix::unistd::geteuid().is_root() {
+        // Bound the initial scan even for a malformed sparse companion.
+        require(version.size - u64::from(sector) <= u64::from(pages) * (u64::from(page) + 8))?;
+        Some(RootPin::capture(file, version)?)
+    } else {
+        files::close(file)?;
+        None
+    };
+    stable(private::version(&path)? == Some(version))?;
     let companion = Orphan {
+        root_pin,
         path,
         version,
         header,
@@ -66,7 +114,7 @@ pub(super) fn inspect(db: &Connection, path: &Path, main: Version) -> Result<Jou
 
 impl Orphan {
     pub(super) fn retire(
-        &self,
+        mut self,
         db: &Connection,
         path: &Path,
         id: Uuid,
@@ -76,6 +124,9 @@ impl Orphan {
         stable(stamp(path, true)? == main)?;
         schema::verify_schema(&tx, id)?;
         private::exact_size(&tx, main)?;
+        if let Some(pin) = self.root_pin.take() {
+            self.version = pin.recheck(&self.path, self.version)?;
+        }
         self.check_records(&tx, false)?;
         schema::validate(&tx, path, id, Tip::read(&tx)?, |_, _, _| Ok(()))?;
 
@@ -198,5 +249,54 @@ fn read_main(db: &Connection, offset: i64, dest: &mut [u8]) -> Result<()> {
         let read = methods.xRead.ok_or_else(store::corrupt)?;
         let len = i32::try_from(dest.len()).map_err(|_| store::corrupt())?;
         require(read(file, dest.as_mut_ptr().cast(), len, offset) == ffi::SQLITE_OK)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn root_pin_allows_only_ctime_across_the_vfs_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store.sqlite-journal");
+        for case in ["ctime", "bytes", "inode", "privacy", "length"] {
+            files::write_atomic_private_file(&path, b"original")?;
+            let initial = File::options().write(true).open(&path)?;
+            initial.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            )?;
+            files::close(initial)?;
+            let (file, before) = private::source(&path)?.unwrap();
+            let pin = RootPin::capture(file, before)?;
+            match case {
+                "ctime" => {
+                    // Exercise the same metadata transition without needing
+                    // administrator privileges or subuid mappings on CI.
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                }
+                "bytes" => {
+                    let prior = path.metadata()?.modified()?;
+                    let mut changed = File::options().write(true).open(&path)?;
+                    changed.write_all(b"modified")?;
+                    changed.set_modified(prior)?;
+                    files::close(changed)?;
+                    let now = private::version(&path)?.unwrap();
+                    assert_eq!(now.mtime_ns, before.mtime_ns);
+                    assert_eq!(now.size, before.size);
+                }
+                "inode" => files::write_atomic_private_file(&path, b"original")?,
+                "privacy" => fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?,
+                "length" => fs::write(&path, b"short")?,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                pin.recheck(&path, before).is_ok(),
+                case == "ctime",
+                "{case}"
+            );
+        }
+        Ok(())
     }
 }
