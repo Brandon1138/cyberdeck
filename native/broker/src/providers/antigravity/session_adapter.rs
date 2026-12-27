@@ -31,6 +31,10 @@ impl AntigravityProviderAdapter {
             && (session["kind"].as_str().is_some() || super::super::relay_workspace(session))
     }
 
+    pub fn remote_control(&self, session: &Value) -> bool {
+        self.hosts_mcp(session) && session["kind"] == "orchestrator"
+    }
+
     fn interactive_spec(
         &self,
         session: &Value,
@@ -63,7 +67,7 @@ impl AntigravityProviderAdapter {
                 conversation_id,
                 host_directory: host_dir.as_deref(),
                 settings_path: settings.as_deref(),
-                remote_control: hosted && session["kind"] == "orchestrator",
+                remote_control: self.remote_control(session),
             },
         )?;
         spec.env = session_env(&self.source, &spec.cwd, session);

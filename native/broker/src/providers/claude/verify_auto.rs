@@ -1,8 +1,8 @@
 use crate::runtime::{
     contract::{ProviderSessionTerminal, RegistryError, Result},
     terminal::{
-        InputScreen, ProviderTerminalActivity, folder_dialog, frame_input_ready,
-        provider_terminal_activity,
+        InputScreen, ProviderTerminalActivity, claude_remote_status, folder_dialog,
+        frame_input_ready, provider_terminal_activity,
     },
 };
 use bytes::Bytes;
@@ -28,7 +28,8 @@ fn observed_mode(replay: &[u8]) -> Option<bool> {
         {
             return mode;
         }
-        if line.chars().all(|c| "─━═╭╮╰╯┌┐└┘".contains(c)) {
+        if line.chars().all(|c| "─━═╭╮╰╯┌┐└┘".contains(c)) || claude_remote_status(line)
+        {
             continue;
         }
         if mode.is_some() {
@@ -168,6 +169,39 @@ mod tests {
             observed_mode(format!("{PLAN}\x1b[>0q").as_bytes()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn claude_auto_ignores_the_remote_control_status_row() {
+        // Recorded from Claude Code 2.1.358 with --remote-control. Every
+        // orchestrator starts this way; workers never do.
+        let screens: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/claude-remote-2.1.358.json"
+        ))
+        .unwrap();
+        for name in ["connecting", "active", "fullscreen"] {
+            let frame = screens[name].as_str().unwrap();
+            assert_eq!(observed_mode(frame.as_bytes()), Some(true), "{name}");
+        }
+        assert_eq!(
+            observed_mode(format!("{AUTO}\r\n/rc reconnecting…").as_bytes()),
+            Some(true)
+        );
+        for row in ["/rc-other", "/rc needs a decision? yes", "/remote-control"] {
+            assert_ne!(
+                observed_mode(format!("{AUTO}\r\n{row}").as_bytes()),
+                Some(true),
+                "{row}"
+            );
+        }
+        // The row is not evidence of a mode, and a draft above it still counts.
+        assert_ne!(
+            observed_mode(format!("{PLAN}\r\n/rc").as_bytes()),
+            Some(true)
+        );
+        let draft = format!("{}\r\n/rc", AUTO.replace("❯ ", "❯ half typed"));
+        let state = crate::runtime::terminal::terminal_composer_state("claude", &draft, None);
+        assert!(state.occupied);
     }
 
     struct Fake {

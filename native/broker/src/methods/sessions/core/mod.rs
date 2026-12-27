@@ -110,6 +110,7 @@ pub struct SessionCore {
     idle: tokio::sync::Notify,
     native: observation::Sources,
     workspaces: workspace::Captures,
+    vouched: Arc<workspace::Vouched>,
     events: Mutex<()>,
     turns: Mutex<HashMap<String, Arc<engine::Engine>>>,
     execution: OnceLock<Arc<dyn Executor>>,
@@ -204,12 +205,14 @@ impl SessionCore {
                 idle: Default::default(),
                 native: Default::default(),
                 workspaces: Default::default(),
+                vouched: Default::default(),
                 events: Default::default(),
                 turns: Default::default(),
                 execution: OnceLock::new(),
             }
         });
         let root = core.root().to_path_buf();
+        let vouched = core.vouched.clone();
         #[cfg(test)]
         let _ = core
             .native
@@ -219,7 +222,7 @@ impl SessionCore {
             core.registry(),
             core.root(),
             &core.home,
-            Arc::new(move |cwd| workspace::granted(&root, cwd)),
+            Arc::new(move |cwd| vouched.allows(cwd) || workspace::granted(&root, cwd)),
         )?;
         let _ = core.writers.core.set(Arc::downgrade(&core));
         Ok(core)

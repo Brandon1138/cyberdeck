@@ -299,6 +299,9 @@ impl SessionCore {
             None
         };
         let provisioned = workspace::provision(self, &mut draft, id).await?;
+        let _vouch = draft["parentSessionId"]
+            .as_str()
+            .and_then(|agent| self.vouch(agent, text(&draft["cwd"])));
         if draft.get("kind").is_none() {
             draft["kind"] = "worker".into()
         }

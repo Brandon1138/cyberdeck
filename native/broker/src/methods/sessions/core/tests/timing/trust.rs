@@ -282,3 +282,81 @@ fn only_a_receipted_private_and_empty_new_folder_is_trusted() {
     vouch(cwd, real.metadata().unwrap().ino());
     assert!(!allowed());
 }
+
+#[tokio::test]
+async fn an_agents_own_new_empty_folder_is_trusted_for_one_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let reg = registry(&base.join("state"));
+    let core = reg.sessions().unwrap();
+    let folder = |name: &str| {
+        let path = base.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let older = folder("older");
+    let born = older.metadata().unwrap().created().unwrap();
+    let ms = |t: std::time::SystemTime| {
+        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+    };
+    let store = core.vouched.clone();
+    let own = folder("smoke-20261227.ab12");
+    let cwd = own.to_str().unwrap();
+    let since = Some(ms(born));
+
+    assert!(!store.allows(cwd), "nobody vouched");
+    let held = store.hold(cwd, since).unwrap();
+    let second = store.hold(cwd, since).unwrap();
+    assert!(store.allows(cwd));
+    // Two Orcs can start in one folder. The first to finish keeps the other.
+    drop(held);
+    assert!(store.allows(cwd));
+    fs::write(own.join("AGENTS.md"), "").unwrap();
+    assert!(!store.allows(cwd), "checked again before the write");
+    assert!(store.hold(cwd, since).is_none());
+    fs::remove_file(own.join("AGENTS.md")).unwrap();
+    // Another directory at the same path is not the one that was vouched for.
+    fs::rename(&own, base.join("moved")).unwrap();
+    folder("smoke-20261227.ab12");
+    assert!(!store.allows(cwd));
+    fs::remove_dir(&own).unwrap();
+    fs::rename(base.join("moved"), &own).unwrap();
+    assert!(store.allows(cwd));
+    drop(second);
+    assert!(!store.allows(cwd), "one launch only");
+
+    // Older than the agent's session, or no session time at all.
+    assert!(
+        store
+            .hold(older.to_str().unwrap(), Some(ms(born) + 60_000))
+            .is_none()
+    );
+    assert!(store.hold(cwd, None).is_none());
+    // Shared, linked, or inside a repository.
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(store.hold(cwd, since).is_none());
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = base.join("alias");
+    std::os::unix::fs::symlink(&own, &alias).unwrap();
+    assert!(store.hold(alias.to_str().unwrap(), since).is_none());
+    fs::create_dir(base.join(".git")).unwrap();
+    assert!(store.hold(cwd, since).is_none());
+    fs::remove_dir(base.join(".git")).unwrap();
+
+    // Only a live session known to this broker can vouch.
+    assert!(
+        core.vouch("11111111-1111-4111-8111-111111111111", cwd)
+            .is_none()
+    );
+    let mut agent = json!({"id":"22222222-2222-4222-8222-222222222222","provider":"codex","kind":"orchestrator",
+        "cwd":base,"generation":1,"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z",
+        "executionState":"active","attachmentState":"detached","pid":1,"exitCode":null,"childIds":[]});
+    core.registry().insert(agent.clone(), false).unwrap();
+    assert!(core.vouch(text(&agent["id"]), cwd).is_some());
+    assert!(!store.allows(cwd));
+    agent["id"] = "33333333-3333-4333-8333-333333333333".into();
+    agent["createdAt"] = "2999-01-01T00:00:00.000Z".into();
+    core.registry().insert(agent.clone(), false).unwrap();
+    assert!(core.vouch(text(&agent["id"]), cwd).is_none());
+}

@@ -194,6 +194,32 @@ impl ProviderSessionAdapter for AntigravityProviderAdapter {
     fn cleanup_launch<'a>(&'a self, s: &'a Value) -> Task<'a> {
         Box::pin(async move { Ok(self.cleanup_launch(s).await?) })
     }
+    fn defer_initial_prompt(&self, s: &Value) -> bool {
+        self.remote_control(s)
+    }
+    fn submit_input_to_terminal<'a>(
+        &'a self,
+        message: &'a str,
+        s: &'a Value,
+        terminal: &'a dyn ProviderSessionTerminal,
+    ) -> Task<'a> {
+        Box::pin(async move {
+            if !self.remote_control(s) {
+                return terminal.write(self.submit_input(message).into());
+            }
+            if message.contains('\x1b') {
+                return Err(RegistryError::new(
+                    "INVALID_REQUEST",
+                    "Antigravity initial prompt contains terminal escapes",
+                ));
+            }
+            super::antigravity::remote_start::wait(terminal).await?;
+            terminal.write(
+                self.submit_input(&format!("\x1b[200~{message}\x1b[201~"))
+                    .into(),
+            )
+        })
+    }
 }
 
 // Cursor's verifier uses byte offsets into snapshots across paced writes.

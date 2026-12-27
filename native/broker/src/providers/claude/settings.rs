@@ -19,6 +19,8 @@ pub fn user_settings_path(env: &Environment, home: &Path) -> PathBuf {
         .join("settings.json")
 }
 
+/// The operator's own voice and screen choices. An orchestrator does not load
+/// user settings, so these few are copied into its launch settings.
 pub struct OperatorVoice(Document);
 pub fn read_operator_voice(path: &Path) -> Option<OperatorVoice> {
     let mut source = read_optional_config(path)?;
@@ -36,6 +38,10 @@ pub fn read_operator_voice(path: &Path) -> Option<OperatorVoice> {
             jsjson::discard(proto);
         }
         voice["voice"] = prefs.take();
+    }
+    // Without it an orchestrator draws a different screen from every worker.
+    if let Some(tui @ ("default" | "fullscreen")) = source["tui"].as_str() {
+        voice["tui"] = tui.into();
     }
     if voice.as_object()?.is_empty() {
         None

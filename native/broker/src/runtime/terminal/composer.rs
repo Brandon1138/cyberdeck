@@ -64,6 +64,19 @@ fn claude_footer(s: &str) -> bool {
     .any(|prefix| starts_word(s, prefix))
         && s.contains("shift+tab")
 }
+/// Remote Control adds its own status row under Claude's mode footer. It links
+/// to the session and never carries a mode, a draft or a question.
+pub(crate) fn claude_remote_status(s: &str) -> bool {
+    s.strip_prefix("/rc").is_some_and(|rest| {
+        let state = rest.trim_start();
+        state.is_empty()
+            || state.len() < rest.len()
+                && state
+                    .trim_end_matches(['…', '.'])
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase())
+    })
+}
 fn codex_model(s: &str, strict: bool) -> bool {
     let mut parts = s.split_whitespace();
     let allowed = |s: &str| !s.is_empty() && s.chars().all(|c| word(c) || ".-".contains(c));
@@ -180,7 +193,7 @@ pub fn frame_input_ready(provider: &str, frame: &str) -> bool {
             return (content.is_empty() || placeholder(content))
                 && (boxed.is_some() || has_footer || provider == "cursor");
         }
-        if divider(s) {
+        if divider(s) || provider == "claude" && claude_remote_status(s) {
             continue;
         }
         if footer(provider, s, true) {
@@ -212,7 +225,7 @@ fn bare<'a>(provider: &str, lines: &'a [&'a str]) -> Option<&'a str> {
         if let Some(content) = prompt(provider, s) {
             return Some(content);
         }
-        if divider(s) {
+        if divider(s) || provider == "claude" && claude_remote_status(s) {
             continue;
         }
         let lower = s.to_ascii_lowercase();

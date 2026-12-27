@@ -36,6 +36,7 @@ pub struct InputScreen {
     column_reliable: bool,
     reliable: bool,
     updating: bool,
+    saved_cursor: Option<(usize, usize, bool)>,
     primary_cursor: Option<(usize, usize, usize, usize, bool)>,
     restoring_blank: bool,
     cached: OnceLock<RenderedTerminalScreen>,
@@ -53,6 +54,7 @@ impl Default for InputScreen {
             column_reliable: true,
             reliable: true,
             updating: false,
+            saved_cursor: None,
             primary_cursor: None,
             restoring_blank: false,
             cached: OnceLock::new(),
@@ -122,6 +124,14 @@ impl InputScreen {
                     Escape::Csi(params, mid, cmd) => self.control(params, mid, cmd, offset as i64),
                     Escape::Other(b'M') if self.row == self.top => self.scroll(true),
                     Escape::Other(b'M') => self.row = self.row.saturating_sub(1),
+                    Escape::Other(b'7') => {
+                        self.saved_cursor = Some((self.row, self.col, self.column_reliable));
+                    }
+                    // Without a save, the terminal restores the home position.
+                    Escape::Other(b'8') => {
+                        (self.row, self.col, self.column_reliable) =
+                            self.saved_cursor.unwrap_or((0, 0, true));
+                    }
                     Escape::Invalid => self.reliable = false,
                     _ => {}
                 }

@@ -14,6 +14,7 @@ pub use super::contract::{
     BoundedReplayTail, ComposerObservation, ProviderTerminalActivity, ProviderWorkCycle,
 };
 pub use activity::{marker_terminal_activity, provider_terminal_activity};
+pub(crate) use composer::claude_remote_status;
 pub use composer::{frame_composer_state, frame_input_ready, terminal_composer_state};
 pub use control::{plain_terminal_text, strip_terminal_control};
 pub(crate) use dialogs::antigravity_review;

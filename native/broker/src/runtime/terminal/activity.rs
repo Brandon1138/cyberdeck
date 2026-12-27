@@ -243,7 +243,9 @@ fn composer_position(provider: &str, screen: &RenderedTerminalScreen) -> i64 {
             let at = units(&screen.text[..i]);
             return screen.written_at(at, at + units(row));
         }
-        if !line.is_empty() && composer::divider(line) {
+        if !line.is_empty() && composer::divider(line)
+            || provider == "claude" && composer::claude_remote_status(line)
+        {
             continue;
         }
         if composer::footer(provider, line, false) {
