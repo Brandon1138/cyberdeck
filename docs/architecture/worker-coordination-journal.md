@@ -1,8 +1,14 @@
 # Worker coordination journal recovery
 
-`orchestration/worker-coordination-v1.jsonl` is the authority log for leases, worker
+`orchestration/worker-coordination-v1.jsonl` is the default authority log for leases, worker
 reports, checkpoints, controller liveness, directed handoffs, audits, and mutation
 receipts. Each mutation commits as one fsynced, newline-terminated transaction.
+
+The [SQLite qualification candidate](../coordination-sqlite-qualification.md)
+adds explicit offline controls for isolated fixtures. If the v1 path is a symlink
+or a coordination guard is present, stop here and use the
+[selection and recovery runbook](../coordination-sqlite-runbook.md). The following
+JSONL procedures apply to an ordinary v1 journal only.
 
 Replay streams complete records rather than reading the whole journal into a
 string. This permits journals larger than Node's string limit. An unterminated
