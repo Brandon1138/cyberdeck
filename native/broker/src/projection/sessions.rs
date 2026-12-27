@@ -241,7 +241,7 @@ impl Sessions {
     }
 
     pub fn worker_coordination(&self) -> Result<Value> {
-        Ok(Value::Array(self.view()?.custody()?.views(now_ms())))
+        Ok(Value::Array(self.view()?.custody()?.1.views(now_ms())))
     }
 
     pub fn ownership(&self) -> Result<Value> {
@@ -277,6 +277,9 @@ impl Sessions {
     }
 
     pub fn activity(&self, query: Option<(&str, bool, u64, usize)>) -> Result<Value> {
+        if let Some(p) = self.shared.publication.get() {
+            p.check_cache(&self.shared)?;
+        }
         let mut cache = self.activity.lock();
         let revision = self.shared.generation(Cache::Activity);
         let view = self.view()?;
@@ -335,20 +338,24 @@ impl View {
         Ok(None)
     }
 
-    fn custody(&self) -> Result<Arc<Coordination>> {
+    fn custody(&self) -> Result<(u64, Arc<Coordination>)> {
         let mut cached = self.coordination.lock();
-        let generation = self.shared.generation(Cache::Replay);
-        if let Some((g, value)) = &*cached
-            && *g == generation
-        {
-            return Ok(value.clone());
+        if let Some((generation, value)) = &*cached {
+            if let Some(p) = self.shared.publication.get() {
+                p.check_cache(&self.shared)?;
+            }
+            // A writer may have completed while we waited for publication.
+            // Carry the generation of this exact projection into Fleet.
+            if *generation == self.shared.generation(Cache::Replay) {
+                return Ok((*generation, value.clone()));
+            }
         }
         // load() would acquire a SQLite lock and repair permissions in the copy.
         let (generation, value) = self.shared.with_replay(|history, generation| {
             Ok((generation, Arc::new(Coordination::new(self, history)?)))
         })?;
         *cached = Some((generation, value.clone()));
-        Ok(value)
+        Ok((generation, value))
     }
 
     fn ownership(&self) -> Value {
@@ -417,7 +424,7 @@ mod view {
     }
     impl SessionList {
         pub(super) fn local_reply(self, cursor: u64) -> Result<impl FnOnce() -> Value + use<>> {
-            let custody = self.0.custody()?;
+            let (_, custody) = self.0.custody()?;
             let generated = Value::String(timestamp());
             Ok(move || local::snapshot(&self, &custody, cursor, generated))
         }

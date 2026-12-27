@@ -120,6 +120,9 @@ impl Events {
 impl Agents {
     pub(super) fn coordination(&self) -> Result<&Events> {
         if let Some(Ok(events)) = self.events.get() {
+            if let Some(p) = self.shared.publication.get() {
+                p.check_cache(&self.shared).map_err(store_error)?;
+            }
             return Ok(events);
         }
         // Always acquire replay before initializing this cell. A page may

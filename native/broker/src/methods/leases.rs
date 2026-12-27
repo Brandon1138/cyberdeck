@@ -149,6 +149,15 @@ impl Service {
             queue: Default::default(),
         }
     }
+    // Public offline helpers have no registry lease. Match the lifetime
+    // ownership order used by broker startup and offline store transitions.
+    fn standalone(state_dir: &Path, run: impl FnOnce(Self) -> MethodResult) -> MethodResult {
+        let _owner = store::files::try_acquire_file_lock(&state_dir.join("broker.lock.sqlite"))
+            .map_err(store_error)?
+            .ok_or_else(|| internal("Broker owns this state directory"))?;
+        run(Self::startup(state_dir))
+    }
+
     fn startup(state_dir: &Path) -> Self {
         Self::new(Shared::new(Arc::new(ReadContext {
             state_dir: state_dir.into(),
@@ -282,9 +291,13 @@ impl Service {
 
 trait Storage {
     fn state(&self) -> &State;
+    fn receipt_bytes(&self, key: &str) -> store::Result<Option<std::borrow::Cow<'_, str>>>;
     fn append(&mut self, row: Value) -> Result<(), Error>;
 }
 impl Storage for Journal<'_> {
+    fn receipt_bytes(&self, key: &str) -> store::Result<Option<std::borrow::Cow<'_, str>>> {
+        self.receipt_bytes(key)
+    }
     fn state(&self) -> &State {
         self.state()
     }
@@ -369,10 +382,10 @@ impl Context<'_> {
     }
 
     fn receipt(&self, mutation: &str, operation: &str) -> Result<Option<Document>, RpcError> {
-        let Some(r) = self.state().receipts.get(mutation) else {
+        let Some(r) = self.journal.receipt_bytes(mutation).map_err(store_error)? else {
             return Ok(None);
         };
-        let r = jsjson::document(r).map_err(internal)?;
+        let r = jsjson::document(&r).map_err(internal)?;
         if r["operation"] != operation {
             return Err(collision(mutation, text(&r["operation"])));
         }

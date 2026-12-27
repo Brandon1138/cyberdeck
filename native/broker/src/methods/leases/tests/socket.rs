@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test]
 async fn socket_coordination_mutations_and_acknowledgement_replay() {
+    socket_replay(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_socket_coordination_mutations_and_acknowledgement_replay() {
+    socket_replay(true).await;
+}
+
+async fn socket_replay(sqlite: bool) {
     use crate::server::{BrokerServer, ShutdownReason};
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -25,6 +34,13 @@ async fn socket_coordination_mutations_and_acknowledgement_replay() {
         .find(|s| s["params"].get("acknowledgeHandoffIds").is_some())
         .unwrap();
     fs::write(root.join(LOG), prefix(num(&ack["lines"]) as usize - 1)).unwrap();
+    if sqlite {
+        for dir in [root, folder.as_path()] {
+            store::files::ensure_private_directory(dir).unwrap();
+        }
+        fs::set_permissions(root.join(LOG), fs::Permissions::from_mode(0o600)).unwrap();
+        store::coordination_write::sqlite::transition(root, "activate").unwrap();
+    }
     projection::pending(&Service::startup(root), MANUAL);
     let registry = MethodRegistry::for_state_mode(&paths, None, true).unwrap();
     let server = BrokerServer::bind(&paths.broker_socket_path, registry)

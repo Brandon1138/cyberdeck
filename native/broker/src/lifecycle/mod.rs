@@ -21,6 +21,12 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
+pub fn maintain_coordination(root: &std::path::Path, action: &str) -> Result<(), BrokerError> {
+    Ok(crate::store::coordination_write::sqlite::transition(
+        root, action,
+    )?)
+}
+
 pub(crate) fn resolved_config(paths: &AppPaths) -> Result<serde_json::Value, BrokerError> {
     config::load(&paths.broker_config_path())
 }
@@ -55,6 +61,7 @@ impl Startup {
     ) -> Result<Self, BrokerError> {
         let lock = Arc::new(BrokerLock::acquire(&paths)?);
         let root = &paths.app_state_directory;
+        crate::store::coordination_write::sqlite::prepare(root)?;
         OrchestratorNotificationStore::load(root)?;
         // openActivityRecorder is best effort. A corrupt manifest disables the
         // recorder and pin capability without preventing ordinary operations.

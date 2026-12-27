@@ -413,3 +413,40 @@ async fn local_command_adjust_replay_conflict_and_durable_rows() {
     assert!(wire(dispatch(&reg, &c, LOCAL, cmd).await).contains("WORKER_NOT_FOUND"));
     reg.sessions().unwrap().shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_budget_retry_after_restart_checks_the_saved_request_and_result() {
+    use crate::store::{coordination_write::sqlite::transition, files};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let want = golden();
+    files::ensure_private_directory(root).unwrap();
+    files::write_atomic_private_file(&root.join(JOURNAL), text(&want["seed"])).unwrap();
+    transition(root, "activate").unwrap();
+    let commands = want["commands"].as_array().unwrap();
+    // Commit the first adjustment. Force the exact retry and conflicting
+    // request to use the address recovered from durable history.
+    for batch in [&commands[..1], &commands[1..]] {
+        let reg = registry(root, true);
+        let live = reg.runtime().unwrap();
+        live.insert(
+            json!({"id":ID,"kind":"worker","executionState":"active"}),
+            false,
+        )
+        .unwrap();
+        let (c, _rx) = Connection::new();
+        for row in batch {
+            assert_eq!(
+                wire(dispatch(&reg, &c, LOCAL, &row["params"]).await),
+                row["frame"]
+            );
+        }
+        live.remove(ID);
+        reg.sessions().unwrap().shutdown().await.unwrap();
+    }
+    transition(root, "downgrade").unwrap();
+    let mut journal = rows(root, JOURNAL);
+    journal.remove(0);
+    assert_eq!(json!(journal), want["ledger"]);
+}

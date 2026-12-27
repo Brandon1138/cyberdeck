@@ -98,6 +98,16 @@ fn controller_scope_does_not_come_from_an_unbound_parent() {
 
 #[test]
 fn writable_startup_observes_recovered_exit_once_and_keeps_migration_input() {
+    writable_startup(false);
+}
+
+#[test]
+fn sqlite_startup_observes_recovered_exit_once_and_keeps_migration_input() {
+    writable_startup(true);
+}
+
+fn writable_startup(sqlite: bool) {
+    use cyberdeck_broker::lifecycle::maintain_coordination;
     use cyberdeck_broker::{lifecycle::Startup, paths::AppPaths, store::SessionStore};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -120,6 +130,10 @@ fn writable_startup_observes_recovered_exit_once_and_keeps_migration_input() {
     let store = WorkerCoordinationStore::new(root);
     drop(Startup::shadow(paths.clone()).unwrap());
     assert!(!store.path.exists());
+    if sqlite {
+        files::ensure_private_directory(root).unwrap();
+        maintain_coordination(root, "activate").unwrap();
+    }
     drop(Startup::recover(paths.clone()).unwrap());
     let state = store.replay_copy().unwrap();
     assert_eq!(state.subjects.len(), 1);
@@ -130,7 +144,19 @@ fn writable_startup_observes_recovered_exit_once_and_keeps_migration_input() {
         .find(|r| r["session"]["sessionId"] == actor["id"])
         .unwrap();
     assert_eq!(observation["state"], "disconnected");
-    let bytes = fs::read(&store.path).unwrap();
+    let history = if sqlite {
+        store.path.join("store.sqlite")
+    } else {
+        store.path.clone()
+    };
+    let bytes = fs::read(&history).unwrap();
     drop(Startup::recover(paths).unwrap());
-    assert_eq!(fs::read(store.path).unwrap(), bytes);
+    assert_eq!(fs::read(&history).unwrap(), bytes);
+    if sqlite {
+        maintain_coordination(root, "downgrade").unwrap();
+        assert_eq!(
+            serde_json::to_value(store.load().unwrap()).unwrap(),
+            serde_json::to_value(state).unwrap()
+        );
+    }
 }

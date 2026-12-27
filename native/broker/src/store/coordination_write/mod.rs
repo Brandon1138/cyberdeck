@@ -4,6 +4,7 @@ mod events;
 mod journal;
 mod packed;
 mod publication;
+pub(crate) mod sqlite;
 pub(crate) use super::wire::zod_len;
 pub(crate) use events::{History, pinned};
 pub(crate) use journal::{Error, Journal, Writer};
@@ -13,6 +14,11 @@ use crate::jsjson::Document;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashMap;
+
+// Deferred private projections use the same wire validator as disk replay.
+pub(crate) fn parse_committed(raw: &str) -> super::Result<Document> {
+    super::replay::Log::Coordination(std::path::Path::new("")).parse_record(raw, 1)
+}
 
 #[derive(Default)]
 pub(crate) struct State {

@@ -1,5 +1,6 @@
 //! One validated source snapshot per generation and registry. The two projections retain
 //! their own policy, Scout recovery, lease views and request-local cursors.
+mod catch_up;
 use super::{
     context::ReadContext,
     sessions::{self, history::History},
@@ -57,6 +58,7 @@ pub(crate) struct Shared {
     config: Mutex<Option<Arc<Document>>>,
     catalog: Mutex<Option<Arc<Catalog>>>,
     replay: Mutex<Option<Replay>>,
+    deferred: Mutex<catch_up::Suffix>,
     pub(crate) publication: std::sync::OnceLock<Publication>,
     /// The one coordination writer session for this state root. Startup
     /// migration, liveness observation and lease methods share its validated
@@ -68,7 +70,7 @@ pub(crate) struct Shared {
 /// Phase 2 write seam. A method that durably changed a store calls
 /// [`Shared::invalidate`] after the commit (never before, never instead of the
 /// fsync) so the next read re-projects from disk. Writers never patch cached
-/// projections in place. Derived caches in either method family compare
+/// projections in place via this API. Derived caches in either method family compare
 /// [`Shared::generation`] with the value they were built at and rebuild on change.
 #[allow(dead_code)] // Phase 2 tracks wire the writers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +138,7 @@ impl Shared {
             config: Mutex::default(),
             catalog: Mutex::default(),
             replay: Mutex::default(),
+            deferred: Mutex::default(),
             publication: Default::default(),
             coordination: Default::default(),
             generations: Default::default(),
@@ -233,6 +236,7 @@ impl Shared {
     /// order, including the result of any checkpoint re-selection.
     pub(crate) fn seed_replay(&self, history: History) -> Arc<Mutex<History>> {
         let history = Arc::new(Mutex::new(history));
+        self.deferred.lock().clear();
         *self.replay.lock() = Some(Replay {
             history: history.clone(),
             generation: self.generation(Cache::Replay),
@@ -244,9 +248,17 @@ impl Shared {
         &self,
         read: impl FnOnce(&mut History, u64) -> Result<T>,
     ) -> Result<T> {
-        let fence = self.publication.get().map(|p| p.reader(self)).transpose()?;
+        let publication = self.publication.get();
+        let fence = publication.map(|p| p.reader(self)).transpose()?;
         let mut cache = self.replay.lock();
         let generation = self.generation(Cache::Replay);
+        if let Some(publication) = publication
+            && cache.as_ref().is_none_or(|r| r.generation != generation)
+            && self.catch_up(&mut cache, generation)
+        {
+            // Keep pending through the fold and recheck the durable stamp.
+            publication.check_cache(self)?;
+        }
         if cache.as_ref().is_none_or(|r| r.generation != generation) {
             // The startup activity reader may still pin the old snapshot.
             // Never mutate it underneath reconciliation.

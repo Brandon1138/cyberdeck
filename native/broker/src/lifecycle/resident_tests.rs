@@ -48,6 +48,7 @@ printf 'outage-%s\n' "$first"
 : > alive
 IFS= read -r second
 printf '%s-%s-%s' "$$" "$first" "$second" > proof
+printf 'fresh-%s-%s-%s\n' "$$" "$first" "$second"
 : > proof-ready
 while IFS= read -r line; do :; done
 "#
@@ -74,7 +75,20 @@ async fn resident_broker_child() {
     };
     let startup = tokio::task::spawn_blocking(move || {
         if !root.join("drift").exists() {
-            return Startup::recover(paths);
+            let mut startup = Startup::recover(paths)?;
+            if root.join("selected").exists() && !root.join("continue").exists() {
+                // The first broker records the observation through its own
+                // writer. The replacement must observe the lost binding.
+                let state = root.join("state");
+                let shared = startup.methods.reads(Arc::new(ReadContext {
+                    state_dir: state.clone(),
+                }));
+                shared
+                    .coordination
+                    .locked(&state, &shared, |journal| journal.append(connected()))
+                    .unwrap();
+            }
+            return Ok(startup);
         }
         let log = root.join(JOURNAL);
         Startup::with_runtime(paths, |step| {
@@ -170,27 +184,34 @@ impl Fixture<'_> {
         self.child = Some(cmd.spawn().unwrap());
         // bind(2) makes the pathname visible before listen(2) can accept a connection.
         let mut connected = None;
-        until_timeout(if root.join("drift").exists() { 180 } else { 10 }, || {
-            assert!(
-                self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
-                "fixture failed before listen"
-            );
-            match UnixStream::connect(root.join("broker.sock")) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    true
+        until_timeout(
+            if root.join("drift").exists() || root.join("selected").exists() {
+                180
+            } else {
+                10
+            },
+            || {
+                assert!(
+                    self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+                    "fixture failed before listen"
+                );
+                match UnixStream::connect(root.join("broker.sock")) {
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        true
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        false
+                    }
+                    Err(error) => panic!("fixture connect failed: {error}"),
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    false
-                }
-                Err(error) => panic!("fixture connect failed: {error}"),
-            }
-        });
+            },
+        );
         let stream = connected.unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -207,38 +228,56 @@ impl Fixture<'_> {
 
 #[test]
 fn separate_broker_outage_preserves_conversation() {
-    outage(None);
+    outage(None, false);
 }
 
 #[test]
 fn startup_liveness_survives_timestamp_drift() {
-    outage(Some(0));
+    outage(Some(0), false);
 }
 
 #[test]
 #[ignore = "generates a 337 MB synthetic coordination journal, use --release"]
 fn scaled_startup_liveness_survives_timestamp_drift() {
-    outage(Some(337_000_000));
+    outage(Some(337_000_000), false);
+}
+
+#[test]
+fn sqlite_startup_disconnect_preserves_conversation() {
+    outage(Some(0), true);
+}
+
+#[test]
+#[ignore = "imports 337 MB of v1 history and recovers from SQLite, use --release"]
+fn scaled_sqlite_startup_disconnect_preserves_conversation() {
+    outage(Some(337_000_000), true);
 }
 
 const JOURNAL: &str = "state/orchestration/worker-coordination-v1.jsonl";
 
-fn seed_recovery(root: &Path, bytes: u64) -> u64 {
+const WHEN: &str = "2026-12-15T00:00:00.000Z";
+
+fn connected() -> Value {
+    json!({"schemaVersion":1,"recordType":"worker-coordination.transaction",
+        "transactionId":Uuid::new_v4(),"persistedAt":WHEN,
+        "liveness":[{"controller":{"controllerId":"fixture","familyId":"fixture",
+        "scope":{"kind":"fleet","scopeId":"fleet"}},"state":"connected","observedAt":WHEN,
+        "reason":"fixture","session":{"sessionId":Uuid::new_v4(),"generation":1}}]})
+}
+
+fn seed_recovery(root: &Path, bytes: u64, sqlite: bool) -> u64 {
     let path = root.join(JOURNAL);
     let mut file = crate::store::files::open_private_append_file(&path).unwrap();
     // A vanished binding requires one startup disconnect even with no workers.
     // Include old sparse v1 envelopes with enough retained receipts to exercise
     // real replay without compacting away the workload.
-    let when = "2026-12-15T00:00:00.000Z";
-    let mut row = json!({"schemaVersion":1,"recordType":"worker-coordination.transaction",
-        "transactionId":Uuid::new_v4(),"persistedAt":when,
-        "liveness":[{"controller":{"controllerId":"fixture","familyId":"fixture",
-        "scope":{"kind":"fleet","scopeId":"fleet"}},"state":"connected","observedAt":when,
-        "reason":"fixture","session":{"sessionId":Uuid::new_v4(),"generation":1}}]});
-    writeln!(file, "{row}").unwrap();
+    let mut row = connected();
+    if !sqlite {
+        writeln!(file, "{row}").unwrap();
+    }
     row["liveness"] = json!([]);
     row["receipts"] = json!([{"mutationId":"seed","operation":"event-submit",
-        "recordedAt":when,"result":"x".repeat(8192)}]);
+        "recordedAt":WHEN,"result":"x".repeat(8192)}]);
     let template = row.to_string();
     let transaction = row["transactionId"].as_str().unwrap();
     let mut length = file.metadata().unwrap().len();
@@ -250,11 +289,13 @@ fn seed_recovery(root: &Path, bytes: u64) -> u64 {
         length += line.len() as u64 + 1;
     }
     crate::store::files::sync_and_close(file).unwrap();
-    fs::write(root.join("drift"), []).unwrap();
+    if !sqlite {
+        fs::write(root.join("drift"), []).unwrap();
+    }
     length
 }
 
-fn outage(drift: Option<u64>) {
+fn outage(seed: Option<u64>, sqlite: bool) {
     let tmp = tempfile::Builder::new()
         .prefix("cd-pty-")
         .tempdir_in("/tmp")
@@ -265,6 +306,16 @@ fn outage(drift: Option<u64>) {
         std::os::unix::net::UnixListener::bind(root.join("probe.sock"))
             .expect("requires local AF_UNIX bind"),
     );
+    let state = root.join("state");
+    // Select offline before either broker starts. An outstanding supervised
+    // handoff intentionally forbids a store transition, even between PIDs.
+    let mut cut = None;
+    if sqlite {
+        crate::store::files::ensure_private_directory(&state).unwrap();
+        cut = seed.map(|bytes| seed_recovery(root, bytes, true));
+        maintain_coordination(&state, "activate").unwrap();
+        fs::write(root.join("selected"), []).unwrap();
+    }
     let mut fixture = Fixture { root, child: None };
     let mut wire = fixture.start();
     let request = Uuid::new_v4();
@@ -294,12 +345,41 @@ fn outage(drift: Option<u64>) {
     fixture.shutdown(wire);
     fs::write(root.join("continue"), []).unwrap();
     until(|| root.join("alive").exists());
-    let cut = drift.map(|bytes| seed_recovery(root, bytes));
+    if sqlite {
+        assert!(matches!(
+            maintain_coordination(&state, "downgrade"),
+            Err(BrokerError::Store(crate::store::StoreError::Changed(
+                "Resolve pending broker maintenance before changing the coordination store"
+            )))
+        ));
+    } else {
+        cut = seed.map(|bytes| seed_recovery(root, bytes, false));
+    }
     let start = Instant::now();
     let mut wire = fixture.start();
-    if let Some(cut) = cut {
+    let listen = start.elapsed();
+    // Pin the pre-adoption boundary while holding the same journal lock
+    // as the broker. A concurrent resident update can change the DB at any
+    // time after listen. Do the independent full scan only after shutdown.
+    let path = root.join(JOURNAL);
+    let selected = || crate::store::coordination_write::sqlite::selected(&path);
+    let boundary = if sqlite {
+        Some(
+            crate::store::files::with_journal_exclusivity(&path, || {
+                let selection = selected()?.unwrap();
+                let db = selection.reader(&path)?;
+                let rows = db.len();
+                db.close()?;
+                Ok((selection, rows))
+            })
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+    if !sqlite && let Some(cut) = cut {
         use std::io::{Seek, SeekFrom};
-        eprintln!("replayed {cut} bytes to listen in {:?}", start.elapsed());
+        eprintln!("replayed {cut} bytes to listen in {:?}", listen);
         let mut file = fs::File::open(root.join(JOURNAL)).unwrap();
         assert_eq!(
             file.metadata().unwrap().modified().unwrap(),
@@ -331,6 +411,19 @@ fn outage(drift: Option<u64>) {
     let replay = STANDARD.decode(attach["data"].as_str().unwrap()).unwrap();
     assert!(String::from_utf8_lossy(&replay).contains("outage-alpha"));
     wire.input(id, "beta\n");
+    // Observe new output on the replacement socket, not a fixture side effect.
+    let expected = format!("fresh-{}-alpha-beta", before["runtime"]["pid"]);
+    let mut response = Vec::new();
+    while !String::from_utf8_lossy(&response).contains(&expected) {
+        let mut line = String::new();
+        assert!(wire.0.read_line(&mut line).unwrap() > 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["type"], "output");
+        assert_eq!(&frame["sessionId"], id);
+        response.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
+        assert!(response.len() < 64 * 1024);
+    }
+    let fresh = start.elapsed();
     until(|| root.join("proof-ready").exists());
     assert_eq!(
         fs::read_to_string(root.join("proof")).unwrap(),
@@ -343,6 +436,36 @@ fn outage(drift: Option<u64>) {
             .count(),
         1
     );
+    if let Some(bytes) = cut {
+        eprintln!(
+            "BROKER_OUTAGE {}",
+            json!({
+                "mode":if sqlite {"sqlite"} else {"jsonl-drift"},
+                "seed_bytes":bytes, "listen_ms":listen.as_secs_f64()*1e3,
+                "fresh_ms":fresh.as_secs_f64()*1e3
+            })
+        );
+    }
+    if sqlite {
+        assert!(maintain_coordination(&state, "downgrade").is_err());
+    }
     wire.rpc("session.detach", target);
     fixture.shutdown(wire);
+    if let Some((selection, at_listen)) = boundary {
+        assert_eq!(selected().unwrap(), Some(selection.clone()));
+        let db = selection.reader(&path).unwrap();
+        let mut recovered = 0;
+        db.validate_rows(|_, n, row| {
+            if row["liveness"][0]["controller"]["controllerId"] == "fixture"
+                && row["liveness"][0]["state"] == "disconnected"
+            {
+                assert_eq!(row["receipts"][0]["operation"], "liveness");
+                assert!(n <= at_listen, "disconnect must precede adoption");
+                recovered += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(recovered, 1);
+    }
 }

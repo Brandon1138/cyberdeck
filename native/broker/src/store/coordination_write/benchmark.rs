@@ -1,5 +1,6 @@
 //! Manual storage comparison. See docs/coordination-benchmark.md. No sockets,
 //! providers, or application paths. The parent owns the entire temporary tree.
+mod integrated;
 mod sqlite;
 
 use crate::{

@@ -68,7 +68,7 @@ impl Log<'_> {
 
     // Parsing can run in parallel. Duplicate detection must stay in file
     // order, including relative to syntax and schema errors in later lines.
-    fn parse_record(&self, line: &str, n: usize) -> Result<jsjson::Document> {
+    pub(super) fn parse_record(&self, line: &str, n: usize) -> Result<jsjson::Document> {
         let name = self.name();
         let loc = || self.location(Some(n));
         let corrupt = |message| StoreError::diagnostic("STORE_CORRUPT", message, Some(n));
@@ -107,7 +107,7 @@ impl Log<'_> {
         Ok(row)
     }
 
-    fn remember(&self, row: &Value, n: usize, seen: &mut SeenIds) -> Result<()> {
+    pub(super) fn remember(&self, row: &Value, n: usize, seen: &mut SeenIds) -> Result<()> {
         let loc = || self.location(Some(n));
         let key = match self {
             Self::Lease => "eventId",
@@ -201,6 +201,18 @@ impl CoordinationCursor {
         new: impl Fn() -> Result<T>,
         mut fold: impl FnMut(&mut T, Value) -> Result<()>,
     ) -> Result<(Self, T)> {
+        if let Some(selection) = super::coordination_write::sqlite::selected(path)? {
+            // SQL validates the whole generation, including unique transaction
+            // IDs. There is no resumable JSONL prefix or second ID set to keep.
+            drop(prior);
+            let db = selection.reader(path)?;
+            let mut state = new()?;
+            db.validate_rows(|_, _, mut row| {
+                jsjson::discard(row["receipts"].take());
+                fold(&mut state, row.into_value())
+            })?;
+            return Ok((Self::default(), state));
+        }
         for _ in 0..3 {
             let Some(file) = super::files::optional(File::open(path))? else {
                 return Ok((Self::default(), new()?));

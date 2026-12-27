@@ -63,8 +63,8 @@ fn adjust_locked(journal: &mut Journal<'_>, cmd: &Value) -> MethodResult {
     let request = json!({"amount":cmd["amount"],"direction":direction,"expectedRevision":cmd["expectedRevision"],
         "reason":cmd["reason"],"subjectId":id});
     let hash = hex::encode(Sha256::digest(jsjson::to_vec(&request).map_err(internal)?));
-    if let Some(raw) = state.receipts.get(mutation) {
-        let receipt = jsjson::document(raw).map_err(internal)?;
+    if let Some(raw) = journal.receipt_bytes(mutation).map_err(store_error)? {
+        let receipt = jsjson::document(&raw).map_err(internal)?;
         let collision = |prior: &str| {
             RpcError::new(
                 "MUTATION_ID_COLLISION",

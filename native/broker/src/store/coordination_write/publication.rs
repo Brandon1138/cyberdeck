@@ -1,5 +1,6 @@
 //! The registry owns this fence across writer sessions. Acquire it before
 //! the replay cache and SQLite. A shadow projection has no fence.
+use super::sqlite;
 use crate::{
     projection::shared::{Cache, Shared},
     store::{
@@ -7,7 +8,7 @@ use crate::{
         lines::{Version, version},
     },
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use sha2::Sha256;
 use std::{
     fs::{File, Metadata},
@@ -21,12 +22,30 @@ type SyncHook = Box<dyn Fn() -> Result<()> + Send>;
 
 #[derive(Default)]
 pub(crate) struct Publication {
+    binding: std::sync::OnceLock<Option<sqlite::Selection>>,
+    sql: Mutex<SqlPublication>,
     ownership: Mutex<Option<Ownership>>,
     pub(super) pending: Mutex<Option<Uncertain>>,
     #[cfg(test)]
     pub(crate) selections: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    pub(crate) blocked_sql_readers: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     pub(crate) before_sync: Mutex<Option<SyncHook>>,
+    #[cfg(test)]
+    pub(crate) after_sql_commit: Mutex<Option<SyncHook>>,
+}
+
+// Cache readers may already hold replay. They must not take pending, since
+// another reader can hold pending while waiting for replay. The SQLite
+// writer instead holds this smaller lock from arming through publication.
+// Its only access to the replay slot during this interval is try_lock.
+#[derive(Default)]
+pub(super) enum SqlPublication {
+    #[default]
+    Empty,
+    Committed(Version),
+    Uncertain,
 }
 
 pub(super) struct Uncertain {
@@ -55,6 +74,87 @@ pub(super) fn path(shared: &Shared) -> std::path::PathBuf {
 }
 
 impl Publication {
+    // The first writer selection pins the authority until process exit.
+    // No apparent change of mode, external edit or ambiguous commit may
+    // be silently adopted from an old projection by another request.
+    pub(super) fn bind(&self, path: &Path) -> Result<Option<sqlite::Selection>> {
+        if let Some(Some(bound)) = self.binding.get() {
+            // checked_sql resolves the current selector under the commit
+            // mutex and compares it with this immutable binding.
+            drop(self.checked_sql(path)?);
+            return Ok(Some(bound.clone()));
+        }
+        let selection = sqlite::selected(path)?;
+        if self.binding.get_or_init(|| selection.clone()) != &selection {
+            return Err(changed!("authority changed"));
+        }
+        self.check_sql(path)?;
+        Ok(selection)
+    }
+
+    // A page can already hold the replay mutex. Cache hits must never
+    // acquire pending recursively, or return a pre-commit view while held.
+    pub(crate) fn check_cache(&self, shared: &Shared) -> Result<()> {
+        if matches!(self.binding.get(), Some(Some(_))) {
+            self.check_sql(&path(shared))?;
+        }
+        Ok(())
+    }
+
+    fn checked_sql(&self, path: &Path) -> Result<MutexGuard<'_, SqlPublication>> {
+        #[cfg(test)]
+        let state = self.sql.try_lock().unwrap_or_else(|| {
+            self.blocked_sql_readers
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.sql.lock()
+        });
+        #[cfg(not(test))]
+        let state = self.sql.lock();
+        if matches!(*state, SqlPublication::Uncertain) {
+            return Err(changed!("uncertain SQLite commit requires restart"));
+        }
+        let Some(Some(bound)) = self.binding.get() else {
+            return Err(changed!("authority changed"));
+        };
+        // Recheck the exact version on the generation just selected. A
+        // second independent selector resolution could name another store.
+        if sqlite::selected(path)?.as_ref() != Some(bound)
+            || matches!(*state, SqlPublication::Committed(version)
+                if bound.committed_stamp(path)? != version)
+        {
+            return Err(changed!("SQLite selection changed"));
+        }
+        Ok(state)
+    }
+
+    pub(super) fn sql_version(&self, path: &Path) -> Result<Version> {
+        match *self.checked_sql(path)? {
+            SqlPublication::Committed(version) => Ok(version),
+            _ => Err(changed!("missing SQLite publication")),
+        }
+    }
+
+    pub(super) fn check_sql(&self, path: &Path) -> Result<()> {
+        if matches!(self.binding.get(), Some(Some(_))) {
+            drop(self.checked_sql(path)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin_sql(&self, path: &Path) -> Result<MutexGuard<'_, SqlPublication>> {
+        let mut state = self.checked_sql(path)?;
+        *state = SqlPublication::Uncertain;
+        Ok(state)
+    }
+
+    pub(super) fn hold_sql(&self) {
+        *self.sql.lock() = SqlPublication::Uncertain;
+    }
+
+    pub(super) fn sql_committed(&self, version: Version) {
+        *self.sql.lock() = SqlPublication::Committed(version);
+    }
+
     pub(crate) fn refresh<T>(shared: &Shared, load: impl FnOnce() -> Result<T>) -> Result<T> {
         if shared.publication.get().is_some() {
             files::with_journal_exclusivity(&path(shared), load)
@@ -215,6 +315,7 @@ impl Publication {
             let path = path(shared);
             files::with_journal_exclusivity(&path, || self.recover(shared, &path, &mut pending))?;
         }
+        self.check_sql(&path(shared))?;
         Ok(pending)
     }
 }
@@ -299,23 +400,26 @@ impl Publication {
         shared: &Shared,
         ids: &[String],
         controller: &str,
-    ) -> Option<bool> {
+    ) -> Result<Option<bool>> {
         let pending = self.pending.lock();
+        self.check_sql(&path(shared))?;
         if pending.is_some() {
-            return None;
+            return Ok(None);
         }
         let index = self.ownership.lock();
-        let ownership = index.as_ref()?;
-        if version(&path(shared)).ok()? != ownership.version {
-            return None;
+        let Some(ownership) = index.as_ref() else {
+            return Ok(None);
+        };
+        if sqlite::stamp(&path(shared))? != ownership.version {
+            return Ok(None);
         }
-        Some(ids.iter().any(|id| {
+        Ok(Some(ids.iter().any(|id| {
             ownership.sessions.get(id).is_some_and(|subjects| {
                 subjects
                     .values()
                     .flatten()
                     .any(|s| s.as_deref() == Some(controller))
             })
-        }))
+        })))
     }
 }

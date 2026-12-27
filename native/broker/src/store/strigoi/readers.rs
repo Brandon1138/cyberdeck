@@ -107,7 +107,7 @@ impl StrigoiStore {
         if live
             && let Some(shared) = self.readers.registry.lock().upgrade()
             && let Some(fence) = shared.publication.get()
-            && let Some(answer) = fence.evidence_ownership(&shared, ids, controller)
+            && let Some(answer) = fence.evidence_ownership(&shared, ids, controller)?
         {
             return Ok(answer);
         }

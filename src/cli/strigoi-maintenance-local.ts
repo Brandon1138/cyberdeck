@@ -102,7 +102,7 @@ export class LocalMaintenance extends BrokerArtifacts implements MaintenanceHost
 
   constructor(private readonly installation: Installation, readonly requestId: string,
     private readonly origin?: MaintenanceRequest["residentRequest"]) {
-    super(installation.root, installation.home, requestId);
+    super(installation.root, installation.home, requestId, installation.state);
     requireProof(z.uuid().safeParse(requestId).success, "A request UUID is required");
     this.scope = createHash("sha256").update(JSON.stringify([installation.state, installation.socket, this.path])).digest("hex");
     this.journal = join(installation.state, "strigoi-maintenance", "current.json");

@@ -14,6 +14,13 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(about = "Cyberdeck broker")]
 struct Args {
+    /// Report selected-store support without resolving or opening any state.
+    #[arg(long, exclusive = true)]
+    coordination_store_version: bool,
+    /// Offline worker coordination maintenance. Requires a stopped broker and explicit private state root.
+    #[arg(long, requires = "state_dir", conflicts_with_all = ["socket_path","shadow","resident_supervisor","version"],
+        value_parser = ["shadow","off","verify","activate","downgrade","recover"])]
+    coordination_store: Option<String>,
     #[arg(short = 'V', long)]
     version: bool,
     #[arg(long, hide = true)]
@@ -32,6 +39,10 @@ struct Args {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.coordination_store_version {
+        println!("cyberdeck-coordination-sqlite-v1");
+        return Ok(());
+    }
     if args.resident_supervisor {
         return cyberdeck_broker::runtime::process::resident::run().await;
     }
@@ -46,6 +57,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(action) = args.coordination_store {
+        let root = args
+            .state_dir
+            .context("An explicit state directory is required")?;
+        anyhow::ensure!(
+            root.is_absolute(),
+            "An absolute state directory is required"
+        );
+        cyberdeck_broker::lifecycle::maintain_coordination(&root, &action)?;
+        println!("Coordination store {action} completed");
+        return Ok(());
+    }
     let mut paths = AppPaths::from_env()?;
     if let Some(socket) = args.socket_path {
         paths.broker_socket_path = socket;

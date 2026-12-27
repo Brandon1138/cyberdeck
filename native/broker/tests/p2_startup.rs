@@ -100,6 +100,32 @@ fn offline_startup_matches_ts_parity_fixtures_and_legacy_recovery() {
     }
 }
 
+// These two TS startup fixtures have historical coordination bytes. Keep
+// retired SQL files next to the isolated state for an exact v1 tree comparison.
+#[test]
+fn sqlite_restart_and_export_match_the_ts_startup_tree() {
+    use cyberdeck_broker::lifecycle::maintain_coordination;
+    for name in ["small", "retirement"] {
+        let home = tempfile::tempdir().unwrap();
+        oracle(home.path(), "seed", name);
+        let paths = paths(home.path());
+        let root = &paths.app_state_directory;
+        let log = root.join("orchestration/worker-coordination-v1.jsonl");
+        let source = fs::read(&log).unwrap();
+        maintain_coordination(root, "activate").unwrap();
+        let generation = log.canonicalize().unwrap();
+        let startup = Startup::recover(paths.clone()).unwrap();
+        startup.started().unwrap();
+        startup.shutdown(ShutdownReason::Request).unwrap();
+        drop(startup);
+        drop(Startup::recover(paths.clone()).unwrap());
+        maintain_coordination(root, "downgrade").unwrap();
+        assert_eq!(fs::read(generation.join("source.jsonl")).unwrap(), source);
+        fs::rename(generation, home.path().join("retired")).unwrap();
+        compare(home.path(), name, &expected()[name]);
+    }
+}
+
 #[test]
 fn pin_matches_real_ts_handler_and_atomic_file() {
     let home = tempfile::tempdir().unwrap();

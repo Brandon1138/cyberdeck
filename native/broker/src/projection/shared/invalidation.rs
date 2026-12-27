@@ -351,7 +351,17 @@ fn startup_fold_serves_first_fleet_and_event_reads_and_validates_suffix() {
 
 #[test]
 fn startup_activity_stream_matches_ts_and_resumes_verified_prefix() {
+    activity_stream(false);
+}
+
+#[test]
+fn sqlite_startup_activity_stream_matches_ts_and_resumes_verified_prefix() {
+    activity_stream(true);
+}
+
+fn activity_stream(sqlite: bool) {
     use crate::store::AgentActivityStore;
+    use crate::store::files;
     let oracle = jsjson::parse(include_str!(
         "../../../tests/oracles/p2-replay/expected.json"
     ))
@@ -364,12 +374,32 @@ fn startup_activity_stream_matches_ts_and_resumes_verified_prefix() {
     report["subjects"] = fixture["subjects"].clone();
     report["events"] = json!([fixture["events"][0]]);
     append(root, JOURNAL, &report);
+    if sqlite {
+        files::ensure_private_directory(root).unwrap();
+        files::ensure_private_directory(&root.join("orchestration")).unwrap();
+        let path = root.join(JOURNAL);
+        files::write_atomic_private_file(&path, fs::read(&path).unwrap()).unwrap();
+        crate::lifecycle::maintain_coordination(root, "activate").unwrap();
+    }
+    let _owner = files::try_acquire_file_lock(&root.join("broker.lock.sqlite"))
+        .unwrap()
+        .unwrap();
     let mut recorder = AgentActivityStore::open_writable(&root.join("activity")).unwrap();
     for (after, key) in [(0, "before"), (1, "next")] {
         if after == 1 {
             let mut audit = transaction();
             audit["audits"] = fixture["audits"].clone();
-            append(root, JOURNAL, &audit);
+            if sqlite {
+                let writer = Shared::new(Arc::new(ReadContext {
+                    state_dir: root.into(),
+                }));
+                writer
+                    .coordination
+                    .locked(root, &writer, |j| j.append(audit))
+                    .unwrap();
+            } else {
+                append(root, JOURNAL, &audit);
+            }
         }
         let shared = Shared::new(Arc::new(ReadContext {
             state_dir: root.to_owned(),

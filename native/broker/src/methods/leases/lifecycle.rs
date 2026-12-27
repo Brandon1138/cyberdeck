@@ -4,10 +4,12 @@ use super::*;
 /// pre-recovery records used for the migration). Session update subscriptions
 /// and in-flight resident replacement belong to the runtime.
 pub fn run_startup_liveness(state_dir: &Path, records: &[Value]) -> MethodResult {
-    Service::startup(state_dir).run(
-        records.iter().cloned().map(Arc::new).collect(),
-        observe_bindings,
-    )
+    Service::standalone(state_dir, |service| {
+        service.run(
+            records.iter().cloned().map(Arc::new).collect(),
+            observe_bindings,
+        )
+    })
 }
 
 /// Startup has already recovered interrupted generations. Observe the same
@@ -97,7 +99,9 @@ pub(crate) fn binding_session(
 
 /// Explicit durable expiry. No background scan or expiry mutation on reads.
 pub fn expire_leases(state_dir: &Path, mutation: &str, reason: &str) -> MethodResult {
-    Service::startup(state_dir).run(Vec::new(), |cx| cx.expire(mutation, reason))
+    Service::standalone(state_dir, |service| {
+        service.run(Vec::new(), |cx| cx.expire(mutation, reason))
+    })
 }
 
 impl Context<'_> {

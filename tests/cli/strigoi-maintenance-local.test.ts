@@ -226,6 +226,34 @@ it("refuses symlinked or writable launcher artifacts", () => {
   expect(() => new LocalMaintenance(f.installation, f.requestId)).toThrow("outside trusted checkout");
 });
 
+it.each(["orphan", "pending", "wrong-inode", "legacy"])(
+  "holds before prepare on an unsafe or unsupported SQLite selection (%s)", { timeout: 30_000 }, async kind => {
+    const f = fixture();
+    const parent = join(f.state, "orchestration");
+    const id = randomUUID();
+    const generation = "coordination-sqlite-" + id;
+    const journal = join(parent, "worker-coordination-v1.jsonl");
+    const db = join(parent, generation, "store.sqlite");
+    mkdirSync(dirname(db), { recursive: true, mode: 0o700 });
+    writeFileSync(db, "", { mode: 0o600 });
+    if (kind !== "orphan") {
+      const file = lstatSync(db, { bigint: true });
+      const ino = kind === "wrong-inode" ? 0n : file.ino;
+      writeFileSync(join(parent, "coordination-sqlite.guard"),
+        `{"id":"${id}","dev":${file.dev},"ino":${ino}}`, { mode: 0o600 });
+      if (kind === "pending") writeFileSync(journal, "", { mode: 0o600 });
+      else symlinkSync(generation + "/.", journal);
+    }
+    const { old } = await f.start();
+    const report = await f.host.run("rebuild-and-restart");
+    expect(report.outcome).toBe("held");
+    expect(report.reason).toContain(kind === "legacy" ? "SQLite coordination support" : "offline verification");
+    expect(readFileSync(join(f.root, "events"), "utf8")).not.toMatch(/prepare|build|shutdown/);
+    expect(old.exitCode).toBeNull();
+    expect(f.host.load()).toBeUndefined();
+  },
+);
+
 it("revalidates the backup before a resumed build can execute", async () => {
   const f = fixture();
   mkdirSync(dirname(f.host.directory), { mode: 0o700 });
