@@ -68,7 +68,15 @@ fn interrupted_commit_reopens_as_a_whole_transaction() -> Result<()> {
         let id = env::var("CD_TEST_COORD_CHILD_ID").unwrap().parse().unwrap();
         let mut db = Database::open(Path::new(&path), id)?;
         db.validate(|_, _| Ok(()))?;
-        write(&mut db, 2)?;
+        if env::var_os("CD_TEST_MULTIPLE_SPILLS").is_some() {
+            // Spill dirty pages and extend main before the explicit cache flush.
+            db.db.pragma_update(None, "cache_size", 5)?;
+            let mut large = row(2)?;
+            large["receipts"][0]["result"] = "x".repeat(300_000).into();
+            db.append(&large, wire::stringify(&large)?.as_bytes())?;
+        } else {
+            write(&mut db, 2)?;
+        }
         panic!("missed interruption");
     }
     let f = Fixture::new()?;
@@ -76,19 +84,41 @@ fn interrupted_commit_reopens_as_a_whole_transaction() -> Result<()> {
     write(&mut db, 1)?;
     db.close()?;
     let journal = f.db.with_file_name("store.sqlite-journal");
-    for (when, exit, count) in [("before", 87, 1), ("after", 88, 2)] {
-        let status = Command::new(env::current_exe()?)
-            .args(["--exact", "store::coordination_write::sqlite::db::tests::interrupted_commit_reopens_as_a_whole_transaction"])
+    for (when, exit, count) in [
+        ("unflushed", 86, 1),
+        ("before", 87, 1),
+        ("spill", 87, 1),
+        ("after", 88, 2),
+    ] {
+        let mut child = Command::new(env::current_exe()?);
+        let stage = if when == "spill" {
+            child.env("CD_TEST_MULTIPLE_SPILLS", "1");
+            "before"
+        } else {
+            when
+        };
+        let status = child.args(["--exact", "store::coordination_write::sqlite::db::tests::interrupted_commit_reopens_as_a_whole_transaction"])
             .env(CHILD, &f.db)
             .env("CD_TEST_COORD_CHILD_ID", f.id.to_string())
             .env("CD_TEST_COORD_SQLITE_TRANSACTION", row(2)?["transactionId"].as_str().unwrap())
-            .env("CD_TEST_COORD_SQLITE_INTERRUPT", when)
+            .env("CD_TEST_COORD_SQLITE_INTERRUPT", stage)
             .status()?;
         assert_eq!(status.code(), Some(exit));
-        if when == "before" {
-            assert!(journal.metadata()?.len() > 512);
+        if when != "after" {
+            let raw = fs::read(&journal)?;
+            assert!(raw.len() > 512);
+            assert_eq!(raw[..12] == [0; 12], when == "unflushed");
             assert!(Database::reader(&f.db, f.id).is_err());
-            assert!(journal.exists());
+            assert_eq!(fs::read(&journal)?, raw);
+            if when == "unflushed" {
+                assert!(Database::open(&f.db, Uuid::new_v4()).is_err());
+                assert_eq!(fs::read(&journal)?, raw);
+            }
+            if when != "spill" {
+                reject_damaged_journals(&f, &raw, when == "unflushed")?;
+            } else {
+                assert!(f.db.metadata()?.len() > 200_000);
+            }
         }
         let db = f.reopen()?;
         assert!(!journal.exists());
@@ -104,6 +134,39 @@ fn interrupted_commit_reopens_as_a_whole_transaction() -> Result<()> {
     // Same transaction ID cannot append a second copy after a lost reply.
     assert!(write(&mut f.reopen()?, 2).is_err());
     assert_eq!(f.reopen()?.len(), 2);
+    Ok(())
+}
+
+fn reject_damaged_journals(f: &Fixture, raw: &[u8], unsealed: bool) -> Result<()> {
+    let main = fs::read(&f.db)?;
+    let sector = u32::from_be_bytes(raw[20..24].try_into().unwrap()) as usize;
+    let page = u32::from_be_bytes(raw[24..28].try_into().unwrap()) as usize;
+    let mut corruptions = vec![vec![], vec![0; sector], raw[..sector + page].to_vec()];
+    for i in [0, 16, 20, 24, 28, sector, sector + page + 4] {
+        let mut changed = raw.to_vec();
+        changed[i] ^= 1;
+        corruptions.push(changed);
+    }
+    let mut zero = raw.to_vec();
+    zero[16..20].fill(0); // A forged hot size could truncate main before playback.
+    corruptions.push(zero);
+    if unsealed {
+        let mut changed = raw.to_vec();
+        changed[sector + 4] ^= 1; // A byte not covered by SQLite's sparse checksum.
+        corruptions.push(changed);
+        let mut repeated = raw.to_vec();
+        repeated.extend_from_slice(&raw[sector..sector + page + 8]);
+        corruptions.push(repeated);
+    }
+    for (i, bad) in corruptions.iter().enumerate() {
+        let fixture = Fixture::new()?;
+        let path = fixture.db.with_file_name("store.sqlite-journal");
+        files::write_atomic_private_file(&fixture.db, &main)?;
+        files::write_atomic_private_file(&path, bad)?;
+        assert!(Database::open(&fixture.db, f.id).is_err(), "corruption {i}");
+        assert_eq!(fs::read(&path)?, *bad);
+        assert_eq!(fs::read(&fixture.db)?, main);
+    }
     Ok(())
 }
 
@@ -392,7 +455,7 @@ fn prior_page_geometry_keeps_envelope_bytes_and_retries() -> Result<()> {
     // and is deliberately not an accepted conversion or production path.
     private::create(&f.db)?;
     {
-        let (mut db, _) = private::connect(&f.db, false)?;
+        let (mut db, _) = private::connect(&f.db, private::Access::Create)?;
         db.pragma_update(None, "page_size", 4096)?;
         let import = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         schema::initialize(&import)?;

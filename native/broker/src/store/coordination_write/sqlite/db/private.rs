@@ -86,9 +86,16 @@ pub(super) fn source(path: &Path) -> Result<Option<(File, Version)>> {
     Ok(Some((file, before)))
 }
 
-pub(super) fn connect(path: &Path, reader: bool) -> Result<(Connection, Version)> {
+pub(super) enum Access {
+    Create,
+    Writer(uuid::Uuid),
+    Reader,
+}
+
+pub(super) fn connect(path: &Path, access: Access) -> Result<(Connection, Version)> {
+    let reader = matches!(access, Access::Reader);
     let dir = parent(path)?;
-    let hot = sidecars(path, !reader)?;
+    let journal = sidecars(path, matches!(access, Access::Writer(_)))?;
     let before = version(path)?.ok_or_else(changed)?;
     // Resolve private parent ancestors (e.g. /var on macOS). Never follow
     // the final component, interpret it as a URI, or use SQLite's CREATE.
@@ -101,10 +108,17 @@ pub(super) fn connect(path: &Path, reader: bool) -> Result<(Connection, Version)
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
     let db = Connection::open_with_flags(target, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    stable(stamp(path, !reader)? == before)?;
+    stable(stamp(path, journal)? == before)?;
     db.busy_timeout(Duration::from_secs(5))?;
     require(db.is_readonly("main")? == reader)?;
     require(db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?)?;
+    let recovery = if journal {
+        let inspected = super::rollback::inspect(&db, path, before)?;
+        stable(stamp(path, true)? == before)?;
+        Some(inspected)
+    } else {
+        None
+    };
     // Do not switch an existing WAL database to rollback mode. WAL is
     // unsupported for this format and the current bundled SQLite version.
     // SQLite can create sidecars from a WAL header even on a read-only
@@ -127,8 +141,20 @@ pub(super) fn connect(path: &Path, reader: bool) -> Result<(Connection, Version)
     ] {
         require(db.query_row(pragma, [], |r| r.get::<_, i64>(0))? == expected)?;
     }
-    // The first read may have recovered a hot rollback journal. A reader
-    // cannot perform recovery and must never open while one exists.
+    // SQLite handles sealed (hot) journals on the first read. Only an
+    // owned writer can reconcile a surviving unsealed journal.
+    let hot = matches!(recovery, Some(super::rollback::Journal::Hot));
+    match (access, recovery) {
+        (Access::Writer(id), Some(super::rollback::Journal::Unsealed(orphan))) => {
+            orphan.retire(&db, path, id, before)?;
+        }
+        (Access::Writer(_), Some(super::rollback::Journal::Hot)) => {
+            // Recovery may have run while synchronous=EXTRA was being set.
+            files::sync_and_close(File::open(dir)?)?;
+        }
+        (_, None) => {}
+        _ => return Err(changed()),
+    }
     let after = stamp(path, false)?;
     same_file(before, after)?;
     stable(hot || after == before)?;

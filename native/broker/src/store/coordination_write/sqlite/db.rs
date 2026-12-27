@@ -4,6 +4,7 @@
 //! connection, reopen under those locks and reconcile before retrying.
 mod private;
 mod receipts;
+mod rollback;
 mod schema;
 pub(crate) use receipts::Receipts;
 
@@ -43,7 +44,7 @@ impl Database {
         stable(path != source)?;
         let input = private::source(source)?;
         let before = private::create(path)?;
-        let (mut db, opened) = private::connect(path, false)?;
+        let (mut db, opened) = private::connect(path, private::Access::Create)?;
         stable(before == opened)?;
         // Only a fresh, empty generation. Existing v1 stores retain their
         // original page size, including the 4 KiB generations.
@@ -85,12 +86,12 @@ impl Database {
     }
 
     pub(crate) fn open(path: &Path, id: Uuid) -> Result<Self> {
-        let (db, version) = private::connect(path, false)?;
+        let (db, version) = private::connect(path, private::Access::Writer(id))?;
         Self::attach(db, path, id, version, false)
     }
 
     pub(crate) fn reader(path: &Path, id: Uuid) -> Result<Self> {
-        let (db, version) = private::connect(path, true)?;
+        let (db, version) = private::connect(path, private::Access::Reader)?;
         Self::attach(db, path, id, version, true)
     }
 
@@ -191,6 +192,10 @@ impl Database {
         next.insert(&tx, row, raw)?;
         next.publish(&tx)?;
         same_file(self.version, stamp(&self.path, true)?)?;
+        #[cfg(test)]
+        if interrupt(row, "unflushed") {
+            std::process::exit(86);
+        }
         #[cfg(test)]
         if interrupt(row, "before") {
             tx.cache_flush()?;

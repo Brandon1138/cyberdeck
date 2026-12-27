@@ -193,6 +193,20 @@ broker="$CARGO_TARGET_DIR/debug/cyberdeck-broker"
   SQLite and downgrade explicitly if needed. An old binary cannot interpret a
   pending guard beside a regular file. Keep legacy clients stopped throughout.
   If the guard has already been cleared, verify the restored v1 file before use.
+- After an interrupted write, preserve the entire generation before recovery.
+  An owned startup, offline `verify` or `downgrade` can recover an interrupted
+  DELETE transaction. SQLite replays sealed rollback records after preflight.
+  If the process exited before the first flush, SQLite can ignore a journal
+  whose first twelve bytes are zero. Under an exclusive transaction the broker
+  checks the generation, record layout, checksums, every page image against
+  main, database integrity, history and projections. Only an unchanged,
+  validated store qualifies. The broker renames the unsealed journal to
+  `unsealed-<uuid>.journal` in its private generation and syncs the directory.
+  Keep this evidence in backups and storage estimates. No reader or active
+  append performs this recovery. Empty files, incomplete first headers,
+  truncated unsealed records, conflicting images and unknown formats hold
+  for inspection. A hot journal can contain an unsealed tail after a spill.
+  SQLite alone performs the rollback of its sealed prefix.
 - On disk exhaustion, corruption, an unexpected sidecar, an unsupported version or
   mismatched identity, stop admission. Preserve the root, diagnostics and last known
   committed receipt privately. Restore headroom outside the state tree. Never delete a

@@ -142,7 +142,7 @@ pub(crate) fn stamp(path: &Path) -> Result<Option<Version>> {
     }
 }
 
-// Recover a hot rollback journal under lifetime ownership before continuity
+// Reconcile interrupted rollback journals under lifetime ownership before continuity
 // evidence readers run. No read-only caller may recover or create a database.
 pub(crate) fn prepare(root: &Path) -> Result<()> {
     let path = super::super::WorkerCoordinationStore::new(root).path;

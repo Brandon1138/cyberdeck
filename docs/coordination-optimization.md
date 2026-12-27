@@ -382,3 +382,32 @@ warnings denied passed on Rust 1.97.1. The timed release harness used Rust
 1.101.0. TypeScript type checking, 124 focused store, queue and maintenance tests,
 15 relay tests and two Python matrix unit tests passed. These counts
 overlap and should not be summed.
+
+## Review follow-up on interrupted transactions
+
+At `3ecc666` the original child exited after flushing dirty pages or after
+commit. An additional exit before flushing, with a genuine 49,712-byte
+journal starting in twelve zero bytes, reproduced a refusal on reopening
+the unchanged main file. This is a SQLite candidate fault distinct from
+the original JSONL publication failure. A writer now checks the private
+journal and the VFS page images without opening another descriptor on
+the database inode. Closing a separate descriptor could release process
+locks. The [runbook](coordination-sqlite-runbook.md#failure-and-recovery)
+covers exclusive validation and retaining an unsealed journal.
+
+From `native/`, run the two regressions together.
+
+```sh
+cargo test --offline --locked -p cyberdeck-broker --lib -- \
+  interrupted_commit_reopens_as_a_whole_transaction \
+  selected_unflushed_append_recovers_only_under_ownership_and_retries_once
+```
+
+The first covers pre-flush exit, sealed rollback, spill with file growth,
+lost commit response and damaged sidecars. The second checks separate
+owned startup, verification and downgrade paths on newly interrupted
+generations, including byte preservation, reader refusal and receipt
+replay. These are process exits on the bundled Unix pager. They do not
+simulate torn sectors or prove recovery after power loss. The benchmark
+points above precede this change. No open with an unsealed journal is
+included in those timing distributions.
