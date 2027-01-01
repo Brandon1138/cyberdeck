@@ -17,7 +17,7 @@ jobs:
       - run: corepack enable && corepack install --global pnpm@11.5.0
       - run: pnpm install --frozen-lockfile
       - run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy && rustup override set 1.97.1
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
